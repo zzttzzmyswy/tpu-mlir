@@ -250,6 +250,12 @@ if __name__ == '__main__':
                         'bmodel against an mlir-inferred reference')
     parser.add_argument('--only_mlir', action='store_true', help='only export mlir file, do not convert to bmodel')
     qsa_layers = parser.add_mutually_exclusive_group()
+    qsa_layers.add_argument('--qwen4_trunk_layer', type=int,
+                            help='export the Qwen4 recurrent decoder front or post-attention MoE front')
+    qsa_layers.add_argument('--qwen4_experts_layer', type=int,
+                            help='export the indexed W4/128 Qwen4 routed expert bank')
+    parser.add_argument('--qwen4_precision', choices=['native-dense', 'gates-router-native-others-w8'],
+                        help='mixed precision policy for --qwen4_trunk_layer')
     qsa_layers.add_argument('--qsa_score_layer', type=int,
                         help='export one Qwen4 MoE dense-prefill QSA score subgraph (zero-based layer)')
     qsa_layers.add_argument('--qsa_index_layer', type=int,
@@ -420,7 +426,8 @@ if __name__ == '__main__':
         from llm.Qwen4QsaConverter import validate_qsa_options
         validate_qsa_options(args, config.text_config)
     elif any(layer is not None for layer in
-             (args.qsa_score_layer, args.qsa_index_layer, args.qsa_attention_layer)):
+             (args.qsa_score_layer, args.qsa_index_layer, args.qsa_attention_layer,
+              args.qwen4_trunk_layer, args.qwen4_experts_layer, args.qwen4_precision)):
         parser.error("QSA layer export requires a qwen4_moe checkpoint")
 
     # Qwen3 TP

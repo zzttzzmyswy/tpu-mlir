@@ -13,12 +13,28 @@ from utils.mlir_parser import MlirParser
 
 
 def validate_qsa_options(args, config):
+    trunk = getattr(args, 'qwen4_trunk_layer', None)
+    experts = getattr(args, 'qwen4_experts_layer', None)
+    if trunk is not None or experts is not None:
+        layer = trunk if trunk is not None else experts
+        if not 0 <= layer < len(config.layer_types):
+            raise ValueError("Invalid Qwen4 decoder layer")
+        if args.chip != 'cv84x6' or args.batch != 1 or args.num_device != 1 or args.dynamic:
+            raise ValueError("Qwen4 trunk export requires static batch one on a single CV84X6")
+        if args.quantize not in ('auto', 'bf16') or not 0 <= args.chunk_length <= args.seq_length:
+            raise ValueError("Qwen4 trunk export requires BF16 activations and a tile within capacity")
+        if experts is not None and args.qwen4_precision:
+            raise ValueError("The routed expert bank always uses W4/128")
+        args.quantize = 'bf16'
+        args.qwen4_precision = args.qwen4_precision or 'native-dense'
+        return
+    if getattr(args, 'qwen4_precision', None):
+        raise ValueError("--qwen4_precision requires --qwen4_trunk_layer")
     layer = next((item
                   for item in (args.qsa_index_layer, args.qsa_score_layer, args.qsa_attention_layer)
                   if item is not None), None)
     if layer is None:
-        raise ValueError("Full Qwen4 MoE conversion is unavailable. Select --qsa_index_layer, "
-                         "--qsa_score_layer or --qsa_attention_layer for a full-attention layer.")
+        raise ValueError("Full Qwen4 MoE conversion is unavailable. Select a QSA, trunk or expert layer.")
     if not 0 <= layer < len(config.layer_types) or config.layer_types[layer] != "full_attention":
         raise ValueError("QSA export must index a full_attention layer")
     if args.batch != 1 or args.num_device != 1 or args.dynamic or (
@@ -118,6 +134,12 @@ class Qwen4QsaConverter:
 
     def run(self):
         args, config = self.args, self.config
+        if getattr(args, 'qwen4_trunk_layer', None) is not None:
+            from llm.Qwen4Trunk import export_dense
+            return export_dense(args, config, self.loader)
+        if getattr(args, 'qwen4_experts_layer', None) is not None:
+            from llm.Qwen4RoutedExperts import export_experts
+            return export_experts(args, config, self.loader)
         indexer = args.qsa_index_layer is not None
         layer = args.qsa_index_layer if indexer else args.qsa_score_layer
         name = f"qsa_index_{layer}" if indexer else f"qsa_scores_{layer}"
