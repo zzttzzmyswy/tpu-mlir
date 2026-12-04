@@ -9,7 +9,6 @@ import resource
 import sys
 import time
 
-import numpy as np
 from PIL import Image
 
 
@@ -27,6 +26,8 @@ def load_tokenizer(folder):
 
 
 def image_pixels(file, config, preprocess, grid):
+    import numpy as np
+
     h, w = grid
     v = config['vision_config']
     p, m, t = v['patch_size'], v['spatial_merge_size'], v['temporal_patch_size']
@@ -42,6 +43,9 @@ def image_pixels(file, config, preprocess, grid):
 
 
 def generate(directory, prompts, image, limit, output):
+    # Match the pinned x86 oracle before torch initializes its BLAS kernels.
+    # Different GEMM paths can reorder nearly equal FP32 scores between tile sizes.
+    os.environ['MKL_CBWR'] = 'COMPATIBLE'
     import torch
     import model_runner as runner
     from llm.Qwen4VolumeSession import Qwen4VolumeSession
@@ -69,6 +73,8 @@ def generate(directory, prompts, image, limit, output):
     started = time.monotonic()
     session = Qwen4VolumeSession(directory, open_model)
     report = dict(revision=meta['revision'],
+                  torch_threads=torch.get_num_threads(),
+                  mkl_cbwr=os.environ['MKL_CBWR'],
                   load_seconds=time.monotonic() - started,
                   simulator_arena_bytes=int(arena, 0),
                   turns=[])

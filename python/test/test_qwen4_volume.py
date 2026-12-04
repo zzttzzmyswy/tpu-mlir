@@ -2,6 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -102,3 +103,30 @@ class VolumeDispatchTest(unittest.TestCase):
         s._run = lambda name, **kw: np.ones((1, 24), dtype=np.float32)
         s.append(ids, features)
         self.assertEqual((s.length, s.position, s.trunks[0].length), (6, 4, 6))
+
+        # A partial prefill must reach QSA as a group. Only one-row dense
+        # networks are available for this suffix. Decode remains a single row.
+        attention_rows, dense_rows = [], []
+        state = SimpleNamespace(length=0, tail=None)
+
+        def attend(value, cos, sin):
+            attention_rows.append(value.shape[1])
+            state.length += value.shape[1]
+            return value, None, None
+
+        dense = s.trunks[0].append_tokens
+
+        def record_dense(tokens, value):
+            dense_rows.append(len(tokens))
+            return dense(tokens, value)
+
+        s.tile = 8
+        s.attention[0] = SimpleNamespace(
+            indexer=SimpleNamespace(cache=state),
+            append=attend,
+            append_prefill=lambda value, cos, sin: attend(value, cos, sin)[0])
+        s.trunks[0].append_tokens = record_dense
+        s.append(list(range(1, 14)))
+        s.append([6])
+        self.assertEqual(attention_rows, [13, 1])
+        self.assertEqual(dense_rows, [8] + [1] * 6)

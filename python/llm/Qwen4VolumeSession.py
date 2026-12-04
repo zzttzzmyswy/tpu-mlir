@@ -143,18 +143,21 @@ class Qwen4VolumeSession:
             for i, a in self.attention.items()
         }
         try:
-            begin = 0
-            while begin < len(ids):
-                rows = self.tile if begin + self.tile <= len(ids) else 1
-                end = begin + rows
-                residual = np.tile(x[begin:end], (1, c.hc_count))
-                for i, trunk in enumerate(self.trunks):
-                    if i in self.attention:
-                        value, _, _ = self.attention[i].append(
-                            torch.from_numpy(residual)[None], cos[:, begin:end], sin[:, begin:end])
-                        residual = value[0].numpy()
-                    residual = trunk.append_tokens(ids[begin:end], residual)
-                begin = end
+            residual = np.tile(x, (1, c.hc_count))
+            for i, trunk in enumerate(self.trunks):
+                if i in self.attention:
+                    # Preserve the same FP32 GEMM shape as the official prefill or decode.
+                    value = self.attention[i].append_prefill(
+                        torch.from_numpy(residual)[None], cos, sin)
+                    residual = value[0].numpy()
+                # Each dense tile owns its GDN/PLE continuation state. Overwrite
+                # consumed residual rows after the independent output has returned.
+                begin = 0
+                while begin < len(ids):
+                    rows = self.tile if begin + self.tile <= len(ids) else 1
+                    end = begin + rows
+                    residual[begin:end] = trunk.append_tokens(ids[begin:end], residual[begin:end])
+                    begin = end
             mixed = self._run('qwen4_output_mix', hidden=residual[-1:])
             logits = np.concatenate([
                 self._run(f'qwen4_logits_{i}', hidden=mixed).ravel()
