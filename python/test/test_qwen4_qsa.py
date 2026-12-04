@@ -30,7 +30,7 @@ class Qwen4QsaTest(unittest.TestCase):
         }
         save_file({prefix + k: v for k, v in weights.items()}, str(self.root / "model.safetensors"))
 
-    def export(self, option, length, rope, only_mlir=True):
+    def export(self, option, length, rope, only_mlir=True, extra_args=()):
         config = dict(hidden_size=2,
                       indexer_n_heads=1,
                       indexer_kv_heads=1,
@@ -50,6 +50,7 @@ class Qwen4QsaTest(unittest.TestCase):
             str(length), "-q", "bf16", "--num_core", "4", "-o",
             str(self.root), option, "1"
         ]
+        cmd.extend(extra_args)
         if only_mlir:
             cmd.append("--only_mlir")
         proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -100,6 +101,47 @@ class Qwen4QsaTest(unittest.TestCase):
                        check=True)
         with np.load(self.root / "output.npz") as result:
             np.testing.assert_array_equal(result[result.files[0]][0, -1], [256, 257, 258])
+
+    def test_bf16_tiled_attention_keeps_distinct_physical_ids(self):
+        prefix = "model.language_model.layers.1.self_attn."
+        weights = {side + "_proj.weight": torch.eye(2) for side in ("k", "v", "o")}
+        weights.update({
+            "q_proj.weight": torch.eye(2).repeat(2, 1),
+            "q_norm.weight": torch.zeros(2),
+            "k_norm.weight": torch.zeros(2)
+        })
+        save_file({
+            prefix + k: v
+            for k, v in weights.items()
+        }, str(self.root / "attention.safetensors"))
+        self.export("--qsa_attention_layer",
+                    260, {
+                        "partial_rotary_factor": 1.,
+                        "attention_bias": False,
+                        "num_attention_heads": 1,
+                        "num_key_value_heads": 1
+                    },
+                    only_mlir=False,
+                    extra_args=("--chunk_length", "2"))
+        values = np.zeros((260, 1, 2), np.float32)
+        values[257, 0], values[258, 0] = [2, 0], [0, 4]
+        query = np.zeros((2, 1, 2), np.float32)
+        np.savez(self.root / "tile.npz",
+                 query=query,
+                 gate=query,
+                 keys=np.zeros_like(values),
+                 values=values,
+                 kv_indices=np.array([[257, -1, -1], [258, -1, -1]], np.int32))
+        model, = self.root.rglob("qsa_attend_prefill_1.bmodel")
+        subprocess.run([
+            "model_runner.py", "--model",
+            str(model), "--input", "tile.npz", "--output", "attn.npz"
+        ],
+                       cwd=self.root,
+                       check=True)
+        with np.load(self.root / "attn.npz") as output:
+            np.testing.assert_allclose(output[output.files[0]].reshape(2, 2), [[1, 0], [0, 2]],
+                                       atol=.02)
 
 
 @unittest.skipUnless(os.environ.get("QWEN4_QSA_CHECKPOINT"),

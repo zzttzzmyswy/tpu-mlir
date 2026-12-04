@@ -13,16 +13,22 @@ from utils.mlir_parser import MlirParser
 
 
 def validate_qsa_options(args, config):
-    layer = args.qsa_index_layer if args.qsa_index_layer is not None else args.qsa_score_layer
+    layer = next((item
+                  for item in (args.qsa_index_layer, args.qsa_score_layer, args.qsa_attention_layer)
+                  if item is not None), None)
     if layer is None:
-        raise ValueError("Full Qwen4 MoE conversion is unavailable. Use --qsa_index_layer or "
-                         "--qsa_score_layer for a full-attention prefill layer.")
+        raise ValueError("Full Qwen4 MoE conversion is unavailable. Select --qsa_index_layer, "
+                         "--qsa_score_layer or --qsa_attention_layer for a full-attention layer.")
     if not 0 <= layer < len(config.layer_types) or config.layer_types[layer] != "full_attention":
         raise ValueError("QSA export must index a full_attention layer")
-    if args.batch != 1 or args.num_device != 1 or args.dynamic or args.chunk_length:
-        raise ValueError("QSA score export supports single-device static batch-1 prefill")
+    if args.batch != 1 or args.num_device != 1 or args.dynamic or (
+            args.chunk_length and args.qsa_attention_layer is None):
+        raise ValueError("QSA export requires a single device and static batch 1; "
+                         "only split attention accepts a query tile length")
+    if not 0 <= args.chunk_length <= args.seq_length:
+        raise ValueError("Split attention query tile length must fit the sequence capacity")
     if args.quantize not in ("auto", "bf16", "f32") or config.indexer_kv_heads != 1:
-        raise ValueError("QSA score export supports BF16 or F32 and one indexer KV head")
+        raise ValueError("QSA export supports BF16 or F32 and one indexer KV head")
     if args.quantize == "auto":
         args.quantize = "bf16"
 
@@ -116,12 +122,17 @@ class Qwen4QsaConverter:
         layer = args.qsa_index_layer if indexer else args.qsa_score_layer
         name = f"qsa_index_{layer}" if indexer else f"qsa_scores_{layer}"
         directory = Path(args.out_dir) / name
-        directory.mkdir(parents=True, exist_ok=True)
-        net = QsaScores(config, layer, self.loader).eval()
         fraction = config.get("rope_parameters", {}).get("partial_rotary_factor")
         if fraction is None:
             fraction = config.partial_rotary_factor
         width = int(config.head_dim * fraction)
+        if args.qsa_attention_layer is not None:
+            from llm.Qwen4SplitAttention import export_split_attention
+            if width <= 0 or width % 2 or width > config.head_dim:
+                raise ValueError(f"Invalid attention rotary width {width}")
+            return export_split_attention(args, config, self.loader, width)
+        directory.mkdir(parents=True, exist_ok=True)
+        net = QsaScores(config, layer, self.loader).eval()
         if width <= 0 or width % 2 or width > net.dim:
             raise ValueError(f"Invalid indexer rotary width {width}")
         if indexer:

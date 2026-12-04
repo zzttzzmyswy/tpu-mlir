@@ -254,6 +254,8 @@ if __name__ == '__main__':
                         help='export one Qwen4 MoE dense-prefill QSA score subgraph (zero-based layer)')
     qsa_layers.add_argument('--qsa_index_layer', type=int,
                         help='export one Qwen4 MoE unpadded prefill indexer with causal KV selection')
+    qsa_layers.add_argument('--qsa_attention_layer', type=int,
+                        help='export Qwen4 prefill/decode projections and attention using CPU-selected KV positions')
     parser.add_argument('--rvti', action='store_true',
                         help='enable rvti, only for cv84x6 and bm1690e')
     parser.add_argument("--again", action='store_true',
@@ -417,7 +419,8 @@ if __name__ == '__main__':
     if model_type == "qwen4_moe":
         from llm.Qwen4QsaConverter import validate_qsa_options
         validate_qsa_options(args, config.text_config)
-    elif args.qsa_score_layer is not None or args.qsa_index_layer is not None:
+    elif any(layer is not None for layer in
+             (args.qsa_score_layer, args.qsa_index_layer, args.qsa_attention_layer)):
         parser.error("QSA layer export requires a qwen4_moe checkpoint")
 
     # Qwen3 TP
