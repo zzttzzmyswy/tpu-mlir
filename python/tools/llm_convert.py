@@ -71,6 +71,7 @@ LLM_CONVERTERS = [
         "force_dynamic": False,
         "pixel_multiple": 32
     }),
+    (("qwen4_moe", ), "llm.Qwen4QsaConverter", "Qwen4QsaConverter", {}),
     (("qwen2_5_omni", ), "llm.Qwen2_5OConverter", "Qwen2_5OConverter", {}),
     (("qwen3_asr", ), "llm.Qwen3AsrConverter", "Qwen3AsrConverter", {}),
     (("qwen3_tts", ), "llm.Qwen3TTSConverter", "Qwen3TTSConverter", {}),
@@ -248,6 +249,8 @@ if __name__ == '__main__':
                         'auto-generates a test_input npz from its mlir and validates the '
                         'bmodel against an mlir-inferred reference')
     parser.add_argument('--only_mlir', action='store_true', help='only export mlir file, do not convert to bmodel')
+    parser.add_argument('--qsa_score_layer', type=int,
+                        help='export one Qwen4 MoE dense-prefill QSA score subgraph (zero-based layer)')
     parser.add_argument('--rvti', action='store_true',
                         help='enable rvti, only for cv84x6 and bm1690e')
     parser.add_argument("--again", action='store_true',
@@ -408,6 +411,11 @@ if __name__ == '__main__':
         model_type = config.model_type
 
     module_name, class_name, opts = find_converter_spec(model_type)
+    if model_type == "qwen4_moe":
+        from llm.Qwen4QsaConverter import validate_qsa_options
+        validate_qsa_options(args, config.text_config)
+    elif args.qsa_score_layer is not None:
+        parser.error("--qsa_score_layer requires a qwen4_moe checkpoint")
 
     # Qwen3 TP
     if (model_type == "qwen3" and args.distribute_strategy == "tp" and args.num_device > 1
