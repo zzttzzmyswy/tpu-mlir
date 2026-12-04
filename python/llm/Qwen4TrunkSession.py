@@ -5,12 +5,26 @@ import torch
 
 class Qwen4TrunkSession:
 
-    def __init__(self, model, layers):
+    def __init__(self, model, layers, lexical_inputs=None):
         self.model = model
         self.layers = tuple(layers)
         self.networks = {}
         self.state = {}
         self.length = 0
+        self.lexical_inputs = lexical_inputs or {}
+        self.token_history = ()
+
+    def append_tokens(self, input_ids, embeddings):
+        """Prepare lexical rows from the read-only volume and run the decoder front."""
+        if len(input_ids) != len(embeddings):
+            raise ValueError('Token count and residual rows differ')
+        prepared = {}
+        history = self.token_history
+        for layer, lookup in self.lexical_inputs.items():
+            prepared[layer], history = lookup.prepare(input_ids, self.token_history)
+        result = self.append(embeddings, prepared)
+        self.token_history = history
+        return result
 
     def _network(self, name):
         if name not in self.networks:

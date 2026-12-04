@@ -1,0 +1,104 @@
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import numpy as np
+import torch
+from llm.Qwen4Volume import expected_networks, stage_ple
+from llm.Qwen4VolumeSession import Qwen4VolumeSession, text_rotary
+from llm.transformers_compat import Config
+
+
+class VolumeDispatchTest(unittest.TestCase):
+
+    def test_inventory_includes_each_attention_and_vocab_slice(self):
+        cfg = dict(text_config=dict(layer_types=['linear_attention', 'full_attention'],
+                                    vocab_size=12),
+                   vision_config=dict(depth=2))
+        nets = expected_networks(cfg, tile=8, slab=5)
+        self.assertEqual(len(nets), 20)
+        self.assertIn('qsa_attend_prefill_1', nets)
+        self.assertNotIn('qsa_attend_prefill_0', nets)
+        self.assertIn('qwen4_logits_10', nets)
+        single = expected_networks(cfg, tile=1, slab=12)
+        self.assertNotIn('qsa_attend_prefill_1', single)
+        self.assertEqual(len(single), 13)
+
+    def test_same_size_corruption_not_published(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, volume = root / 'source', root / 'volume'
+            source.mkdir()
+            volume.mkdir()
+            shard = source / 'lexical.safetensors'
+            expected = bytes(range(16))
+            shard.write_bytes(expected[::-1])
+            layout = root / 'layout.json'
+            layout.write_text(
+                json.dumps(
+                    dict(revision='fixed',
+                         total_rows=4,
+                         row_bytes=4,
+                         files=[
+                             dict(file=shard.name,
+                                  size=16,
+                                  sha256=hashlib.sha256(expected).hexdigest())
+                         ],
+                         tables=[dict(first_row=0, rows=4, byte_offset=0, file=shard.name)])))
+            with self.assertRaisesRegex(ValueError, 'identity mismatch'):
+                stage_ple(source, volume, layout)
+            self.assertFalse((volume / 'ple-shards' / shard.name).exists())
+            shard.write_bytes(expected)
+            self.assertEqual(stage_ple(source, volume, layout), 'fixed')
+            self.assertEqual((volume / 'ple-shards' / shard.name).read_bytes(), expected)
+
+    def test_image_positions_interleaved_and_failed_head_rolls_back(self):
+        c = Config(
+            dict(vocab_size=24,
+                 hidden_size=4,
+                 hc_count=2,
+                 head_dim=8,
+                 rope_parameters=dict(partial_rotary_factor=1.,
+                                      rope_theta=10000.,
+                                      mrope_section=[2, 1, 1])))
+        config = Config(
+            dict(image_token_id=23, text_config=c, vision_config=dict(spatial_merge_size=2)))
+        pos = torch.tensor([[7, 7], [8, 8], [9, 10]])
+        cos, sin = text_rotary(c, pos)
+        inv = torch.tensor([1., 0.1, 0.01, 0.001])
+        expected = torch.stack((pos[0], pos[1], pos[2], pos[0]), -1) * inv
+        torch.testing.assert_close(sin[0], expected.sin().repeat(1, 2))
+        torch.testing.assert_close(cos[0], expected.cos().repeat(1, 2))
+
+        class Trunk:
+
+            def __init__(self):
+                self.state, self.length, self.token_history = {}, 0, ()
+
+            def append_tokens(self, ids, residual):
+                self.length += len(ids)
+                self.state[0] = self.length
+                self.token_history = tuple(ids[-2:])
+                return residual
+
+        s = Qwen4VolumeSession.__new__(Qwen4VolumeSession)
+        s.config, s.tile, s.capacity, s.grid, s.slab = config, 2, 20, [4, 4], 24
+        s.length, s.position = 0, 0
+        s.attention, s.trunks = {}, [Trunk()]
+        s.embeddings = np.zeros((24, 4), dtype='<u2')
+
+        def fail(name, **kwargs):
+            raise RuntimeError('injected output failure')
+
+        s._run = fail
+        ids = [5, 23, 23, 23, 23, 6]
+        features = [np.ones((4, 4), dtype=np.float32)]
+        with self.assertRaisesRegex(RuntimeError, 'injected'):
+            s.append(ids, features)
+        self.assertEqual((s.length, s.position, s.trunks[0].state, s.trunks[0].token_history),
+                         (0, 0, {}, ()))
+        s._run = lambda name, **kw: np.ones((1, 24), dtype=np.float32)
+        s.append(ids, features)
+        self.assertEqual((s.length, s.position, s.trunks[0].length), (6, 4, 6))

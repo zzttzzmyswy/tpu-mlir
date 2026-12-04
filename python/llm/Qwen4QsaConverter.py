@@ -13,6 +13,19 @@ from utils.mlir_parser import MlirParser
 
 
 def validate_qsa_options(args, config):
+    if getattr(args, 'qwen4_offline_layout', None):
+        if (args.chip != 'cv84x6' or args.num_device != 1 or args.batch != 1 or args.dynamic
+                or args.quantize not in ('auto', 'bf16') or args.qwen4_precision or args.only_mlir
+                or not 1 <= (args.chunk_length or 8) <= args.seq_length):
+            raise ValueError('The offline Qwen4 package requires static batch one, BF16 and a valid prefill tile')
+        args.quantize = 'bf16'
+        return
+    if getattr(args, 'qwen4_vision_stage', None) is not None:
+        if (args.chip != 'cv84x6' or args.num_device != 1 or args.batch != 1 or args.dynamic
+                or args.quantize not in ('auto', 'bf16') or args.qwen4_precision):
+            raise ValueError('Qwen4 vision requires static batch one and BF16 on a single CV84X6')
+        args.quantize = 'bf16'
+        return
     trunk = getattr(args, 'qwen4_trunk_layer', None)
     experts = getattr(args, 'qwen4_experts_layer', None)
     if trunk is not None or experts is not None:
@@ -34,7 +47,7 @@ def validate_qsa_options(args, config):
                   for item in (args.qsa_index_layer, args.qsa_score_layer, args.qsa_attention_layer)
                   if item is not None), None)
     if layer is None:
-        raise ValueError("Full Qwen4 MoE conversion is unavailable. Select a QSA, trunk or expert layer.")
+        raise ValueError("Select --qwen4_offline_layout for a complete Qwen4 volume or a layer for a staged export.")
     if not 0 <= layer < len(config.layer_types) or config.layer_types[layer] != "full_attention":
         raise ValueError("QSA export must index a full_attention layer")
     if args.batch != 1 or args.num_device != 1 or args.dynamic or (
@@ -130,10 +143,24 @@ class Qwen4QsaConverter:
     def __init__(self, args, config, loader):
         self.args = args
         self.config = config.text_config
+        self.vision_config = getattr(config, 'vision_config', None)
+        self.full_config = config
         self.loader = loader
 
     def run(self):
         args, config = self.args, self.config
+        if getattr(args, 'qwen4_offline_layout', None):
+            from llm.Qwen4Volume import build_volume
+            return build_volume(args, self.full_config, self.loader)
+        if getattr(args, 'qwen4_vision_stage', None) is not None:
+            from llm.Qwen4Vision import export_vision_stage
+            c = self.vision_config
+            if c is None or any(n <= 0 or n % (c.patch_size * c.spatial_merge_size)
+                                for n in args.max_shape):
+                raise ValueError('Provide a Qwen4 vision config and an image shape aligned to the merge grid')
+            grid = tuple(n // c.patch_size for n in reversed(args.max_shape))
+            return export_vision_stage(c, self.loader, args.qwen4_vision_stage, grid, args.out_dir,
+                                       args.num_core or 4, args.only_mlir)
         if getattr(args, 'qwen4_trunk_layer', None) is not None:
             from llm.Qwen4Trunk import export_dense
             return export_dense(args, config, self.loader)

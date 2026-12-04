@@ -71,7 +71,7 @@ LLM_CONVERTERS = [
         "force_dynamic": False,
         "pixel_multiple": 32
     }),
-    (("qwen4_moe", ), "llm.Qwen4QsaConverter", "Qwen4QsaConverter", {}),
+    (("qwen4_moe", ), "llm.Qwen4QsaConverter", "Qwen4QsaConverter", {"default_max_shape": (256, 256)}),
     (("qwen2_5_omni", ), "llm.Qwen2_5OConverter", "Qwen2_5OConverter", {}),
     (("qwen3_asr", ), "llm.Qwen3AsrConverter", "Qwen3AsrConverter", {}),
     (("qwen3_tts", ), "llm.Qwen3TTSConverter", "Qwen3TTSConverter", {}),
@@ -250,6 +250,9 @@ if __name__ == '__main__':
                         'bmodel against an mlir-inferred reference')
     parser.add_argument('--only_mlir', action='store_true', help='only export mlir file, do not convert to bmodel')
     qsa_layers = parser.add_mutually_exclusive_group()
+    qsa_layers.add_argument('--qwen4_offline_layout', help='build the whole model using the official PLE shard layout')
+    qsa_layers.add_argument('--qwen4_vision_stage',
+                            help='export the Qwen4 image stem, a zero-based block, or the merger')
     qsa_layers.add_argument('--qwen4_trunk_layer', type=int,
                             help='export the Qwen4 recurrent decoder front or post-attention MoE front')
     qsa_layers.add_argument('--qwen4_experts_layer', type=int,
@@ -427,7 +430,8 @@ if __name__ == '__main__':
         validate_qsa_options(args, config.text_config)
     elif any(layer is not None for layer in
              (args.qsa_score_layer, args.qsa_index_layer, args.qsa_attention_layer,
-              args.qwen4_trunk_layer, args.qwen4_experts_layer, args.qwen4_precision)):
+              args.qwen4_trunk_layer, args.qwen4_experts_layer, args.qwen4_precision,
+              args.qwen4_vision_stage, args.qwen4_offline_layout)):
         parser.error("QSA layer export requires a qwen4_moe checkpoint")
 
     # Qwen3 TP

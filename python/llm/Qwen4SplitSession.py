@@ -16,18 +16,24 @@ class Qwen4SplitSession:
     physical KV indices and the attention output before residual injection.
     """
 
-    def __init__(self, config, loader, layer, directory, open_model):
-        directory = Path(directory)
+    def __init__(self, config, loader, layer, directory=None, open_model=None, *, combined=None):
+        directory = Path(directory) if combined is None else None
         self.models = []
         self.nets = {}
         self.inputs = {}
         for suffix in ("project", "project_decode", "attend", "attend_prefill"):
             name = f"qsa_{suffix}_{layer}"
-            file = directory / name / (name + ".bmodel")
-            if suffix == "attend_prefill" and not file.exists():
-                continue
-            model = open_model(str(file))
-            net = model.Net(model.networks[0])
+            if combined is not None:
+                if suffix == "attend_prefill" and name not in combined.networks:
+                    continue
+                model = combined
+                net = model.Net(name)
+            else:
+                file = directory / name / (name + ".bmodel")
+                if suffix == "attend_prefill" and not file.exists():
+                    continue
+                model = open_model(str(file))
+                net = model.Net(model.networks[0])
             self.models.append(model)
             self.nets[suffix] = net
             self.inputs[suffix] = {port.name: port.data for port in net.inputs}
