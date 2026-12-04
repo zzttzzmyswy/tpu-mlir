@@ -1,18 +1,40 @@
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
 import numpy as np
 import torch
-from llm.Qwen4Volume import expected_networks, stage_ple
+from llm.Qwen4Volume import expected_networks, prepare_host_weights, stage_ple
 from llm.Qwen4VolumeSession import Qwen4VolumeSession, text_rotary
 from llm.transformers_compat import Config
 
 
 class VolumeDispatchTest(unittest.TestCase):
+
+    def test_control_file_inherits_model_reader_permissions(self):
+        c = SimpleNamespace(layer_types=['linear_attention'], ple_layer_ids=[1],
+                            vocab_size=2, hidden_size=4)
+        loader = SimpleNamespace(read=lambda key: np.ones(1, dtype=np.int64),
+                                 read_rows=lambda key, start, end: torch.ones(
+                                     end - start, c.hidden_size, dtype=torch.bfloat16))
+        for mask in (0o002, 0o027, 0o077):
+            with self.subTest(umask=mask), TemporaryDirectory() as temp:
+                root = Path(temp)
+                previous = os.umask(mask)
+                try:
+                    prepare_host_weights(c, loader, root)
+                finally:
+                    os.umask(previous)
+                control = stat.S_IMODE((root / 'cpu/control.safetensors').stat().st_mode)
+                embedding = stat.S_IMODE((root / 'cpu/embedding.bf16').stat().st_mode)
+                self.assertEqual(embedding, 0o666 & ~mask)
+                self.assertEqual(control & 0o444, embedding & 0o444)
+                self.assertEqual(control & 0o022, 0)
 
     def test_inventory_includes_each_attention_and_vocab_slice(self):
         cfg = dict(text_config=dict(layer_types=['linear_attention', 'full_attention'],
@@ -54,6 +76,37 @@ class VolumeDispatchTest(unittest.TestCase):
             shard.write_bytes(expected)
             self.assertEqual(stage_ple(source, volume, layout), 'fixed')
             self.assertEqual((volume / 'ple-shards' / shard.name).read_bytes(), expected)
+            self.assertTrue(shard.samefile(volume / 'ple-shards' / shard.name))
+
+    def test_private_ple_source_can_be_staged_for_a_separate_reader(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, volume = root / 'source', root / 'volume'
+            source.mkdir()
+            (volume / 'ple-shards').mkdir(parents=True)
+            shard = source / 'lexical.safetensors'
+            shard.write_bytes(bytes(range(16)))
+            shard.chmod(0o600)
+            layout = root / 'layout.json'
+            layout.write_text(json.dumps(dict(
+                revision='fixed', total_rows=4, row_bytes=4,
+                files=[dict(file=shard.name, size=16,
+                            sha256=hashlib.sha256(shard.read_bytes()).hexdigest())],
+                tables=[dict(first_row=0, rows=4, byte_offset=0, file=shard.name)])))
+            output = volume / 'ple-shards' / shard.name
+            # A previous provisioning run may already have linked the private source.
+            os.link(shard, output)
+            previous = os.umask(0o027)
+            try:
+                stage_ple(source, volume, layout)
+                first_inode = output.stat().st_ino
+                stage_ple(source, volume, layout)
+            finally:
+                os.umask(previous)
+            self.assertEqual(output.stat().st_ino, first_inode)
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o640)
+            self.assertEqual(stat.S_IMODE(shard.stat().st_mode), 0o600)
+            self.assertEqual(output.read_bytes(), shard.read_bytes())
 
     def test_image_positions_interleaved_and_failed_head_rolls_back(self):
         c = Config(

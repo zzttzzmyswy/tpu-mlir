@@ -28,27 +28,45 @@ def file_hash(path):
     return digest.hexdigest()
 
 
+def _stage_ple_file(checkpoint, output, item, staging, reader):
+    source = output if output.is_file() else checkpoint / output.name
+    st = source.stat()
+    if st.st_size != item['size'] or file_hash(source) != item['sha256']:
+        raise ValueError(f'PLE source identity mismatch for {output.name}')
+    # A hard link keeps the checkpoint's ownership and access mode. Only reuse
+    # its inode when the same accounts can read a normally created volume file.
+    readers = reader.st_mode & 0o444
+    can_link = ((st.st_mode & 0o444) == readers and
+                (readers & 0o004 or st.st_uid == reader.st_uid) and
+                (readers & 0o004 or not readers & 0o040 or st.st_gid == reader.st_gid))
+    if can_link and source == output:
+        return
+    tmp = staging / output.name
+    if can_link:
+        try:
+            os.link(source, tmp)
+        except OSError:
+            shutil.copyfile(source, tmp)
+    else:
+        shutil.copyfile(source, tmp)
+    if file_hash(tmp) != item['sha256']:
+        raise OSError(f'Failed to stage {output.name}')
+    tmp.replace(output)
+
+
 def stage_ple(checkpoint, volume, layout_path):
     spec = json.loads(Path(layout_path).read_text())
     dest = volume / 'ple-shards'
     dest.mkdir(exist_ok=True)
-    for item in spec['files']:
-        name = item['file']
-        if name != Path(name).name:
-            raise ValueError('Invalid shard filename')
-        output = dest / name
-        source = output if output.is_file() else checkpoint / name
-        if source.stat().st_size != item['size'] or file_hash(source) != item['sha256']:
-            raise ValueError(f'PLE source identity mismatch for {name}')
-        if not output.is_file():
-            tmp = output.with_suffix('.incoming')
-            try:
-                os.link(source, tmp)
-            except OSError:
-                shutil.copyfile(source, tmp)
-            if file_hash(tmp) != item['sha256']:
-                raise OSError(f'Failed to stage {name}')
-            tmp.replace(output)
+    with TemporaryDirectory(dir=dest) as tmp:
+        staging = Path(tmp)
+        with (staging / '.reader-mode').open('xb') as probe:
+            reader = os.fstat(probe.fileno())
+        for item in spec['files']:
+            name = item['file']
+            if name != Path(name).name:
+                raise ValueError('Invalid shard filename')
+            _stage_ple_file(checkpoint, dest / name, item, staging, reader)
     with Qwen4PleVolume(dest, layout_path):
         pass
     verify = volume / 'verification'
@@ -80,15 +98,21 @@ def prepare_host_weights(c, loader, volume):
             keys[prefix + name] = torch.from_numpy(loader.read(prefix + name))
     sidecar = volume / 'cpu'
     sidecar.mkdir(exist_ok=True)
-    save_file(keys, str(sidecar / 'control.safetensors'))
-    with (sidecar / 'embedding.bf16.incoming').open('wb') as f:
+    control = sidecar / 'control.safetensors.incoming'
+    embedding = sidecar / 'embedding.bf16.incoming'
+    save_file(keys, str(control))
+    with embedding.open('wb') as f:
         for start in range(0, c.vocab_size, 1024):
             rows = loader.read_rows('model.language_model.embed_tokens.weight', start,
                                     min(start + 1024, c.vocab_size))
             if rows.dtype != torch.bfloat16 or rows.shape[1] != c.hidden_size:
                 raise ValueError('Expected native BF16 token embeddings')
             f.write(rows.view(torch.int16).numpy().astype('<i2', copy=False).tobytes())
-    (sidecar / 'embedding.bf16.incoming').replace(sidecar / 'embedding.bf16')
+    # safetensors creates an owner-only file. Give the model's readers access
+    # to the controls while preserving the provisioning account's umask.
+    control.chmod((control.stat().st_mode & 0o600) | (embedding.stat().st_mode & 0o044))
+    control.replace(sidecar / 'control.safetensors')
+    embedding.replace(sidecar / 'embedding.bf16')
 
 
 def combine(files, output):
