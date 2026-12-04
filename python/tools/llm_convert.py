@@ -249,8 +249,11 @@ if __name__ == '__main__':
                         'auto-generates a test_input npz from its mlir and validates the '
                         'bmodel against an mlir-inferred reference')
     parser.add_argument('--only_mlir', action='store_true', help='only export mlir file, do not convert to bmodel')
-    parser.add_argument('--qsa_score_layer', type=int,
+    qsa_layers = parser.add_mutually_exclusive_group()
+    qsa_layers.add_argument('--qsa_score_layer', type=int,
                         help='export one Qwen4 MoE dense-prefill QSA score subgraph (zero-based layer)')
+    qsa_layers.add_argument('--qsa_index_layer', type=int,
+                        help='export one Qwen4 MoE unpadded prefill indexer with causal KV selection')
     parser.add_argument('--rvti', action='store_true',
                         help='enable rvti, only for cv84x6 and bm1690e')
     parser.add_argument("--again", action='store_true',
@@ -414,8 +417,8 @@ if __name__ == '__main__':
     if model_type == "qwen4_moe":
         from llm.Qwen4QsaConverter import validate_qsa_options
         validate_qsa_options(args, config.text_config)
-    elif args.qsa_score_layer is not None:
-        parser.error("--qsa_score_layer requires a qwen4_moe checkpoint")
+    elif args.qsa_score_layer is not None or args.qsa_index_layer is not None:
+        parser.error("QSA layer export requires a qwen4_moe checkpoint")
 
     # Qwen3 TP
     if (model_type == "qwen3" and args.distribute_strategy == "tp" and args.num_device > 1
