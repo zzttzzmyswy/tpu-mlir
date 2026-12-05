@@ -42,7 +42,7 @@ def compile_io(name, net, args, inputs, outputs, precision='F32'):
                    check=True)
 
 
-def pack_head(volume, start, count):
+def pack_head(volume, start, count, *, fit_scale=False):
     packed = np.empty((count, 3, 16), np.uint8)
     scales = np.empty((count, 1), np.float16)
     end = start + count
@@ -61,7 +61,7 @@ def pack_head(volume, start, count):
         for i in range(0, len(raw), 4096):
             values = (raw[i:i + 4096].astype(np.uint32) << 16).view(np.float32)
             dest = slice(lo - start + i, lo - start + i + len(values))
-            packed[dest], scales[dest] = pack_three_bit_rows(values)
+            packed[dest], scales[dest] = pack_three_bit_rows(values, fit_scale=fit_scale)
         written += hi - lo
     if written != count:
         raise ValueError('Head extends outside the official lexical tables')
@@ -72,6 +72,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('volume', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--fit-ple-scale', action='store_true',
+                        help='Fit a signed FP16 scale to each 3-bit lexical row')
     args = parser.parse_args()
     source, output = args.volume.resolve(), args.output.resolve()
     text = json.loads((source / 'config/config.json').read_text())['text_config']
@@ -106,7 +108,7 @@ def main():
                 for name, start, count in zip(names, offsets, counts):
                     with TemporaryDirectory(dir=build) as work:
                         os.chdir(work)
-                        pairs, scales = pack_head(volume, start, count)
+                        pairs, scales = pack_head(volume, start, count, fit_scale=args.fit_ple_scale)
                         np.savez(name + '.npz',
                                  pairs=pairs,
                                  scales=scales.view(np.uint16),

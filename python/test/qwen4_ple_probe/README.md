@@ -53,3 +53,5 @@ python "$compiler/python/test/qwen4_ple_probe/single.py" \
 ```
 
 The optional lexical file is the complete 17-network output of `full.py`. Omitting it rebuilds all heads. The output contains one BModel, its manifest and the five non-weight configuration and tokenizer files. The converter reads the final FlatBuffer and checks each executable subnet, core count and network name before publishing the directory.
+
+When building the lexical table from the checkpoint, `--fit-ple-scale` fits one signed FP16 scale per row by alternating code assignment and least-squares scale estimation. This retains the same physical size. Keep the default for replaying the original max-absolute 3-bit export.

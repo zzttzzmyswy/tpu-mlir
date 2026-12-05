@@ -154,10 +154,14 @@ def main():
     cli.add_argument('--lexical',
                      type=Path,
                      help='Reuse a validated complete 17-network lexical BModel')
+    cli.add_argument('--fit-ple-scale', action='store_true',
+                     help='Fit lexical row scales when rebuilding PLE from the checkpoint')
     cli.add_argument('--embedding', choices=('bf16', 'w4'), default='bf16')
     cli.add_argument('--capacity', default=2304, type=int)
     cli.add_argument('--jobs', default=1, type=int)
     args = cli.parse_args()
+    if args.lexical and args.fit_ple_scale:
+        cli.error('--fit-ple-scale requires building the lexical weights')
     if args.jobs < 1:
         cli.error('--jobs must be positive')
     args.checkpoint, args.volume, args.output = (p.resolve() for p in (args.checkpoint, args.volume,
@@ -193,7 +197,8 @@ def main():
         else:
             subprocess.run(
                 [sys.executable,
-                 Path(__file__).with_name('full.py'), args.volume, lexical],
+                 Path(__file__).with_name('full.py'), args.volume, lexical,
+                 *(['--fit-ple-scale'] if args.fit_ple_scale else [])],
                 check=True, env={**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path)})
         subprocess.run(['model_tool', '--combine', *parts, lexical, '-o', output / 'model.bmodel'],
                        check=True)

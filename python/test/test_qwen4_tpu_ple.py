@@ -42,6 +42,19 @@ class TpuPleTest(unittest.TestCase):
         np.testing.assert_array_equal(packed.ravel(), [0b01010101, 0b01100110, 0b00000111])
         self.assertEqual(scale.item(), 1.0)
 
+    def test_fitted_three_bit_scales_use_both_signs_and_preserve_zero_rows(self):
+        values = np.random.default_rng(32).normal(size=(32, 128)).astype(np.float32)
+        values[0] = 0
+        errors = []
+        for fitted in (False, True):
+            packed, scale = pack_three_bit_rows(values, fit_scale=fitted)
+            bits = np.unpackbits(packed, axis=2, bitorder='little').astype(np.float32)
+            decoded = (bits[:, 0] + 2 * bits[:, 1] - 4 * bits[:, 2]) * scale
+            np.testing.assert_array_equal(decoded[0], values[0])
+            errors.append(np.linalg.norm(decoded - values))
+        self.assertTrue((scale < 0).any() and (scale > 0).any())
+        self.assertLess(errors[1], errors[0])
+
     def test_packed_rows(self):
         x = np.array([[0, 0, 0, 0], [-7, -1, 0, 7], [2, 6, -4, -6]], np.float32)
         packed, scales = pack_rows(x)
