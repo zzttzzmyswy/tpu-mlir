@@ -89,7 +89,7 @@ def main():
         ],
                        check=True)
         subprocess.run([
-            'model_deploy.py', '--mlir', name + '.mlir', '--chip', 'cv84x6', '--num_core', '4',
+            'model_deploy.py', '--mlir', name + '.mlir', '--chip', 'cv84x6', '--num_core', '1',
             '--quantize', 'F32', '--model', name + '.bmodel'
         ],
                        check=True)
