@@ -1,0 +1,12 @@
+
+module @token_embedding attributes {module.FLOPs = 1024 : i64, module.addr_mode = "io_tag", module.asymmetric = false, module.chip = "cv84x6", module.cores = 1 : i64, module.devices = 1 : i64, module.high_precision = false, module.mode = "F32", module.platform = "LLM", module.q_group_size = 0 : i64, module.q_symmetric = false, module.state = "TPU_LOWERED", module.top_run_mode = "STATIC", module.weight_file = "embedding-raw.npz"} {
+  func.func @main(%arg0: tensor<8xsi32>) -> tensor<8x$WIDTHxf32> {
+    %none = "top.None"() : () -> none loc(unknown)
+    %i = "top.Input"(%arg0) : (tensor<8xsi32>) -> tensor<8xsi32> loc("row")
+
+    %w = "top.Weight"() : () -> tensor<$VOCABx$WIDTHxbf16> loc("bf16")
+    %rows = "tpu.Gather"(%w,%i,%none) {axis=0:si32,if_neg_index=false} : (tensor<$VOCABx$WIDTHxbf16>,tensor<8xsi32>,none) -> tensor<8x$WIDTHxbf16> loc("rows")
+    %out = "tpu.Cast"(%rows) {with_scale=false} : (tensor<8x$WIDTHxbf16>) -> tensor<8x$WIDTHxf32> loc("embedding")
+    return %out : tensor<8x$WIDTHxf32>
+  }
+}

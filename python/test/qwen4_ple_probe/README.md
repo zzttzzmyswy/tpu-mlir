@@ -42,3 +42,14 @@ python "$compiler/python/test/qwen4_ple_probe/sparse_gate.py" "$checkpoint" --la
 For a single decoder row, feed the dense network's logits to `qwen4_route`. It returns eight expert IDs in ascending accumulation order and their normalized FP32 weights. Dispatch the expert bank in that order. Feed the eight outputs, the weights, and the dense network's shared output, injection and skip tensors to `qwen4_merge`. The merge graph uses BF16 multiplication and BF16 rounding after each addition. Compiling this graph in F32 changes the residual.
 
 `qwen4_sparse_gate_3` takes four rows of the four-stream residual and returns the mixed hidden states and injection weights. The exporter reads the four gate weights for the selected sparse layer from the official checkpoint. The single-core graph implements the FP32 projections with elementwise multiplication and reduction.
+
+## Single-file decoder and vision export
+
+Use the official checkpoint and the verified reference volume. The output directory must be new. The converter builds all 40 decoder layers, each sparse projection and attention stage, the vision stem and 27 blocks, the merger, vocabulary projection and greedy selection. Each component targets one CV84X6 core. The BF16 embedding uses the original table directly. Pass `--embedding w4` for the smaller grouped W4 table.
+
+```sh
+python "$compiler/python/test/qwen4_ple_probe/single.py" \
+  "$checkpoint" "$volume" "$output" --jobs 4 --lexical "$validated_lexical"
+```
+
+The optional lexical file is the complete 17-network output of `full.py`. Omitting it rebuilds all heads. The output contains one BModel, its manifest and the five non-weight configuration and tokenizer files. The converter reads the final FlatBuffer and checks each executable subnet, core count and network name before publishing the directory.

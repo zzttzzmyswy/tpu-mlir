@@ -1,0 +1,222 @@
+"""Build an offline single-core CV84X6 Qwen4 BModel and its non-weight configuration."""
+import argparse
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+from shutil import copyfile
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+
+@contextmanager
+def working_in(folder):
+    previous = Path.cwd()
+    os.chdir(folder)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
+
+
+def build_stage(job):
+    import torch
+    from llm.ModelHandle import SafetensorsModelHandle
+    from llm.Qwen4Output import export_output_stage
+    from llm.Qwen4RoutedExperts import export_experts
+    from llm.Qwen4SplitAttention import export_split_attention
+    from llm.Qwen4Trunk import export_dense
+    from llm.Qwen4Vision import export_vision_stage
+    from controls import compile_controls
+    from exact_embedding import compile_embedding
+    from full import compile_io
+    from qsa import ProjectGroup, SelectBlocks
+    from sparse_gate import SparseGate
+    from routing import compile_routing
+
+    kind, index, args, work = job
+    config = json.loads((args.checkpoint / 'config.json').read_text())
+    text = SimpleNamespace(**config['text_config'])
+    vision = SimpleNamespace(**config['vision_config'])
+    loader = SafetensorsModelHandle(str(args.checkpoint))
+    scripts = Path(__file__).resolve().parent
+    with TemporaryDirectory(dir=work) as tmp, working_in(tmp):
+        folder = Path(tmp)
+        if kind in ('dense', 'expert', 'sparse'):
+            layer = int(index)
+            options = SimpleNamespace(out_dir=tmp,
+                                      chip='cv84x6',
+                                      num_core=1,
+                                      only_mlir=False,
+                                      qwen4_trunk_layer=layer,
+                                      qwen4_experts_layer=layer,
+                                      qsa_attention_layer=layer,
+                                      qwen4_precision='native-dense',
+                                      quantize='bf16',
+                                      seq_length=args.capacity,
+                                      chunk_length=1)
+            if kind == 'dense':
+                export_dense(options, text, loader)
+                if layer == 0:
+                    options.chunk_length = 8
+                    export_dense(options, text, loader)
+            elif kind == 'expert':
+                options.chunk_length = 1 if layer == 0 else 8
+                export_experts(options, text, loader)
+            else:
+                width = int(text.head_dim * text.rope_parameters['partial_rotary_factor'])
+                export_split_attention(options, text, loader, width)
+                group = ProjectGroup(text, layer, loader)
+                compile_io(f'qsa_group_{layer}', group,
+                           (torch.zeros(group.group, text.hidden_size),
+                            torch.zeros(group.group, width), torch.zeros(group.group, width)),
+                           ['hidden', 'cos', 'sin'], ['queries', 'compressed_key'])
+                prefix = f'model.language_model.layers.{layer}.attn_hyper_connection.'
+                names = ('hc_norm', 'input_mix_weight_down', 'input_mix_weight_up',
+                         'block_inject_weight')
+                weights = [
+                    torch.from_numpy(loader.read(prefix + n + '.weight')).float() for n in names
+                ]
+                gate = SparseGate(text.hc_count, text.rms_norm_eps, *weights)
+                compile_io(f'qwen4_sparse_gate_{layer}', gate,
+                           torch.zeros(1, text.hc_count * text.hidden_size), ['residual'],
+                           ['mixed', 'injection'])
+        elif kind == 'vision':
+            export_vision_stage(vision, loader, index, (16, 16), folder, 1)
+        elif kind == 'output':
+            export_output_stage(text, loader, None if index == 'mix' else index, folder, 1)
+        elif kind == 'embedding':
+            if args.embedding == 'bf16':
+                compile_embedding(args.volume, text)
+            else:
+                subprocess.run([sys.executable, scripts / 'embedding.py', args.volume], check=True,
+                               env={**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path)})
+        elif kind == 'controls':
+            preprocess = json.loads((args.volume / 'config/preprocessor_config.json').read_text())
+            compile_controls(text, vision, preprocess, args.capacity)
+            compile_routing(config['text_config'])
+
+            class Positions(SelectBlocks):
+
+                def forward(self, query, keys, count):
+                    return super().forward(query, keys, count).int()
+
+            select = Positions(text, args.capacity)
+            compile_io('qsa_select', select,
+                       (torch.zeros(text.indexer_n_heads, select.dim),
+                        torch.zeros(len(select.groups), select.dim), torch.ones(1)),
+                       ['query', 'keys', 'count'], ['indices'])
+        models = []
+        for file in sorted([*folder.glob('*.bmodel'), *folder.glob('*/*.bmodel')]):
+            if kind == 'sparse' and file.stem == f'qsa_project_{index}':
+                continue
+            target = work / file.name
+            file.rename(target)
+            models.append(target)
+        if not models:
+            raise RuntimeError(f'No BModel generated for {kind} {index}')
+        return models
+
+
+def graph_names(model):
+    from debugger import bmodel_fbs as fb
+    with model.open('rb') as f:
+        magic, header_size, metadata_size = struct.unpack('<III', f.read(12))
+        if magic != 0xff55aaee:
+            raise ValueError('Invalid BModel header')
+        f.seek(header_size)
+        descriptor = fb.Model.GetRootAsModel(f.read(metadata_size), 0)
+    names = set()
+    for i in range(descriptor.NetLength()):
+        net = descriptor.Net(i)
+        if net.ParameterLength() != 1:
+            raise ValueError('Expected one static stage per network')
+        stage = net.Parameter(0)
+        name = net.Name().decode()
+        if name in names or stage.CoreNum() > 1 or stage.IsDynamic():
+            raise ValueError(f'Invalid single-core stage {name}')
+        for index in range(stage.SubNetLength()):
+            subnet = stage.SubNet(index)
+            if subnet.SubnetMode() != 0 or subnet.CpuParamLength():
+                raise ValueError(f'Unexpected non-TPU subnet in {name}')
+        names.add(name)
+    return names
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('checkpoint', type=Path)
+    cli.add_argument('volume', type=Path, help='Verified reference volume')
+    cli.add_argument('output', type=Path, help='New deployment directory')
+    cli.add_argument('--lexical',
+                     type=Path,
+                     help='Reuse a validated complete 17-network lexical BModel')
+    cli.add_argument('--embedding', choices=('bf16', 'w4'), default='bf16')
+    cli.add_argument('--capacity', default=2304, type=int)
+    cli.add_argument('--jobs', default=1, type=int)
+    args = cli.parse_args()
+    if args.jobs < 1:
+        cli.error('--jobs must be positive')
+    args.checkpoint, args.volume, args.output = (p.resolve() for p in (args.checkpoint, args.volume,
+                                                                       args.output))
+    if args.lexical:
+        args.lexical = args.lexical.resolve(strict=True)
+    config = json.loads((args.checkpoint / 'config.json').read_text())
+    t, v = config['text_config'], config['vision_config']
+    if t['ple_layer_ids'] != [2] or t['layer_types'][0] != 'linear_attention':
+        cli.error('Unexpected Qwen4 lexical or first-layer layout')
+    if args.capacity < t['indexer_budget']:
+        cli.error('Capacity must cover the indexer budget')
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=args.output.parent) as tmp:
+        work = Path(tmp)
+        output = work / 'deployment'
+        output.mkdir()
+        jobs = [('dense', i) for i in range(len(t['layer_types']))]
+        jobs += [('expert', i) for i in range(len(t['layer_types']))]
+        jobs += [('sparse', i) for i, kind in enumerate(t['layer_types'])
+                 if kind == 'full_attention']
+        jobs += [('output', i) for i in ['mix', *range(0, t['vocab_size'], 16384)]]
+        jobs += [('vision', s) for s in ['stem', *range(v['depth']), 'merger']]
+        jobs += [('embedding', 0), ('controls', 0)]
+        with ProcessPoolExecutor(max_workers=args.jobs) as pool:
+            stages = pool.map(build_stage, [(k, i, args, work) for k, i in jobs])
+            parts = [file for stage in stages for file in stage]
+        lexical = work / 'lexical.bmodel'
+        if args.lexical:
+            copyfile(args.lexical, lexical)
+        else:
+            subprocess.run(
+                [sys.executable,
+                 Path(__file__).with_name('full.py'), args.volume, lexical],
+                check=True, env={**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path)})
+        subprocess.run(['model_tool', '--combine', *parts, lexical, '-o', output / 'model.bmodel'],
+                       check=True)
+        names = graph_names(output / 'model.bmodel')
+        expected = {f'ple_head_{i:02d}' for i in range(16)} | {'ple_ids'} | {p.stem for p in parts}
+        if names != expected:
+            raise ValueError(f'Network inventory differs: {names ^ expected}')
+        (output / 'model-manifest.json').write_text(
+            json.dumps(dict(model='model.bmodel',
+                            capacity=args.capacity,
+                            tile=1,
+                            grid=[16, 16],
+                            logits_slab=16384,
+                            indexer='tpu-qsa',
+                            network_count=len(names)),
+                       indent=2))
+        (output / 'config').mkdir()
+        for name in ('config.json', 'preprocessor_config.json', 'tokenizer_config.json',
+                     'generation_config.json', 'tiktoken.model'):
+            copyfile(args.volume / 'config' / name, output / 'config' / name)
+        output.rename(args.output)
+
+
+if __name__ == '__main__':
+    main()

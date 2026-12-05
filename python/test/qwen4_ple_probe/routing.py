@@ -39,13 +39,9 @@ class MergeExperts(nn.Module):
         return (skip.bfloat16() + update.flatten(1)).float()
 
 
-def main():
+def compile_routing(cfg):
     from full import compile_io
 
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('config', type=Path, help='Official config.json')
-    args = parser.parse_args()
-    cfg = json.loads(args.config.read_text())['text_config']
     width, streams = cfg['hidden_size'], cfg['hc_count']
     k = cfg['num_experts_per_tok']
     compile_io('qwen4_route', DispatchExperts(k), torch.zeros(1, cfg['num_experts']),
@@ -54,6 +50,13 @@ def main():
                (torch.zeros(1, k, width), torch.zeros(1, k), torch.zeros(1, width),
                 torch.zeros(1, streams), torch.zeros(1, streams * width)),
                ['experts', 'weights', 'shared', 'injection', 'skip'], ['residual'], precision='BF16')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('config', type=Path, help='Official config.json')
+    args = parser.parse_args()
+    compile_routing(json.loads(args.config.read_text())['text_config'])
 
 
 if __name__ == '__main__':
