@@ -10,6 +10,7 @@ import sys
 import time
 
 from PIL import Image
+from filelock import FileLock
 
 
 def load_tokenizer(folder):
@@ -60,11 +61,12 @@ def generate(directory, prompts, image, limit, output):
     # The simulator defaults to 4 GiB. Use a power-of-two arena for larger models.
     arena = os.environ.setdefault('CMODEL_GLOBAL_MEM_SIZE',
                                   str(1 << max(32, required.bit_length())))
-    runner.link_cmodel_so('CV84X6')
-    runner.link_custom_so('CV84X6')
-    runner.link_bmlib_so('CV84X6')
-    import pyruntime_bm
-    runner.bind_cmodel_so('CV84X6')
+    with FileLock('/tmp/cmodel_so.lock'):
+        runner.link_cmodel_so('CV84X6')
+        runner.link_custom_so('CV84X6')
+        runner.link_bmlib_so('CV84X6')
+        import pyruntime_bm
+        runner.bind_cmodel_so('CV84X6')
     torch.set_num_threads(1)
 
     def open_model(path):
