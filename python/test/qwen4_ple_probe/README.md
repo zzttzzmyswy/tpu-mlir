@@ -1,0 +1,29 @@
+## Qwen4 lexical lookup on CV84X6
+
+Use an empty output directory and the pinned Qwen4 offline reference volume. The exporter reads the three hash multipliers, the 16 head widths and 1,024 official BF16 rows spanning the requested physical table boundary. The source revision used for validation was `849378c8db0d4537b7c6731738147378729d8920`.
+
+```sh
+python "$compiler/python/test/qwen4_ple_probe/build.py" "$volume" --boundary 1
+model_tool --info ple_probe.bmodel
+```
+
+The compile environment needs the repository's Python modules and TPU-MLIR tools on its paths. The native A16Gather compiler needs a writable PPL cache.
+
+| Network | Input | Output |
+| --- | --- | --- |
+| `ple_hash` | Eight raw token windows, INT32, ordered current, previous, older. Use EOS for missing history. | Head-local row numbers, shape [8, 16]. Every supported head width is below the exact integer limit of FP32. |
+| `ple_portable` | Eight INT32 indices into the 1,024-row fixture. Row 512 is the first row of the next physical table. | Shape [8, 128], FP32. The TPU reads packed bytes and scales, expands each byte into two signed nibbles, then multiplies by the row scale. |
+
+The `ple_three` network accepts the same lookup indices and packs eight signed 3-bit channels into three bytes. The combined probe exposes all three networks independently. Deploying the whole model requires mapping head-local indices to the full tables and wiring the resulting embeddings into the decoder. `ple_gather.bmodel` is a separate native A16Gather comparison that rounds its output to FP16.
+
+## Complete lexical tables and QSA
+
+```sh
+python "$compiler/python/test/qwen4_ple_probe/full.py" "$volume" "$output/lexical.bmodel"
+python "$compiler/python/test/qwen4_ple_probe/embedding.py" "$volume"
+python "$compiler/python/test/qwen4_ple_probe/qsa.py" "$checkpoint" --layer 3 --capacity 2304
+```
+
+The full lexical exporter packs all 160,003,584 physical rows, including 498 trailing rows outside the hash vocabulary. It builds one network per head. `ple_ids` returns 16 contiguous INT32 vectors. Dispatch each vector to the corresponding `ple_head_XX`. Bind the first 15 head outputs to the matching input ports on the last head, which assembles the complete embedding on the TPU. The resulting BModel contains its own scales and coefficients.
+
+The QSA probe accepts a checkpoint directory with the official configuration and indexer weights. `qsa_group` projects four hidden states, applies normalization and RoPE, and returns four queries and one compressed key. Submit a key to the cache once its group is complete. `qsa_select` takes one projected query, the key cache and the current valid-token count. It computes scores in FP32, applies the causal mask and returns physical positions in score order plus the incomplete tail. These subnets use multiply and reduction operations for FP32 projections and scores.
