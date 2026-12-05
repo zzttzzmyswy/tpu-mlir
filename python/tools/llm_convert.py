@@ -71,6 +71,7 @@ LLM_CONVERTERS = [
         "force_dynamic": False,
         "pixel_multiple": 32
     }),
+    (("qwen4_moe", ), "llm.Qwen4QsaConverter", "Qwen4QsaConverter", {"default_max_shape": (256, 256)}),
     (("qwen2_5_omni", ), "llm.Qwen2_5OConverter", "Qwen2_5OConverter", {}),
     (("qwen3_asr", ), "llm.Qwen3AsrConverter", "Qwen3AsrConverter", {}),
     (("qwen3_tts", ), "llm.Qwen3TTSConverter", "Qwen3TTSConverter", {}),
@@ -248,6 +249,22 @@ if __name__ == '__main__':
                         'auto-generates a test_input npz from its mlir and validates the '
                         'bmodel against an mlir-inferred reference')
     parser.add_argument('--only_mlir', action='store_true', help='only export mlir file, do not convert to bmodel')
+    qsa_layers = parser.add_mutually_exclusive_group()
+    qsa_layers.add_argument('--qwen4_offline_layout', help='build the whole model using the official PLE shard layout')
+    qsa_layers.add_argument('--qwen4_vision_stage',
+                            help='export the Qwen4 image stem, a zero-based block, or the merger')
+    qsa_layers.add_argument('--qwen4_trunk_layer', type=int,
+                            help='export the Qwen4 recurrent decoder front or post-attention MoE front')
+    qsa_layers.add_argument('--qwen4_experts_layer', type=int,
+                            help='export the indexed W4/128 Qwen4 routed expert bank')
+    parser.add_argument('--qwen4_precision', choices=['native-dense', 'gates-router-native-others-w8'],
+                        help='mixed precision policy for --qwen4_trunk_layer')
+    qsa_layers.add_argument('--qsa_score_layer', type=int,
+                        help='export one Qwen4 MoE dense-prefill QSA score subgraph (zero-based layer)')
+    qsa_layers.add_argument('--qsa_index_layer', type=int,
+                        help='export one Qwen4 MoE unpadded prefill indexer with causal KV selection')
+    qsa_layers.add_argument('--qsa_attention_layer', type=int,
+                        help='export Qwen4 prefill/decode projections and attention using CPU-selected KV positions')
     parser.add_argument('--rvti', action='store_true',
                         help='enable rvti, only for cv84x6 and bm1690e')
     parser.add_argument("--again", action='store_true',
@@ -408,6 +425,14 @@ if __name__ == '__main__':
         model_type = config.model_type
 
     module_name, class_name, opts = find_converter_spec(model_type)
+    if model_type == "qwen4_moe":
+        from llm.Qwen4QsaConverter import validate_qsa_options
+        validate_qsa_options(args, config.text_config)
+    elif any(layer is not None for layer in
+             (args.qsa_score_layer, args.qsa_index_layer, args.qsa_attention_layer,
+              args.qwen4_trunk_layer, args.qwen4_experts_layer, args.qwen4_precision,
+              args.qwen4_vision_stage, args.qwen4_offline_layout)):
+        parser.error("QSA layer export requires a qwen4_moe checkpoint")
 
     # Qwen3 TP
     if (model_type == "qwen3" and args.distribute_strategy == "tp" and args.num_device > 1
