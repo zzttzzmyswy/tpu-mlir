@@ -22,7 +22,7 @@ class RowIndices(PleHash):
         return super().forward(windows).transpose(0, 1).int()
 
 
-def compile_io(name, net, args, inputs, outputs):
+def compile_io(name, net, args, inputs, outputs, precision='F32'):
     torch.onnx.export(net,
                       args,
                       name + '.onnx',
@@ -37,7 +37,7 @@ def compile_io(name, net, args, inputs, outputs):
                    check=True)
     subprocess.run([
         'model_deploy.py', '--mlir', name + '.mlir', '--chip', 'cv84x6', '--num_core', '1',
-        '--quantize', 'F32', '--model', name + '.bmodel'
+        '--quantize', precision, '--model', name + '.bmodel'
     ],
                    check=True)
 

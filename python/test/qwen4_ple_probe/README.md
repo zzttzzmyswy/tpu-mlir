@@ -29,3 +29,16 @@ The full lexical exporter packs all 160,003,584 physical rows, including 498 tra
 The QSA probe accepts a checkpoint directory with the official configuration and indexer weights. `qsa_group` projects four hidden states, applies normalization and RoPE, and returns four queries and one compressed key. Submit a key to the cache once its group is complete. `qsa_select` takes one projected query, the key cache and the current valid-token count. It computes scores in FP32, applies the causal mask and returns physical positions in score order plus the incomplete tail. These subnets use multiply and reduction operations for FP32 projections and scores.
 
 The CV84X6 exporters compile `ple_ids`, `qsa_group`, and `qsa_select` for one TPU core. On the board, four-core `ple_ids` and `qsa_group` each timed out on their first dispatch. The single-core builds completed the full lexical lookup and both 2,077- and 2,304-token QSA cases on the same inputs. All selected sets matched the stable FP32 reference. For nonzero inputs, full ordering matched 28 of 29 and 247 of 256 over-budget rows respectively.
+
+## Decoder routing and sparse attention gate
+
+Run each exporter in a writable output directory with the same compiler environment.
+
+```sh
+python "$compiler/python/test/qwen4_ple_probe/routing.py" "$volume/config/config.json"
+python "$compiler/python/test/qwen4_ple_probe/sparse_gate.py" "$checkpoint" --layer 3
+```
+
+For a single decoder row, feed the dense network's logits to `qwen4_route`. It returns eight expert IDs in ascending accumulation order and their normalized FP32 weights. Dispatch the expert bank in that order. Feed the eight outputs, the weights, and the dense network's shared output, injection and skip tensors to `qwen4_merge`. The merge graph uses BF16 multiplication and BF16 rounding after each addition. Compiling this graph in F32 changes the residual.
+
+`qwen4_sparse_gate_3` takes four rows of the four-stream residual and returns the mixed hidden states and injection weights. The exporter reads the four gate weights for the selected sparse layer from the official checkpoint. The single-core graph implements the FP32 projections with elementwise multiplication and reduction.
