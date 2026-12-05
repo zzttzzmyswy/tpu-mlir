@@ -65,7 +65,6 @@ def build_stage(job):
                     options.chunk_length = 8
                     export_dense(options, text, loader)
             elif kind == 'expert':
-                options.chunk_length = 1 if layer == 0 else 8
                 export_experts(options, text, loader)
             else:
                 width = int(text.head_dim * text.rope_parameters['partial_rotary_factor'])

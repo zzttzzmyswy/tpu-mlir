@@ -45,7 +45,7 @@ For a single decoder row, feed the dense network's logits to `qwen4_route`. It r
 
 ## Single-file decoder and vision export
 
-Use the official checkpoint and the verified reference volume. The output directory must be new. The converter builds all 40 decoder layers, each sparse projection and attention stage, the vision stem and 27 blocks, the merger, vocabulary projection and greedy selection. Each component targets one CV84X6 core. The BF16 embedding uses the original table directly. Pass `--embedding w4` for the smaller grouped W4 table.
+Use the official checkpoint and the verified reference volume. The output directory must be new. The converter builds all 40 decoder layers, each sparse projection and attention stage, the vision stem and 27 blocks, the merger, vocabulary projection and greedy selection. Each component targets one CV84X6 core. The decoder uses one row per routed expert bank. On CV84X6 the eight-row MLP can return incorrect values with the mailbox reporting success. Replaying the same real hidden state and expert IDs on the single-row bank isolates that error. The BF16 embedding uses the original table directly. Pass `--embedding w4` for the smaller grouped W4 table.
 
 ```sh
 python "$compiler/python/test/qwen4_ple_probe/single.py" \
