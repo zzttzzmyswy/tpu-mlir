@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from llm.Qwen4Ple import Qwen4PleVolume
-from llm.Qwen4TpuPle import PleHash, pack_three_bit_rows
+from llm.Qwen4TpuPle import PleHash, pack_ple_planes
 from utils.mlir_shell import mlir_to_model
 
 
@@ -42,8 +42,8 @@ def compile_io(name, net, args, inputs, outputs, precision='F32'):
                    check=True)
 
 
-def pack_head(volume, start, count, *, fit_scale=False):
-    packed = np.empty((count, 3, 16), np.uint8)
+def pack_head(volume, start, count, *, bits=3, fit_scale=False):
+    packed = np.empty((count, bits, 16), np.uint8)
     scales = np.empty((count, 1), np.float16)
     end = start + count
     written = 0
@@ -61,7 +61,7 @@ def pack_head(volume, start, count, *, fit_scale=False):
         for i in range(0, len(raw), 4096):
             values = (raw[i:i + 4096].astype(np.uint32) << 16).view(np.float32)
             dest = slice(lo - start + i, lo - start + i + len(values))
-            packed[dest], scales[dest] = pack_three_bit_rows(values, fit_scale=fit_scale)
+            packed[dest], scales[dest] = pack_ple_planes(values, bits, fit_scale=fit_scale)
         written += hi - lo
     if written != count:
         raise ValueError('Head extends outside the official lexical tables')
@@ -72,8 +72,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('volume', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--ple-bits', type=int, choices=(3, 4), default=3)
     parser.add_argument('--fit-ple-scale', action='store_true',
-                        help='Fit a signed FP16 scale to each 3-bit lexical row')
+                        help='Fit a signed FP16 scale to each lexical row')
     args = parser.parse_args()
     source, output = args.volume.resolve(), args.output.resolve()
     text = json.loads((source / 'config/config.json').read_text())['text_config']
@@ -108,15 +109,19 @@ def main():
                 for name, start, count in zip(names, offsets, counts):
                     with TemporaryDirectory(dir=build) as work:
                         os.chdir(work)
-                        pairs, scales = pack_head(volume, start, count, fit_scale=args.fit_ple_scale)
+                        pairs, scales = pack_head(volume, start, count, bits=args.ple_bits,
+                                                  fit_scale=args.fit_ple_scale)
+                        weights = np.array([1 << i for i in range(args.ple_bits)], dtype=np.float32)
+                        weights[-1] *= -1
                         np.savez(name + '.npz',
                                  pairs=pairs,
                                  scales=scales.view(np.uint16),
                                  bits=bits.astype(np.float32),
-                                 bit_weights=np.array([1, 2, -4], np.float32).reshape(1, 3, 1, 1))
+                                 bit_weights=weights.reshape(1, args.ple_bits, 1, 1))
                         del pairs, scales
                         previous = len(names) - 1 if name == names[-1] else 0
-                        Path('input.mlir').write_text(render_lookup(name, count, previous))
+                        Path('input.mlir').write_text(
+                            render_lookup(name, count, previous, bits=args.ple_bits))
                         mlir_to_model(tpu_mlir='input.mlir',
                                       final_mlir='final.mlir',
                                       bmodel_path=str(build / (name + '.bmodel')),

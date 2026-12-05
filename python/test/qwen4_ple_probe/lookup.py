@@ -3,7 +3,9 @@ from pathlib import Path
 from string import Template
 
 
-def render_lookup(name, rows, preceding_heads=0):
+def render_lookup(name, rows, preceding_heads=0, *, bits=3):
+    if bits not in (3, 4):
+        raise ValueError('Expected three or four lexical bit planes')
     row_type = 'tensor<8x128xf32>'
     args = [f', %arg{i + 1}: {row_type}' for i in range(preceding_heads)]
     inputs = [
@@ -20,6 +22,7 @@ def render_lookup(name, rows, preceding_heads=0):
     template = Template(Path(__file__).with_name('three.mlir.in').read_text())
     return template.substitute(name=name,
                                rows=rows,
+                               planes=bits,
                                extra_args=''.join(args),
                                extra_inputs=''.join(inputs),
                                width=width,

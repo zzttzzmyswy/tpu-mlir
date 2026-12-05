@@ -25,7 +25,7 @@ class OutputMix(nn.Module):
         return (x * gate.sigmoid()).reshape(-1, self.count, self.width).mean(1)
 
 
-def export_output_stage(config, loader, start, directory, cores, slab=16384):
+def export_output_stage(config, loader, start, directory, cores, slab=16384, *, compact_head=False):
     if start is None:
         net = OutputMix(config)
         prefix = 'model.language_model.hyper_connection_mixer.'
@@ -58,9 +58,12 @@ def export_output_stage(config, loader, start, directory, cores, slab=16384):
     ],
                    cwd=folder,
                    check=True)
+    precision = ['--quantize', 'BF16']
+    if start is not None and compact_head:
+        precision = ['--quantize', 'W8BF16', '--q_group_size', '128', '--q_symmetric']
     subprocess.run([
         'model_deploy.py', '--mlir', name + '.mlir', '--chip', 'cv84x6', '--num_core',
-        str(cores), '--quantize', 'BF16', '--model', name + '.bmodel'
+        str(cores), *precision, '--model', name + '.bmodel'
     ],
                    cwd=folder,
                    check=True)

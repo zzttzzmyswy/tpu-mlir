@@ -23,23 +23,31 @@ def pack_rows(values):
 
 def pack_three_bit_rows(values, *, fit_scale=False):
     """Store eight signed 3-bit values as three little-endian bit planes."""
+    return pack_ple_planes(values, 3, fit_scale=fit_scale)
+
+
+def pack_ple_planes(values, bits, *, fit_scale=False):
+    """Quantize lexical rows with one FP16 scale and a signed little-endian code."""
+    if bits not in (3, 4):
+        raise ValueError('Expected three or four lexical bit planes')
+    bound = 1 << (bits - 1)
     if values.ndim != 2 or values.shape[1] % 8:
         raise ValueError('Expected a matrix with a channel count divisible by eight')
     if fit_scale:
-        # Orient the wider side of each row toward the extra negative code (-4).
+        # Orient the wider side of each row toward the extra negative code.
         direction = np.where(values.min(1, keepdims=True) + values.max(1, keepdims=True) > 0,
                              np.float32(-1), np.float32(1))
         x = values * direction
-        scale = np.sqrt(np.mean(x * x, axis=1, keepdims=True)) * np.float32(.65)
+        scale = np.sqrt(np.mean(x * x, axis=1, keepdims=True)) * np.float32(.65 if bits == 3 else .34)
         for _ in range(6):
-            q = np.rint(x / np.maximum(scale, 1e-20)).clip(-4, 3)
+            q = np.rint(x / np.maximum(scale, 1e-20)).clip(-bound, bound - 1)
             scale = (x * q).sum(1, keepdims=True) / np.maximum((q * q).sum(1, keepdims=True), 1)
         scale = scale.astype(np.float16)
-        codes = np.rint(x / np.maximum(scale.astype(np.float32), 1e-20)).clip(-4, 3).astype(np.int8)
+        codes = np.rint(x / np.maximum(scale.astype(np.float32), 1e-20)).clip(-bound, bound - 1).astype(np.int8)
         scale = (scale * direction).astype(np.float16)
     else:
-        codes, scale = _quantize_rows(values, 3)
-    planes = [np.packbits((codes >> bit) & 1, axis=1, bitorder='little') for bit in range(3)]
+        codes, scale = _quantize_rows(values, bound - 1)
+    planes = [np.packbits((codes >> bit) & 1, axis=1, bitorder='little') for bit in range(bits)]
     return np.stack(planes, axis=1), scale
 
 

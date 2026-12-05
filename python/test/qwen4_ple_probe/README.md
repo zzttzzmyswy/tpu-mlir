@@ -55,3 +55,5 @@ python "$compiler/python/test/qwen4_ple_probe/single.py" \
 The optional lexical file is the complete 17-network output of `full.py`. Omitting it rebuilds all heads. The output contains one BModel, its manifest and the five non-weight configuration and tokenizer files. The converter reads the final FlatBuffer and checks each executable subnet, core count and network name before publishing the directory.
 
 When building the lexical table from the checkpoint, `--fit-ple-scale` fits one signed FP16 scale per row by alternating code assignment and least-squares scale estimation. This retains the same physical size. Keep the default for replaying the original max-absolute 3-bit export.
+
+For a four-bit lexical table, build with `--ple-bits 4 --fit-ple-scale`. The CV84X6 capacity profile pairs this with `--embedding w8 --compact-text`. This uses grouped W8 for the token embedding, vocabulary projection and supported dense decoder matrices. Hyperconnection gates and router precision follow the existing selective decoder policy. Routed experts retain their grouped W4 weights. The same service runtime can load either layout.

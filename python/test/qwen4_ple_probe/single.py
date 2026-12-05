@@ -55,7 +55,8 @@ def build_stage(job):
                                       qwen4_trunk_layer=layer,
                                       qwen4_experts_layer=layer,
                                       qsa_attention_layer=layer,
-                                      qwen4_precision='native-dense',
+                                      qwen4_precision=('gates-router-native-others-w8' if args.compact_text
+                                                       else 'native-dense'),
                                       quantize='bf16',
                                       seq_length=args.capacity,
                                       chunk_length=1)
@@ -87,12 +88,14 @@ def build_stage(job):
         elif kind == 'vision':
             export_vision_stage(vision, loader, index, (16, 16), folder, 1)
         elif kind == 'output':
-            export_output_stage(text, loader, None if index == 'mix' else index, folder, 1)
+            export_output_stage(text, loader, None if index == 'mix' else index, folder, 1,
+                                compact_head=args.compact_text)
         elif kind == 'embedding':
             if args.embedding == 'bf16':
                 compile_embedding(args.volume, text)
             else:
-                subprocess.run([sys.executable, scripts / 'embedding.py', args.volume], check=True,
+                subprocess.run([sys.executable, scripts / 'embedding.py', args.volume,
+                                '--bits', args.embedding[1:]], check=True,
                                env={**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path)})
         elif kind == 'controls':
             preprocess = json.loads((args.volume / 'config/preprocessor_config.json').read_text())
@@ -154,14 +157,17 @@ def main():
     cli.add_argument('--lexical',
                      type=Path,
                      help='Reuse a validated complete 17-network lexical BModel')
+    cli.add_argument('--compact-text', action='store_true',
+                     help='Use grouped W8 for supported decoder and vocabulary matrices')
+    cli.add_argument('--ple-bits', type=int, choices=(3, 4), default=3)
     cli.add_argument('--fit-ple-scale', action='store_true',
                      help='Fit lexical row scales when rebuilding PLE from the checkpoint')
-    cli.add_argument('--embedding', choices=('bf16', 'w4'), default='bf16')
+    cli.add_argument('--embedding', choices=('bf16', 'w4', 'w8'), default='bf16')
     cli.add_argument('--capacity', default=2304, type=int)
     cli.add_argument('--jobs', default=1, type=int)
     args = cli.parse_args()
-    if args.lexical and args.fit_ple_scale:
-        cli.error('--fit-ple-scale requires building the lexical weights')
+    if args.lexical and (args.fit_ple_scale or args.ple_bits != 3):
+        cli.error('Lexical precision options require rebuilding the lexical weights')
     if args.jobs < 1:
         cli.error('--jobs must be positive')
     args.checkpoint, args.volume, args.output = (p.resolve() for p in (args.checkpoint, args.volume,
@@ -198,7 +204,7 @@ def main():
             subprocess.run(
                 [sys.executable,
                  Path(__file__).with_name('full.py'), args.volume, lexical,
-                 *(['--fit-ple-scale'] if args.fit_ple_scale else [])],
+                 '--ple-bits', str(args.ple_bits), *(['--fit-ple-scale'] if args.fit_ple_scale else [])],
                 check=True, env={**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path)})
         subprocess.run(['model_tool', '--combine', *parts, lexical, '-o', output / 'model.bmodel'],
                        check=True)

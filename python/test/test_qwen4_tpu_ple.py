@@ -55,6 +55,41 @@ class TpuPleTest(unittest.TestCase):
         self.assertTrue((scale < 0).any() and (scale > 0).any())
         self.assertLess(errors[1], errors[0])
 
+    def test_four_planes_reduce_error_with_the_same_signed_scale_layout(self):
+        from llm.Qwen4TpuPle import pack_ple_planes
+        from qwen4_ple_probe.lookup import render_lookup
+
+        x = np.random.default_rng(41).normal(size=(16, 128)).astype(np.float32)
+        x[0] = 0
+        errors = []
+        for bits in (3, 4):
+            encoded, scales = pack_ple_planes(x, bits, fit_scale=True)
+            self.assertEqual(encoded.shape, (16, bits, 16))
+            self.assertEqual(scales.dtype, np.float16)
+            planes = np.unpackbits(encoded, axis=-1, bitorder='little').astype(np.float32)
+            weights = np.array([1 << i for i in range(bits)], np.float32)
+            weights[-1] *= -1
+            values = (planes * weights[None, :, None]).sum(1) * scales
+            np.testing.assert_array_equal(values[0], x[0])
+            errors.append(np.linalg.norm(values - x))
+            graph = render_lookup('lookup', 16, 15, bits=bits)
+            self.assertIn(f'16x{bits}x16xui8', graph)
+            self.assertIn('8x2048xf32', graph)
+        self.assertLess(errors[1], .65 * errors[0])
+
+    def test_signed_byte_embedding_uses_one_fp16_scale_per_group(self):
+        from qwen4_ple_probe.embedding import pack_embedding_groups
+
+        x = np.zeros((2, 128), dtype=np.float32)
+        x[1] = np.arange(-64, 64)
+        codes, scales = pack_embedding_groups(x, 8)
+        self.assertEqual(codes.shape, (2, 128))
+        self.assertEqual(scales.shape, (2, 1))
+        self.assertEqual(scales.dtype, np.float16)
+        decoded = (codes.astype(np.float32) - 128) * scales
+        np.testing.assert_array_equal(decoded[0], x[0])
+        self.assertLess(np.abs(decoded - x).max(), .26)
+
     def test_packed_rows(self):
         x = np.array([[0, 0, 0, 0], [-7, -1, 0, 7], [2, 6, -4, -6]], np.float32)
         packed, scales = pack_rows(x)
