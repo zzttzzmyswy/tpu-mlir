@@ -46,7 +46,7 @@ def build_stage(job):
     scripts = Path(__file__).resolve().parent
     with TemporaryDirectory(dir=work) as tmp, working_in(tmp):
         folder = Path(tmp)
-        if kind in ('dense', 'expert', 'sparse'):
+        if kind in ('dense', 'expert', 'sparse', 'fused'):
             layer = int(index)
             options = SimpleNamespace(out_dir=tmp,
                                       chip='cv84x6',
@@ -60,7 +60,10 @@ def build_stage(job):
                                       quantize='bf16',
                                       seq_length=args.capacity,
                                       chunk_length=1)
-            if kind == 'dense':
+            if kind == 'fused':
+                from fuse_decode import compile_layer
+                compile_layer(options, text, loader, work / 'routing')
+            elif kind == 'dense':
                 export_dense(options, text, loader)
                 if layer == 0:
                     options.chunk_length = 8
@@ -163,11 +166,15 @@ def main():
     cli.add_argument('--fit-ple-scale', action='store_true',
                      help='Fit lexical row scales when rebuilding PLE from the checkpoint')
     cli.add_argument('--embedding', choices=('bf16', 'w4', 'w8'), default='bf16')
+    cli.add_argument('--fuse-decode', action='store_true',
+                     help='Join scalar compact-text layers 1–39 in the TPU graph')
     cli.add_argument('--capacity', default=2304, type=int)
     cli.add_argument('--jobs', default=1, type=int)
     args = cli.parse_args()
     if args.lexical and (args.fit_ple_scale or args.ple_bits != 3):
         cli.error('Lexical precision options require rebuilding the lexical weights')
+    if args.fuse_decode and not args.compact_text:
+        cli.error('--fuse-decode requires --compact-text')
     if args.jobs < 1:
         cli.error('--jobs must be positive')
     args.checkpoint, args.volume, args.output = (p.resolve() for p in (args.checkpoint, args.volume,
@@ -187,8 +194,19 @@ def main():
         work = Path(tmp)
         output = work / 'deployment'
         output.mkdir()
-        jobs = [('dense', i) for i in range(len(t['layer_types']))]
-        jobs += [('expert', i) for i in range(len(t['layer_types']))]
+        layers = range(len(t['layer_types']))
+        fused_layers = list(layers[1:]) if args.fuse_decode else []
+        if fused_layers:
+            from routing import compile_routing
+            from utils.mlir_shell import mlir_lowering
+            controls = work / 'routing'
+            controls.mkdir()
+            with working_in(controls):
+                compile_routing(t)
+                for name, mode in [('route', 'F32'), ('merge', 'BF16')]:
+                    mlir_lowering(f'qwen4_{name}.mlir', f'{name}.mlir', mode, 'cv84x6', num_core=1)
+        jobs = [(kind, i) for kind in ('dense', 'expert') for i in layers if i not in fused_layers]
+        jobs += [('fused', i) for i in fused_layers]
         jobs += [('sparse', i) for i, kind in enumerate(t['layer_types'])
                  if kind == 'full_attention']
         jobs += [('output', i) for i in ['mix', *range(0, t['vocab_size'], 16384)]]
@@ -219,7 +237,8 @@ def main():
                             grid=[16, 16],
                             logits_slab=16384,
                             indexer='tpu-qsa',
-                            network_count=len(names)),
+                            network_count=len(names),
+                            **({'fused_layers': fused_layers} if fused_layers else {})),
                        indent=2))
         (output / 'config').mkdir()
         for name in ('config.json', 'preprocessor_config.json', 'tokenizer_config.json',
