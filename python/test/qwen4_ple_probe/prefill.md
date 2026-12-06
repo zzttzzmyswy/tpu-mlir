@@ -113,7 +113,8 @@ network invocation and sums its declared input and output port bytes.
 | --- | ---: | ---: |
 | Fused scalar baseline | 3,928 | 8,580,379,092 |
 | Block prefill in layers 0–2 with single-row experts | 3,884 | 8,332,597,716 |
-| Experimental all-layer block prefill with single-row experts | 4,180 | 5,284,838,868 |
+| Corrected all-layer block prefill with single-row experts | 4,180 | 5,274,353,108 |
+| Initial all-layer experiment with an aliased sparse skip | 4,180 | 5,284,838,868 |
 
 The 234-network experiment failed the real request comparison. The scalar and
 block paths returned token IDs 248046 and 3709. The comparison found 367 of
@@ -130,12 +131,20 @@ corrected graph on the saved post-QSA input matched all 65,536 residual
 elements. The full scalar and block layer paths took 47.28 s and 34.51 s in
 this host CModel run, with loading excluded.
 
-The exporter enables block execution only for the prefix before the first QSA
-layer, and uses scalar graphs from that layer onward. The manifest lists the
-selected layers. On this checkpoint, layers 0–2 use block execution for full
-blocks, and layers 3–39 and all partial tails use the existing scalar path.
-The 160-network profile reduces submissions by 44 and declared port bytes by
-247,781,376 on the 37-token prompt. Port bytes describe the static tensor
+The corrected 234-network single file ran the same 37 tokens and returned
+token 248046. All 248,320 FP32 logits and 1,180 state and residual digests
+matched the scalar reference. The measured CModel computation times were
+20,013.82 s for the scalar reference and 11,783.93 s for the corrected
+all-layer block path. Both timings cover prompt input through greedy
+selection and exclude model loading and trace hashing. The runs took place
+at different times on a shared host.
+
+Use `--prefill-linear-prefix` to enable blocks only before the first QSA layer.
+The 160-network file enables layers 0–2 and uses the scalar graphs for layers
+3–39 and all partial tails. The manifest lists the selected layers.
+For the 37-token prompt, the linear-prefix profile reduces submissions by
+44 and declared port bytes by 247,781,376. The all-layer profile reduces
+declared port bytes by 3,306,025,984. Port bytes describe the static tensor
 interfaces.
 
 ### Layer 17 CModel timing
@@ -169,6 +178,7 @@ python "$probe/single.py" "$checkpoint" "$volume" "$baseline" \
 python "$probe/single.py" "$checkpoint" "$volume" "$candidate" \
   --capacity 2304 --embedding w8 --compact-text --fuse-decode --lexical "$lexical" \
   --prefill-rows 8
+# Append --prefill-linear-prefix on the candidate build for the 160-network profile.
 python "$probe/replay_prefill.py" \
   --baseline "$baseline" --candidate "$candidate" \
   --config "$checkpoint/config.json" --out "$evidence"

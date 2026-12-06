@@ -279,3 +279,11 @@ def test_sparse_block_merges_with_the_original_input_residual(legacy_port):
 
     result = Sequence(SparseRunner()).block_layer(0, residual, None)
     np.testing.assert_array_equal(result, residual)
+
+
+@pytest.mark.parametrize('linear_prefix,expected', [(False, [0, 1, 2, 3]), (True, [0, 1])])
+def test_prefill_layer_selection(linear_prefix, expected):
+    from qwen4_ple_probe.single import select_prefill_layers
+
+    layout = ['linear_attention', 'linear_attention', 'full_attention', 'linear_attention']
+    assert select_prefill_layers(layout, linear_prefix) == expected

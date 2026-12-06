@@ -65,16 +65,17 @@ For the 35B-A3B compact profile, add `--fuse-decode` to the single-BModel build.
 ## Block-parallel short-prompt prefill
 
 Add `--prefill-rows N` with `--compact-text` to export a joined
-`qwen4_prefill_layer_{layer}_{N}` for each layer in the leading linear prefix
-(layers 0–2 for this checkpoint). Choose 2, 4, or 8 rows to
+`qwen4_prefill_layer_{layer}_{N}` for each decoder layer. Add
+`--prefill-linear-prefix` for the lower-dispatch profile, which enables blocks
+in layers 0–2 for this checkpoint. Choose 2, 4, or 8 rows to
 fit the fixed eight-row embedding and PLE tile. A complete block uses the joined
 trunk and router, calls the single-row expert bank for each valid token, then
 uses `qwen4_merge_{N}`. The final partial block goes through the single-row
 tail path. The output head receives only the last valid residual row.
 
 With `--fuse-decode`, the same BModel contains the fused scalar layers for the
-tail and for layers outside the block prefix. The block prefix also has separate
-single-row experts for its full blocks. The final inventory
+tail and for layers outside the selected set. Each block-enabled layer also has
+its own single-row experts. The final inventory
 check validates both paths against the actual BModel graph names. The manifest
 lists `prefill_rows` and `prefill_layers`. See [the prefill interface and replay
 commands](prefill.md) for state layout, measurements, and the 37-token comparison.

@@ -180,6 +180,14 @@ def graph_names(model):
     return names
 
 
+def select_prefill_layers(layer_types, linear_prefix=False):
+    layers = range(len(layer_types))
+    if linear_prefix:
+        first_sparse = next((i for i in layers if layer_types[i] == 'full_attention'), len(layers))
+        layers = range(first_sparse)
+    return list(layers)
+
+
 def decoder_jobs(layers, fused_layers, prefill_layers):
     jobs = [('dense', i) for i in layers if i not in fused_layers]
     jobs += [('expert', i) for i in layers if i in prefill_layers or i not in fused_layers]
@@ -244,7 +252,9 @@ def main():
     cli.add_argument('--fuse-decode', action='store_true',
                      help='Join scalar compact-text layers 1–39 in the TPU graph')
     cli.add_argument('--prefill-rows', default=0, type=int,
-                     help='Compile the linear prefix for this many prompt rows per block')
+                     help='Compile this many prompt rows per block')
+    cli.add_argument('--prefill-linear-prefix', action='store_true',
+                     help='Enable block graphs only before the first sparse attention layer')
     cli.add_argument('--capacity', default=2304, type=int)
     cli.add_argument('--jobs', default=1, type=int)
     args = cli.parse_args()
@@ -252,6 +262,8 @@ def main():
         cli.error('Lexical precision options require rebuilding the lexical weights')
     if args.fuse_decode and not args.compact_text:
         cli.error('--fuse-decode requires --compact-text')
+    if args.prefill_linear_prefix and not args.prefill_rows:
+        cli.error('--prefill-linear-prefix requires --prefill-rows')
     if args.prefill_rows:
         if not args.compact_text:
             cli.error('--prefill-rows requires --compact-text')
@@ -291,11 +303,7 @@ def main():
                     mlir_lowering(f'qwen4_{name}.mlir', f'{name}.mlir', mode, 'cv84x6', num_core=1)
         prefill_layers = []
         if args.prefill_rows:
-            # The first sparse layer diverged in the real prompt replay. The preceding
-            # linear prefix matched the reference at every measured state boundary.
-            first_sparse = next((i for i in layers if t['layer_types'][i] == 'full_attention'),
-                                len(layers))
-            prefill_layers = list(range(first_sparse))
+            prefill_layers = select_prefill_layers(t['layer_types'], args.prefill_linear_prefix)
             from prefill import compile_routing as compile_prefill_routing
             from utils.mlir_shell import mlir_lowering
             rows = args.prefill_rows
