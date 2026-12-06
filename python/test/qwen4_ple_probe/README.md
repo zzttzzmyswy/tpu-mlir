@@ -61,3 +61,13 @@ For a four-bit lexical table, build with `--ple-bits 4 --fit-ple-scale`. The CV8
 The device M-RoPE step in `text_positions` accepts the current cursor and one feature ordinal. Text uses -1. For the compiled 16×16 patch grid, the 64 merged image features use ordinals 0 through 63 in raster order. The graph produces the three absolute position IDs, the corresponding rotary tensors and the next cursor. Each text token advances by one and the last image feature advances by eight. Use the paired ARM64 service release for this network interface.
 
 For the 35B-A3B compact profile, add `--fuse-decode` to the single-BModel build. Layers 1–39 each contain the scalar trunk, router, indexed W4 expert bank and BF16 residual merge. Layer 0 retains its eight-row prefill and original expert graph. The deployment manifest lists the fused layers. Use a service build that recognizes this field. The merged function preserves the original convolution, recurrent and lexical history outputs.
+
+## Block-parallel short-prompt prefill
+
+Add `--prefill-rows N` together with `--compact-text` to export, for every decoder
+layer, a joined `qwen4_prefill_layer_{layer}_{N}` graph. A full block of `N` prompt
+rows then reaches the trunk, router and residual merge in one dispatch; the expert
+bank stays row-wise, and the `length % N` tail keeps the single-row path. The
+manifest records `prefill_rows` and `prefill_layers`. `prefill.md` documents the
+subgraph ports, the state layout, the tail convention and the real-weight numeric
+checks, including the multi-row expert deviation that keeps the bank row-wise.
