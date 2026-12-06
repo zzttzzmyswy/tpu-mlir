@@ -100,7 +100,7 @@ The eight-row expert bank is the one subgraph that does not match:
 The packed weights have equal SHA-256 digests. The block path uses the single-row
 bank for all expert evaluations.
 
-### Dispatch counts
+### Full-model experiment
 
 The fixed `text2` request contains 37 tokens. An eight-row width produces four
 full blocks and a five-row scalar tail. The replay counts one submission per
@@ -109,12 +109,24 @@ network invocation and sums its declared input and output port bytes.
 | Path | Dispatches | Declared port bytes |
 | --- | ---: | ---: |
 | Fused scalar baseline | 3,928 | 8,580,379,092 |
-| Block prefill with single-row experts | 4,180 | 5,284,838,868 |
+| Block prefill in layers 0–2 with single-row experts | 3,884 | 8,332,597,716 |
+| Experimental all-layer block prefill with single-row experts | 4,180 | 5,284,838,868 |
 
-The block path reduces declared port bytes by 38.4%. Submission count rises by
-6.4% because the scalar fused graph contains its single-row expert and merge,
-while the block graph dispatches them separately. Port bytes describe the static
-tensor interfaces. Simulator time is measured independently.
+The 234-network experiment failed the real request comparison. The scalar and
+block paths returned token IDs 248046 and 3709. The comparison found 367 of
+248,320 vocabulary scores exactly equal and a maximum absolute difference of
+15.78125. The lexical results and all measured state and residual entries from
+layers 0–2 matched. Layer 3 matched all QSA indices and cache state, then
+diverged at the MoE residual for each complete block. Later layer inputs already
+included that difference.
+
+The exporter enables block execution only for the prefix before the first QSA
+layer, and uses scalar graphs from that layer onward. The manifest lists the
+selected layers. On this checkpoint, layers 0–2 use block execution for full
+blocks, and layers 3–39 and all partial tails use the existing scalar path.
+The 160-network profile reduces submissions by 44 and declared port bytes by
+247,781,376 on the 37-token prompt. Port bytes describe the static tensor
+interfaces.
 
 ### Layer 17 CModel timing
 

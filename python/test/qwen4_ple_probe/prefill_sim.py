@@ -38,6 +38,7 @@ class Runner:
         self.config = config
         self.text = config['text_config']
         self.fused_layers = set(manifest.get('fused_layers', ()))
+        self.prefill_layers = set(manifest.get('prefill_layers', ()))
         self.width = width
         self.slab = manifest['logits_slab']
         self.nets = {}
@@ -201,6 +202,12 @@ class Sequence:
             skip = residual
         return self.experts(layer, hidden, skip, injection, shared, logits)
 
+    def scalar_rows(self, layer, residual, lexical):
+        return np.concatenate([
+            self.row_layer(layer, residual[i:i + 1], lexical[i:i + 1])
+            for i in range(len(residual))
+        ])
+
     def experts(self, layer, hidden, skip, injection, shared, logits):
         ids, weights = self.r.run('qwen4_route', logits=logits)
         expert, = self.r.run(f'qwen4_experts_{layer}_1', hidden=hidden, expert_ids=ids)
@@ -325,8 +332,11 @@ class BlockSequence(Sequence):
                             self.sparse(layer, residual[j:j + 1], *angles[j], index=self.length + j)
                             for j in range(len(rows))
                         ])
-                    residual = self.block_layer(layer, residual,
-                                                lexical[block_start:block_start + len(rows)])
+                    lexical_rows = lexical[block_start:block_start + len(rows)]
+                    if layer in r.prefill_layers:
+                        residual = self.block_layer(layer, residual, lexical_rows)
+                    else:
+                        residual = self.scalar_rows(layer, residual, lexical_rows)
                     if block_start + len(rows) == len(batch):
                         self.checkpoint(layer, self.length + len(rows), residual)
                 self.length += len(rows)
@@ -422,15 +432,12 @@ def replay_by_layer(seq, ids, stages, block, progress):
                         seq.sparse(layer, residual[i:i + 1], *angles[i], index=i)
                         for i in range(start, end)
                     ])
-                if block and end - start == width:
+                if block and layer in r.prefill_layers and end - start == width:
                     rows = seq.block_layer(layer, rows, lexical[start:end])
                 elif not block and layer == 0 and end - start == BLOCK:
                     rows = np.concatenate(seq.first_tile(embeddings[start:end]))
                 else:
-                    rows = np.concatenate([
-                        seq.row_layer(layer, rows[j:j + 1], lexical[i:i + 1])
-                        for j, i in enumerate(range(start, end))
-                    ])
+                    rows = seq.scalar_rows(layer, rows, lexical[start:end])
                 residual[start:end] = rows
                 if end % BLOCK == 0 or end == len(ids):
                     seq.checkpoint(layer, end, rows)
@@ -467,6 +474,8 @@ def main():
     width = manifest.get('prefill_rows', 0)
     if args.block:
         validate_width(width)
+        if not manifest.get('prefill_layers'):
+            parser.error('The model manifest must list the enabled prefill layers')
         if args.width is not None and args.width != width:
             parser.error('--width must match the model manifest')
     if not ids or len(ids) > manifest['capacity'] or any(

@@ -132,7 +132,9 @@ def test_block_request_sends_last_valid_token_to_single_row_head(width, length):
     from qwen4_ple_probe.prefill_sim import BlockSequence
 
     class RequestRunner:
-        text = dict(hc_count=4, hidden_size=2048, layer_types=['linear_attention'], vocab_size=1)
+        text = dict(hc_count=4, hidden_size=2048, layer_types=['linear_attention', 'full_attention'],
+                    vocab_size=1)
+        prefill_layers = {0}
         trace = None
         slab = 1
 
@@ -160,17 +162,21 @@ def test_block_request_sends_last_valid_token_to_single_row_head(width, length):
         def rotary(self):
             return None, None
 
+        def sparse(self, layer, residual, cos, sin, index):
+            return residual
+
         def row_layer(self, layer, residual, lexical):
-            return residual + 1
+            return residual + layer + 1
 
         def block_layer(self, layer, residual, lexical):
+            assert layer == 0
             return residual + 1
 
     runner = RequestRunner()
     runner.width = width
     seq = Request(runner)
     token, _ = seq.append(list(range(1, length + 1)))
-    assert token == length + 1
+    assert token == length + 3
     assert seq.length == length
 
 
@@ -188,13 +194,15 @@ def test_fused_prefill_build_exports_experts_and_rejects_missing_graph():
     from qwen4_ple_probe.single import decoder_jobs, validate_text_graphs
 
     text = dict(layer_types=['linear_attention', 'full_attention'], vocab_size=16)
-    manifest = dict(fused_layers=[1], prefill_rows=8, logits_slab=16)
-    jobs = decoder_jobs(range(2), manifest['fused_layers'], manifest['prefill_rows'])
+    manifest = dict(fused_layers=[1], prefill_rows=8, prefill_layers=[0, 1], logits_slab=16)
+    jobs = decoder_jobs(range(2), manifest['fused_layers'], manifest['prefill_layers'])
     assert set(jobs) == {
         ('dense', 0), ('expert', 0), ('expert', 1), ('fused', 1),
         ('prefill', 0), ('prefill', 1),
     }
-    assert ('expert', 1) not in decoder_jobs(range(2), [1], 0)
+    assert set(decoder_jobs(range(2), [1], [0])) == {
+        ('dense', 0), ('expert', 0), ('fused', 1), ('prefill', 0),
+    }
     expected = {
         'token_embedding', 'text_positions', 'ple_ids', 'pick_token', 'qwen4_output_mix',
         'qwen4_logits_0', 'qwen4_layer_1', 'qwen4_dense_0_1', 'qwen4_dense_0_8',
@@ -205,6 +213,8 @@ def test_fused_prefill_build_exports_experts_and_rejects_missing_graph():
         'qsa_project_decode_1', 'qsa_attend_1', *(f'ple_head_{i:02d}' for i in range(16)),
     }
     validate_text_graphs(expected, text, manifest)
+    validate_text_graphs(expected - {'qwen4_experts_1_1', 'qwen4_prefill_layer_1_8'},
+                         text, {**manifest, 'prefill_layers': [0]})
     for name in ('qwen4_experts_1_1', 'qwen4_prefill_layer_1_8', 'qsa_group_1', 'ple_head_15'):
         with pytest.raises(ValueError, match=name):
             validate_text_graphs(expected - {name}, text, manifest)

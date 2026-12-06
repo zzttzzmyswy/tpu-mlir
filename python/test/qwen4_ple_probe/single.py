@@ -180,12 +180,11 @@ def graph_names(model):
     return names
 
 
-def decoder_jobs(layers, fused_layers, prefill_rows):
+def decoder_jobs(layers, fused_layers, prefill_layers):
     jobs = [('dense', i) for i in layers if i not in fused_layers]
-    jobs += [('expert', i) for i in layers if prefill_rows or i not in fused_layers]
+    jobs += [('expert', i) for i in layers if i in prefill_layers or i not in fused_layers]
     jobs += [('fused', i) for i in fused_layers]
-    if prefill_rows:
-        jobs += [('prefill', i) for i in layers]
+    jobs += [('prefill', i) for i in prefill_layers]
     return jobs
 
 
@@ -193,6 +192,7 @@ def text_graphs(text, manifest):
     """Return graph names by text execution stage, including scalar tails."""
     width = manifest.get('prefill_rows', 0)
     fused = set(manifest.get('fused_layers', ()))
+    prefill_layers = set(manifest.get('prefill_layers', ()))
     stages = {
         'input': {'token_embedding', 'text_positions', 'ple_ids',
                   *(f'ple_head_{i:02d}' for i in range(16))},
@@ -208,9 +208,9 @@ def text_graphs(text, manifest):
             names.add(f'qwen4_layer_{layer}')
         else:
             names.update({f'qwen4_dense_{layer}_1', 'qwen4_route', 'qwen4_merge'})
-        if width or layer not in fused:
+        if layer in prefill_layers or layer not in fused:
             names.add(f'qwen4_experts_{layer}_1')
-        if width:
+        if layer in prefill_layers:
             names.update({f'qwen4_prefill_layer_{layer}_{width}', f'qwen4_merge_{width}'})
         if kind == 'full_attention':
             names.update({
@@ -244,7 +244,7 @@ def main():
     cli.add_argument('--fuse-decode', action='store_true',
                      help='Join scalar compact-text layers 1–39 in the TPU graph')
     cli.add_argument('--prefill-rows', default=0, type=int,
-                     help='Export block-prefill layer graphs for this many prompt rows')
+                     help='Compile the linear prefix for this many prompt rows per block')
     cli.add_argument('--capacity', default=2304, type=int)
     cli.add_argument('--jobs', default=1, type=int)
     args = cli.parse_args()
@@ -289,9 +289,13 @@ def main():
                 compile_routing(t)
                 for name, mode in [('route', 'F32'), ('merge', 'BF16')]:
                     mlir_lowering(f'qwen4_{name}.mlir', f'{name}.mlir', mode, 'cv84x6', num_core=1)
-        jobs = decoder_jobs(layers, fused_layers, args.prefill_rows)
         prefill_layers = []
         if args.prefill_rows:
+            # The first sparse layer diverged in the real prompt replay. The preceding
+            # linear prefix matched the reference at every measured state boundary.
+            first_sparse = next((i for i in layers if t['layer_types'][i] == 'full_attention'),
+                                len(layers))
+            prefill_layers = list(range(first_sparse))
             from prefill import compile_routing as compile_prefill_routing
             from utils.mlir_shell import mlir_lowering
             rows = args.prefill_rows
@@ -301,7 +305,7 @@ def main():
                 compile_prefill_routing(t, rows)
                 mlir_lowering(f'qwen4_route_{rows}.mlir', f'route_{rows}.mlir', 'F32',
                               'cv84x6', num_core=1)
-            prefill_layers = list(layers)
+        jobs = decoder_jobs(layers, fused_layers, prefill_layers)
         jobs += [('sparse', i) for i, kind in enumerate(t['layer_types'])
                  if kind == 'full_attention']
         jobs += [('output', i) for i in ['mix', *range(0, t['vocab_size'], 16384)]]
