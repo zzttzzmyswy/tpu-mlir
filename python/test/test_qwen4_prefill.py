@@ -3,6 +3,9 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
+import pytest
+
 from qwen4_ple_probe.prefill import blocks, join_layer, split
 
 DENSE = """module @{name} attributes {{module.FLOPs = 1 : i64, module.chip = "cv84x6", module.cores = 4 : i64, module.mode = "W8BF16", module.state = "TPU_LOWERED", module.weight_file = "dense.npz"}} {{
@@ -118,3 +121,88 @@ class JoinTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@pytest.mark.parametrize('width,length', [
+    (2, 8), (2, 9), (2, 37), (4, 8), (4, 9), (4, 11), (4, 37), (8, 8), (8, 9), (8, 37),
+])
+def test_block_request_sends_last_valid_token_to_single_row_head(width, length):
+    from qwen4_ple_probe.prefill_sim import BlockSequence
+
+    class RequestRunner:
+        text = dict(hc_count=4, hidden_size=2048, layer_types=['linear_attention'], vocab_size=1)
+        trace = None
+        slab = 1
+
+        def record(self, key, array):
+            pass
+
+        def run(self, name, **inputs):
+            if name == 'token_embedding':
+                row = inputs['row']
+                assert len(row) == 8
+                return (np.repeat(np.array(row, dtype=np.float32)[:, None], 2048, axis=1),)
+            if name == 'qwen4_output_mix':
+                hidden = inputs['hidden']
+                assert hidden.shape == (1, 8192)
+                return (hidden[:, :1],)
+            if name == 'qwen4_logits_0':
+                return (inputs['hidden'],)
+            assert name == 'pick_token'
+            return (inputs['logits'].astype(np.int32),)
+
+    class Request(BlockSequence):
+        def lexical(self, ids):
+            return np.zeros((len(ids), 2048), np.float32)
+
+        def rotary(self):
+            return None, None
+
+        def row_layer(self, layer, residual, lexical):
+            return residual + 1
+
+        def block_layer(self, layer, residual, lexical):
+            return residual + 1
+
+    runner = RequestRunner()
+    runner.width = width
+    seq = Request(runner)
+    token, _ = seq.append(list(range(1, length + 1)))
+    assert token == length + 1
+    assert seq.length == length
+
+
+def test_prefill_widths_fit_the_fixed_embedding_tile():
+    from qwen4_ple_probe.prefill import validate_width
+
+    for width in (2, 4, 8):
+        validate_width(width)
+    for width in (0, 1, 3, 5, 7, 9, 16, 32):
+        with pytest.raises(ValueError):
+            validate_width(width)
+
+
+def test_fused_prefill_build_exports_experts_and_rejects_missing_graph():
+    from qwen4_ple_probe.single import decoder_jobs, validate_text_graphs
+
+    text = dict(layer_types=['linear_attention', 'full_attention'], vocab_size=16)
+    manifest = dict(fused_layers=[1], prefill_rows=8, logits_slab=16)
+    jobs = decoder_jobs(range(2), manifest['fused_layers'], manifest['prefill_rows'])
+    assert set(jobs) == {
+        ('dense', 0), ('expert', 0), ('expert', 1), ('fused', 1),
+        ('prefill', 0), ('prefill', 1),
+    }
+    assert ('expert', 1) not in decoder_jobs(range(2), [1], 0)
+    expected = {
+        'token_embedding', 'text_positions', 'ple_ids', 'pick_token', 'qwen4_output_mix',
+        'qwen4_logits_0', 'qwen4_layer_1', 'qwen4_dense_0_1', 'qwen4_dense_0_8',
+        'qwen4_route', 'qwen4_merge', 'qwen4_merge_8',
+        'qwen4_experts_0_1', 'qwen4_experts_1_1',
+        'qwen4_prefill_layer_0_8', 'qwen4_prefill_layer_1_8',
+        'qsa_select', 'attention_residual', 'qwen4_sparse_gate_1', 'qsa_group_1',
+        'qsa_project_decode_1', 'qsa_attend_1', *(f'ple_head_{i:02d}' for i in range(16)),
+    }
+    validate_text_graphs(expected, text, manifest)
+    for name in ('qwen4_experts_1_1', 'qwen4_prefill_layer_1_8', 'qsa_group_1', 'ple_head_15'):
+        with pytest.raises(ValueError, match=name):
+            validate_text_graphs(expected - {name}, text, manifest)

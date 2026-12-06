@@ -97,56 +97,63 @@ The eight-row expert bank is the one subgraph that does not match:
 | --- | ---: | ---: | ---: |
 | `qwen4_experts_17_8` vs 8 × `qwen4_experts_17_1` | 131072 | 81959 | 1/512 |
 
-The same check with the same packed weights (`weights.npz` hashes equal) shows the
-kernel, not the export, is the source. It is therefore kept out of the block
-graph and the row-wise bank remains the correctness path.
+The packed weights have equal SHA-256 digests. The block path uses the single-row
+bank for all expert evaluations.
 
 ### Dispatch counts
 
-Counts and bytes are measured with `prefill_sim.py`: every dispatched network is
-counted once, and its declared input plus output port bytes are added, matching
-the static port accounting used for the decode profiles. The simulator entry
-supports `--dry-run`, which walks the identical plan and inventory without
-forwarding, so a 37-token plan can be counted exactly. The block total is derived
-from that same inventory plus the measured `qwen4_prefill_layer_*` ports, because
-loading the 31.8 GB reference BModel and the 18 GB block BModel in one CModel
-process exceeds the host memory budget.
-
-Official `text2` prompt, 37 tokens, width 8, four full blocks and a five-row tail:
+The fixed `text2` request contains 37 tokens. An eight-row width produces four
+full blocks and a five-row scalar tail. The replay counts one submission per
+network invocation and sums its declared input and output port bytes.
 
 | Path | Dispatches | Declared port bytes |
 | --- | ---: | ---: |
-| Row-wise fused candidate | 3928 | 8,580,379,092 |
-| Block prefill (experts row-wise) | 4180 | 5,284,838,868 |
+| Fused scalar baseline | 3,928 | 8,580,379,092 |
+| Block prefill with single-row experts | 4,180 | 5,284,838,868 |
 
-The block path moves 38.4% fewer bytes: the recurrent state (2,097,152 B per
-row) and the convolution and lexical tails are moved once per block instead of
-once per row. Dispatch count rises 6.4% because the fused single-row layer packs
-the expert bank into its one dispatch while the block must keep the bank
-row-wise; the win there is wall time, not call count.
-
-CModel timings for layer 17, eight rows:
-
-| Step | Block | Row-wise | Ratio |
-| --- | ---: | ---: | ---: |
-| Trunk + router | 14.92 s | 51.35 s | 3.44x |
-| Residual merge | 0.20 s | 1.60 s | 8.00x |
-| Expert bank | 31.85 s | 32.34 s | 1.02x |
-| Layer total | 46.97 s | 85.29 s | 1.82x |
-
-If the multi-row expert bank is accepted later, the block graph can fold it back
-in and a full block would reach every layer in one dispatch, which is the design
-this profile is shaped for. Until then the row-wise bank is the correctness path.
+The block path reduces declared port bytes by 38.4%. Submission count rises by
+6.4% because the scalar fused graph contains its single-row expert and merge,
+while the block graph dispatches them separately. Port bytes describe the static
+tensor interfaces. Simulator time is measured independently.
 
 ### Reproduce
 
+Use the pinned CV84X6 compiler and CModel environment and the official Qwen4
+weights at revision `849378c8db0d4537b7c6731738147378729d8920`. Set
+`probe` to the directory containing this page and `lexical` to the validated
+17-network lexical BModel used for the scalar baseline.
+
 ```sh
-# Export one block layer and its controls (real weights, official checkpoint).
-python3 export_dense_rows.py --checkpoint "$checkpoint" --layer 17 --rows 8 --out dense17r8
-python3 export_routing_rows.py --config "$checkpoint/config.json" --rows 8 --out routing8
-python3 join_block.py --layer 17 --rows 8 --dense dense17r8/qwen4_dense_17_8 \
-  --route routing8 --out block17r8
+python "$probe/single.py" "$checkpoint" "$volume" "$baseline" \
+  --capacity 2304 --embedding w8 --compact-text --fuse-decode --lexical "$lexical"
+python "$probe/single.py" "$checkpoint" "$volume" "$candidate" \
+  --capacity 2304 --embedding w8 --compact-text --fuse-decode --lexical "$lexical" \
+  --prefill-rows 8
+python "$probe/replay_prefill.py" \
+  --baseline "$baseline" --candidate "$candidate" \
+  --config "$checkpoint/config.json" --out "$evidence"
 ```
 
-`compare_block.py` and `compare_experts.py` replay the same fixtures through the
-block and row-wise branches and print one JSON record per comparison.
+Use the verified PR #3 scalar BModel as the baseline when available. The replay
+checks the actual graph names, exercises both schedulers with real port shapes
+for 8, 9, and 37 tokens, then runs the fixed 37-token prompt in separate
+processes. `--dry-run` stops after metadata checks without loading weights.
+`--layerwise --scratch "$scratch"` extracts the validated input BModels and
+loads one complete execution stage at a time. Each layer receives the preceding
+layer's computed activations and preserves causal state through the whole
+prompt. The extraction tool needs a writable BModel file and scratch space for
+the extracted networks. Use an isolated writable copy when the source is
+read-only.
+
+Each run writes the complete logits array and a JSON report with raw dispatch
+counts, per-network port sizes, and state digests at 8, 16, 24, 32, and 37
+tokens. The trace includes each QSA selection, K/V, compressed keys, partial
+groups, GDN recurrence, and PLE history. The comparison checks the generated
+token, all vocabulary scores and every required trace entry. It exits with
+failure if any bits differ.
+
+Monolithic timings cover prompt submission through greedy selection and exclude
+model loading and digest hashing. Layerwise timings sum the same computation
+between those endpoints, with individual stages timed after loading. They also
+exclude extraction and stage loading. Use the same replay mode on both paths
+for a timing comparison.

@@ -12,6 +12,11 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+if __package__:
+    from .prefill import validate_width
+else:
+    from prefill import validate_width
+
 
 @contextmanager
 def working_in(folder):
@@ -144,29 +149,82 @@ def build_stage(job):
         return models
 
 
-def graph_names(model):
+def model_descriptor(model):
     from debugger import bmodel_fbs as fb
     with model.open('rb') as f:
         magic, header_size, metadata_size = struct.unpack('<III', f.read(12))
         if magic != 0xff55aaee:
             raise ValueError('Invalid BModel header')
         f.seek(header_size)
-        descriptor = fb.Model.GetRootAsModel(f.read(metadata_size), 0)
-    names = set()
+        return fb.Model.GetRootAsModel(f.read(metadata_size), 0)
+
+
+def graph_names(model):
+    descriptor = model_descriptor(model)
+    names = []
+    seen = set()
     for i in range(descriptor.NetLength()):
         net = descriptor.Net(i)
         if net.ParameterLength() != 1:
             raise ValueError('Expected one static stage per network')
         stage = net.Parameter(0)
         name = net.Name().decode()
-        if name in names or stage.CoreNum() > 1 or stage.IsDynamic():
+        if name in seen or stage.CoreNum() > 1 or stage.IsDynamic():
             raise ValueError(f'Invalid single-core stage {name}')
         for index in range(stage.SubNetLength()):
             subnet = stage.SubNet(index)
             if subnet.SubnetMode() != 0 or subnet.CpuParamLength():
                 raise ValueError(f'Unexpected non-TPU subnet in {name}')
-        names.add(name)
+        seen.add(name)
+        names.append(name)
     return names
+
+
+def decoder_jobs(layers, fused_layers, prefill_rows):
+    jobs = [('dense', i) for i in layers if i not in fused_layers]
+    jobs += [('expert', i) for i in layers if prefill_rows or i not in fused_layers]
+    jobs += [('fused', i) for i in fused_layers]
+    if prefill_rows:
+        jobs += [('prefill', i) for i in layers]
+    return jobs
+
+
+def text_graphs(text, manifest):
+    """Return graph names by text execution stage, including scalar tails."""
+    width = manifest.get('prefill_rows', 0)
+    fused = set(manifest.get('fused_layers', ()))
+    stages = {
+        'input': {'token_embedding', 'text_positions', 'ple_ids',
+                  *(f'ple_head_{i:02d}' for i in range(16))},
+        'output': {'qwen4_output_mix', 'pick_token',
+                   *(f'qwen4_logits_{i}'
+                     for i in range(0, text['vocab_size'], manifest['logits_slab']))},
+    }
+    for layer, kind in enumerate(text['layer_types']):
+        names = set()
+        if layer == 0:
+            names.add('qwen4_dense_0_8')
+        if layer in fused:
+            names.add(f'qwen4_layer_{layer}')
+        else:
+            names.update({f'qwen4_dense_{layer}_1', 'qwen4_route', 'qwen4_merge'})
+        if width or layer not in fused:
+            names.add(f'qwen4_experts_{layer}_1')
+        if width:
+            names.update({f'qwen4_prefill_layer_{layer}_{width}', f'qwen4_merge_{width}'})
+        if kind == 'full_attention':
+            names.update({
+                'qsa_select', 'attention_residual', f'qwen4_sparse_gate_{layer}',
+                f'qsa_group_{layer}', f'qsa_project_decode_{layer}', f'qsa_attend_{layer}',
+            })
+        stages[layer] = names
+    return stages
+
+
+def validate_text_graphs(names, text, manifest):
+    missing = set.union(*text_graphs(text, manifest).values()).difference(names)
+    if missing:
+        raise ValueError(f'Missing Qwen4 text graphs: {", ".join(sorted(missing))}')
 
 
 def main():
@@ -197,8 +255,10 @@ def main():
     if args.prefill_rows:
         if not args.compact_text:
             cli.error('--prefill-rows requires --compact-text')
-        if not 1 < args.prefill_rows <= 32:
-            cli.error('--prefill-rows must be between 2 and 32')
+        try:
+            validate_width(args.prefill_rows)
+        except ValueError as error:
+            cli.error(str(error))
     if args.jobs < 1:
         cli.error('--jobs must be positive')
     args.checkpoint, args.volume, args.output = (p.resolve() for p in (args.checkpoint, args.volume,
@@ -229,8 +289,7 @@ def main():
                 compile_routing(t)
                 for name, mode in [('route', 'F32'), ('merge', 'BF16')]:
                     mlir_lowering(f'qwen4_{name}.mlir', f'{name}.mlir', mode, 'cv84x6', num_core=1)
-        jobs = [(kind, i) for kind in ('dense', 'expert') for i in layers if i not in fused_layers]
-        jobs += [('fused', i) for i in fused_layers]
+        jobs = decoder_jobs(layers, fused_layers, args.prefill_rows)
         prefill_layers = []
         if args.prefill_rows:
             from prefill import compile_routing as compile_prefill_routing
@@ -243,7 +302,6 @@ def main():
                 mlir_lowering(f'qwen4_route_{rows}.mlir', f'route_{rows}.mlir', 'F32',
                               'cv84x6', num_core=1)
             prefill_layers = list(layers)
-            jobs += [('prefill', i) for i in prefill_layers]
         jobs += [('sparse', i) for i, kind in enumerate(t['layer_types'])
                  if kind == 'full_attention']
         jobs += [('output', i) for i in ['mix', *range(0, t['vocab_size'], 16384)]]
@@ -265,22 +323,18 @@ def main():
                 check=True, env={**os.environ, 'PYTHONPATH': os.pathsep.join(sys.path)})
         subprocess.run(['model_tool', '--combine', *parts, lexical, '-o', output / 'model.bmodel'],
                        check=True)
-        names = graph_names(output / 'model.bmodel')
+        names = set(graph_names(output / 'model.bmodel'))
         expected = {f'ple_head_{i:02d}' for i in range(16)} | {'ple_ids'} | {p.stem for p in parts}
         if names != expected:
             raise ValueError(f'Network inventory differs: {names ^ expected}')
-        (output / 'model-manifest.json').write_text(
-            json.dumps(dict(model='model.bmodel',
-                            capacity=args.capacity,
-                            tile=1,
-                            grid=[16, 16],
-                            logits_slab=16384,
-                            indexer='tpu-qsa',
-                            network_count=len(names),
-                            **({'fused_layers': fused_layers} if fused_layers else {}),
-                            **({'prefill_rows': args.prefill_rows,
-                                'prefill_layers': prefill_layers} if prefill_layers else {})),
-                       indent=2))
+        manifest = dict(model='model.bmodel', capacity=args.capacity, tile=1, grid=[16, 16],
+                        logits_slab=16384, indexer='tpu-qsa', network_count=len(names))
+        if fused_layers:
+            manifest['fused_layers'] = fused_layers
+        if prefill_layers:
+            manifest.update(prefill_rows=args.prefill_rows, prefill_layers=prefill_layers)
+        validate_text_graphs(names, t, manifest)
+        (output / 'model-manifest.json').write_text(json.dumps(manifest, indent=2))
         (output / 'config').mkdir()
         for name in ('config.json', 'preprocessor_config.json', 'tokenizer_config.json',
                      'generation_config.json', 'tiktoken.model'):

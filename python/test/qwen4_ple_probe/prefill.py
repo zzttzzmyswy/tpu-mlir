@@ -2,9 +2,9 @@
 
 The decode path submits one query row per decoder layer, so a short prompt pays
 one complete layer chain per token before the first generated token. These
-exports let a block of up to ``width`` prompt rows traverse the trunk, router and
-residual merge in one dispatch while the model computation stays on the TPU and
-the single BModel layout is unchanged.
+exports join the trunk and router for a block of prompt rows. The caller runs
+the single-row expert banks and submits one residual merge for the block. All
+of these networks can run on the TPU from a single BModel.
 
 Measured on the CV84X6 host simulator with the official checkpoint (see
 ``prefill.md``):
@@ -33,6 +33,12 @@ except ImportError:  # Imported as a package from python/test.
     from qwen4_ple_probe.fuse_decode import JoinedLayer
 
 BLOCK = 8
+PREFILL_WIDTHS = (2, 4, BLOCK)
+
+
+def validate_width(width):
+    if width not in PREFILL_WIDTHS:
+        raise ValueError(f'Block width must be one of {PREFILL_WIDTHS} for the {BLOCK}-row embedding tile')
 
 
 def blocks(length, width=BLOCK):
