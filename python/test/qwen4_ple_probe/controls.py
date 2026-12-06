@@ -31,6 +31,39 @@ class TextPositions(nn.Module):
         return lookup(self.cos), lookup(self.sin)
 
 
+class MultimodalPositionStep(TextPositions):
+    """Map a text sentinel or raster-order image feature to its axes and next cursor."""
+
+    def __init__(self, text, capacity, feature_grid):
+        super().__init__(text, capacity)
+        height, width = feature_grid
+        # Entry zero describes text. All image features share the image's starting cursor.
+        steps = [[0, 0, 0, 1]]
+        steps.extend([0, row, column, 0] for row in range(height) for column in range(width))
+        steps[-1][3] = max(height, width)
+        table = torch.tensor(steps, dtype=torch.float32)
+        self.register_buffer('offsets', table[:, :3].contiguous())
+        self.register_buffer('advances', table[:, 3].contiguous())
+
+    def forward(self, cursor, patch):
+        index = (patch + 1).int()
+        offsets = self.offsets.index_select(0, index).reshape(3)
+        positions = (cursor + offsets).int()
+        next_cursor = cursor + self.advances.index_select(0, index)
+        cos, sin = super().forward(positions)
+        return cos, sin, positions, next_cursor.int()
+
+
+def compile_text_positions(text, vision, capacity):
+    from full import compile_io
+    side = 16 // vision.spatial_merge_size
+    module = MultimodalPositionStep(text, capacity, (side, side))
+    # Every cursor and feature ordinal in this static layout is exactly representable in FP32.
+    args = (torch.zeros(1), torch.full((1,), -1.0))
+    compile_io('text_positions', module, args, ['cursor', 'patch'],
+               ['cos', 'sin', 'position_ids', 'next_cursor'])
+
+
 class VisionPositions(nn.Module):
 
     def __init__(self, v):
@@ -72,8 +105,7 @@ class NormalizePixels(nn.Module):
 
 def compile_controls(text, vision, preprocess, capacity):
     from full import compile_io
-    compile_io('text_positions', TextPositions(text, capacity), torch.zeros(3, dtype=torch.int32),
-               ['positions'], ['cos', 'sin'])
+    compile_text_positions(text, vision, capacity)
     compile_io('vision_positions', VisionPositions(vision), torch.arange(256, dtype=torch.int32),
                ['rows'], ['cos', 'sin'])
     compile_io('attention_residual', Residual(),
