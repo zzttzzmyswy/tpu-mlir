@@ -107,7 +107,36 @@ Counts and bytes are measured with `prefill_sim.py`: every dispatched network is
 counted once, and its declared input plus output port bytes are added, matching
 the static port accounting used for the decode profiles. The simulator entry
 supports `--dry-run`, which walks the identical plan and inventory without
-forwarding, so a 37-token plan can be counted exactly.
+forwarding, so a 37-token plan can be counted exactly. The block total is derived
+from that same inventory plus the measured `qwen4_prefill_layer_*` ports, because
+loading the 31.8 GB reference BModel and the 18 GB block BModel in one CModel
+process exceeds the host memory budget.
+
+Official `text2` prompt, 37 tokens, width 8, four full blocks and a five-row tail:
+
+| Path | Dispatches | Declared port bytes |
+| --- | ---: | ---: |
+| Row-wise fused candidate | 3928 | 8,580,379,092 |
+| Block prefill (experts row-wise) | 4180 | 5,284,838,868 |
+
+The block path moves 38.4% fewer bytes: the recurrent state (2,097,152 B per
+row) and the convolution and lexical tails are moved once per block instead of
+once per row. Dispatch count rises 6.4% because the fused single-row layer packs
+the expert bank into its one dispatch while the block must keep the bank
+row-wise; the win there is wall time, not call count.
+
+CModel timings for layer 17, eight rows:
+
+| Step | Block | Row-wise | Ratio |
+| --- | ---: | ---: | ---: |
+| Trunk + router | 14.92 s | 51.35 s | 3.44x |
+| Residual merge | 0.20 s | 1.60 s | 8.00x |
+| Expert bank | 31.85 s | 32.34 s | 1.02x |
+| Layer total | 46.97 s | 85.29 s | 1.82x |
+
+If the multi-row expert bank is accepted later, the block graph can fold it back
+in and a full block would reach every layer in one dispatch, which is the design
+this profile is shaped for. Until then the row-wise bank is the correctness path.
 
 ### Reproduce
 
