@@ -242,7 +242,13 @@ class Sequence:
         for key in keys:
             inputs[key] = state.get(key[len('dense_'):], 0)
         out = r.run(name, **inputs)
-        hidden, skip, injection, shared, ids, weights, *states = out
+        if self.t['layer_types'][layer] == 'full_attention':
+            # Older experimental BModels exposed an alias of dense_residual
+            # between hidden and injection. Merge always uses the caller's input.
+            hidden, injection, shared, ids, weights = out[:1] + out[-4:]
+            skip, states = residual, []
+        else:
+            hidden, skip, injection, shared, ids, weights, *states = out
         for key, value in zip(keys, states):
             state[key[len('dense_'):]] = value
         banks = [

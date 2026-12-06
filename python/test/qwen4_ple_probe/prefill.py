@@ -77,12 +77,6 @@ def compile_routing(cfg, rows):
                precision='BF16')
 
 
-def _arg_types(lines):
-    signature, = [line for line in lines if 'func.func @main' in line]
-    head = signature.split(' -> ')[0]
-    return re.findall(r'tensor<[^>]+>', head)
-
-
 def join_layer(layer, rows, dense, route, out):
     """Join a block trunk and its router into one TPU function.
 
@@ -93,22 +87,22 @@ def join_layer(layer, rows, dense, route, out):
     """
     graph = JoinedLayer()
     name = f'qwen4_dense_{layer}_{rows}'
-    front, types, ports = graph.append(dense, 'dense', name)
+    front, types, _ = graph.append(dense, 'dense', name)
     lines = dense.read_text().splitlines()
-    arg_types = _arg_types(lines)
     if len(front) == 4:
-        hidden, injection, shared, logits = front
-        skip, states, state_types = ports[0], [], []
-        head_types = [types[0], arg_types[0], types[1], types[2]]
+        # The sparse trunk consumes its skip unchanged. An aliased input/output
+        # is unsafe across a CModel dispatch, so the caller retains the input.
+        head, logits = front[:3], front[3]
+        head_types = types[:3]
+        states, state_types = [], []
     elif len(front) in (7, 8):
-        hidden, skip, injection, shared, logits, *states = front
-        state_types = types[5:]
-        head_types = types[:4]
+        head, logits, states = front[:4], front[4], front[5:]
+        head_types, state_types = types[:4], types[5:]
     else:
         raise ValueError(f'Unexpected outputs from {name}')
     route_name = 'qwen4_route' if rows == 1 else f'qwen4_route_{rows}'
     (ids, weights), route_types, _ = graph.append(route, 'route', route_name, [logits])
-    outputs = [hidden, skip, injection, shared, ids, weights, *states]
+    outputs = [*head, ids, weights, *states]
     output_types = [*head_types, route_types[0], route_types[1], *state_types]
     graph.body.append(f'    return {", ".join(outputs)} : {", ".join(output_types)}')
     signature = ', '.join(output_types)

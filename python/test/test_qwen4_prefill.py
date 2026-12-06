@@ -93,7 +93,7 @@ class JoinTest(unittest.TestCase):
         self.assertIn('loc("route_expert_ids")', text)
         self.assertIn('loc("dense_residual")', text)
 
-    def test_attention_layer_reuses_the_residual_input_as_skip(self):
+    def test_attention_export_has_no_aliased_residual_output(self):
         outputs = ('tensor<8x2048xf32>, tensor<8x4xf32>, tensor<8x2048xf32>, '
                    'tensor<8x256xf32>')
         returns = '%hidden, %0, %0, %hidden'
@@ -106,9 +106,9 @@ class JoinTest(unittest.TestCase):
             text = mlir.read_text()
         signature, = [line for line in text.splitlines() if 'func.func @main' in line]
         results = signature.split(' -> ')[1]
-        self.assertEqual(results.count('tensor<'), 6)
-        self.assertIn('return %densehidden, %dense0, %dense0, %dense0, %routeids, '
-                      '%routeweights', text)
+        self.assertEqual(results.count('tensor<'), 5)
+        self.assertIn('return %densehidden, %dense0, %dense0, %routeids, %routeweights',
+                      text)
 
     def test_unexpected_outputs_are_rejected(self):
         dense = DENSE.format(name='qwen4_dense_1_8', outputs='tensor<8x2048xf32>',
@@ -250,3 +250,32 @@ def test_replay_compares_ple_state_from_the_exported_layer(tmp_path, omit_ple):
     assert passed == (not omit_ple)
     assert result['vocab_exact'] == vocab
     assert result['mismatched_trace_entries'] == (['1/37/ple_history'] if omit_ple else [])
+
+
+@pytest.mark.parametrize('legacy_port', [False, True])
+def test_sparse_block_merges_with_the_original_input_residual(legacy_port):
+    from qwen4_ple_probe.prefill_sim import Sequence
+
+    residual = np.arange(16, dtype=np.float32).reshape(8, 2)
+
+    class SparseRunner:
+        text = dict(layer_types=['full_attention'], hidden_size=1)
+
+        def net(self, name):
+            assert name == 'qwen4_prefill_layer_0_8'
+            return None, {'dense_residual': None}
+
+        def run(self, name, **inputs):
+            if name == 'qwen4_prefill_layer_0_8':
+                head = [np.ones((8, 1), np.float32)]
+                if legacy_port:
+                    head.append(np.full_like(residual, -1))
+                return head + [np.ones((8, 1), np.float32)] * 4
+            if name == 'qwen4_experts_0_1':
+                return [np.ones((1, 1, 1), np.float32)]
+            assert name == 'qwen4_merge_8'
+            assert inputs['skip'] is residual
+            return [inputs['skip']]
+
+    result = Sequence(SparseRunner()).block_layer(0, residual, None)
+    np.testing.assert_array_equal(result, residual)

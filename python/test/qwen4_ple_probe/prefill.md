@@ -42,7 +42,7 @@ Outputs, in order:
 | Port | Shape | Meaning |
 | --- | --- | --- |
 | `dense_expert_input` | `N×2048` | hidden state for expert dispatch |
-| `dense_skip` | `N×8192` | residual before the MoE update |
+| `dense_skip` | `N×8192` | residual before the MoE update (linear layers only) |
 | `dense_injection` | `N×4` | hyper-connection injection gate |
 | `dense_shared` | `N×2048` | shared-expert output |
 | `route_expert_ids` | `N×8` int32 | selected experts per row, accumulation order |
@@ -56,14 +56,17 @@ graph, so `conv_out`, `state_out` and `ple_out` are the state after the last row
 of the block and can be stored as the next block's input.
 
 The caller keeps the expert bank row-wise and finishes the block with
-`qwen4_merge_{N}`:
+`qwen4_merge_{N}`. A sparse layer uses the exact residual it received after
+QSA as the merge skip. The exported sparse graph omits the aliased
+`dense_residual` output.
 
 ```
 for layer:
     block = run(qwen4_prefill_layer_{layer}_{N}, residual, states...)
     banks = [run(qwen4_experts_{layer}_1, block.hidden[r], block.ids[r]) for r in range(N)]
-    residual = run(qwen4_merge_{N}, banks, block.weights, block.shared,
-                   block.injection, block.skip)
+    skip = residual if sparse else block.skip
+  residual = run(qwen4_merge_{N}, banks, block.weights, block.shared,
+                   block.injection, skip)
 ```
 
 Routed experts stay row-wise because the multi-row Mlp kernel is not
@@ -118,7 +121,14 @@ block paths returned token IDs 248046 and 3709. The comparison found 367 of
 15.78125. The lexical results and all measured state and residual entries from
 layers 0–2 matched. Layer 3 matched all QSA indices and cache state, then
 diverged at the MoE residual for each complete block. Later layer inputs already
-included that difference.
+included that difference. With the same eight real post-QSA input rows, the
+legacy sparse block returned an aliased residual port with 0 of 65,536 elements
+matching the input. Hidden states, injections, shared expert output, expert
+IDs, and gate weights all matched the scalar reference. The revised sparse
+interface keeps the residual in the caller for the merge. Replaying the
+corrected graph on the saved post-QSA input matched all 65,536 residual
+elements. The full scalar and block layer paths took 47.28 s and 34.51 s in
+this host CModel run, with loading excluded.
 
 The exporter enables block execution only for the prefix before the first QSA
 layer, and uses scalar graphs from that layer onward. The manifest lists the
