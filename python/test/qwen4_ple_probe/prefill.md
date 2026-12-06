@@ -116,6 +116,24 @@ The block path reduces declared port bytes by 38.4%. Submission count rises by
 while the block graph dispatches them separately. Port bytes describe the static
 tensor interfaces. Simulator time is measured independently.
 
+### Layer 17 CModel timing
+
+A single run used the same eight rows derived from real token embeddings and
+zero convolution and recurrent state on both paths. Every graph came from the
+234-network combined BModel. The timer covers the full layer, from input
+submission to returned residual and state, including scalar expert execution.
+BModel extraction and loading were outside the timed regions.
+
+| Path | Wall time | Dispatches | Declared port bytes |
+| --- | ---: | ---: | ---: |
+| Fused scalar layer, eight calls | 134.42 s | 8 | 35,651,584 |
+| Block trunk, eight scalar experts, block merge | 73.13 s | 10 | 6,751,488 |
+
+All 65,536 residual, 24,576 convolution history, and 524,288 recurrent state
+elements matched bit for bit. The Multica MYS-3294 evidence includes the
+timing JSON, the input fixture and the layer timing script. These measurements
+cover one layer on the host CModel.
+
 ### Reproduce
 
 Use the pinned CV84X6 compiler and CModel environment and the official Qwen4
