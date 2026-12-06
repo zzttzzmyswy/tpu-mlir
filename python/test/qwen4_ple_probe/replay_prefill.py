@@ -69,7 +69,8 @@ def compare(folder, config):
             required.update(f'{layer}/{n}/qsa_indices' for n in range(1, len(TEXT2_IDS) + 1))
         else:
             fields += ['conv_history', 'recurrent_state']
-        if layer in text['ple_layer_ids']:
+        # The checkpoint numbers PLE layers from one. BModel graph names start at zero.
+        if layer + 1 in text['ple_layer_ids']:
             fields.append('ple_history')
         required.update(f'{layer}/{n}/{field}' for n in boundaries for field in fields)
 

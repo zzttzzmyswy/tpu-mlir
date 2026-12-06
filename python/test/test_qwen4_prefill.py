@@ -1,4 +1,6 @@
 """Block-prefill planning, join and tail convention regressions for Qwen4."""
+import hashlib
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -206,3 +208,35 @@ def test_fused_prefill_build_exports_experts_and_rejects_missing_graph():
     for name in ('qwen4_experts_1_1', 'qwen4_prefill_layer_1_8', 'qsa_group_1', 'ple_head_15'):
         with pytest.raises(ValueError, match=name):
             validate_text_graphs(expected - {name}, text, manifest)
+
+
+@pytest.mark.parametrize('omit_ple', [False, True])
+def test_replay_compares_ple_state_from_the_exported_layer(tmp_path, omit_ple):
+    from qwen4_ple_probe.replay_prefill import TEXT2_IDS, compare
+
+    vocab = 248320
+    config = dict(text_config=dict(vocab_size=vocab, layer_types=['linear_attention'] * 3,
+                                   ple_layer_ids=[2]))
+    logits = np.zeros((1, vocab), dtype=np.float32)
+    digest = hashlib.sha256(logits.tobytes()).hexdigest()
+    trace = {}
+    for boundary in (8, 16, 24, 32, 37):
+        trace[f'lexical/{boundary}'] = 'lexical'
+        for layer in (0, 1, 2):
+            prefix = f'{layer}/{boundary}'
+            for field in ('residual', 'conv_history', 'recurrent_state'):
+                trace[f'{prefix}/{field}'] = field
+        trace[f'1/{boundary}/ple_history'] = 'ple'
+    if omit_ple:
+        del trace['1/37/ple_history']
+
+    for mode in ('row', 'block'):
+        report = dict(mode=mode, ids=TEXT2_IDS, dry_run=False, trace=trace, token=0,
+                      digest=digest, seconds=1, calls=1, bytes=4)
+        (tmp_path / f'{mode}.json').write_text(json.dumps(report))
+        np.save(tmp_path / f'{mode}.npy', logits)
+    passed = compare(tmp_path, config)
+    result = json.loads((tmp_path / 'comparison.json').read_text())
+    assert passed == (not omit_ple)
+    assert result['vocab_exact'] == vocab
+    assert result['mismatched_trace_entries'] == (['1/37/ple_history'] if omit_ple else [])
