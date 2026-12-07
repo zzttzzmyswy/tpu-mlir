@@ -61,3 +61,21 @@ For a four-bit lexical table, build with `--ple-bits 4 --fit-ple-scale`. The CV8
 The device M-RoPE step in `text_positions` accepts the current cursor and one feature ordinal. Text uses -1. For the compiled 16×16 patch grid, the 64 merged image features use ordinals 0 through 63 in raster order. The graph produces the three absolute position IDs, the corresponding rotary tensors and the next cursor. Each text token advances by one and the last image feature advances by eight. Use the paired ARM64 service release for this network interface.
 
 For the 35B-A3B compact profile, add `--fuse-decode` to the single-BModel build. Layers 1–39 each contain the scalar trunk, router, indexed W4 expert bank and BF16 residual merge. Layer 0 retains its eight-row prefill and original expert graph. The deployment manifest lists the fused layers. Use a service build that recognizes this field. The merged function preserves the original convolution, recurrent and lexical history outputs.
+
+## Block-parallel short-prompt prefill
+
+Add `--prefill-rows N` with `--compact-text` to export a joined
+`qwen4_prefill_layer_{layer}_{N}` for each decoder layer. Add
+`--prefill-linear-prefix` for the lower-dispatch profile, which enables blocks
+in layers 0–2 for this checkpoint. Choose 2, 4, or 8 rows to
+fit the fixed eight-row embedding and PLE tile. A complete block uses the joined
+trunk and router, calls the single-row expert bank for each valid token, then
+uses `qwen4_merge_{N}`. The final partial block goes through the single-row
+tail path. The output head receives only the last valid residual row.
+
+With `--fuse-decode`, the same BModel contains the fused scalar layers for the
+tail and for layers outside the selected set. Each block-enabled layer also has
+its own single-row experts. The final inventory
+check validates both paths against the actual BModel graph names. The manifest
+lists `prefill_rows` and `prefill_layers`. See [the prefill interface and replay
+commands](prefill.md) for state layout, measurements, and the 37-token comparison.
