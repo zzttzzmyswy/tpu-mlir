@@ -142,6 +142,10 @@ at different times on a shared host.
 Use `--prefill-linear-prefix` to enable blocks only before the first QSA layer.
 The 160-network file enables layers 0–2 and uses the scalar graphs for layers
 3–39 and all partial tails. The manifest lists the selected layers.
+The same real request returned token 248046, with all 248,320 logits and
+1,180 state and residual digests matching the scalar path. Its CModel time
+was 17,630.85 s under the same timing scope.
+
 For the 37-token prompt, the linear-prefix profile reduces submissions by
 44 and declared port bytes by 247,781,376. The all-layer profile reduces
 declared port bytes by 3,306,025,984. Port bytes describe the static tensor
