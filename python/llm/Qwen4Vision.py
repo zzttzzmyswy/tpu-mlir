@@ -87,7 +87,8 @@ class PatchMerger(nn.Module):
         return self.linear_fc2(F.gelu(self.linear_fc1(x)))
 
 
-def export_vision_stage(config, loader, stage, grid, directory, cores, only_mlir=False):
+def export_vision_stage(config, loader, stage, grid, directory, cores=1, only_mlir=False,
+                        chip='cv84x6'):
     """Export one stage. Stem, all blocks and merger share the configured grid."""
     c = config
     height, width = grid
@@ -119,26 +120,14 @@ def export_vision_stage(config, loader, stage, grid, directory, cores, only_mlir
     name = f'qwen4_vision_{stage}'
     folder = Path(directory) / name
     folder.mkdir(parents=True, exist_ok=True)
-    torch.onnx.export(net.eval(),
-                      tuple(inputs.values()),
-                      str(folder / (name + '.onnx')),
-                      opset_version=17,
-                      dynamo=False,
-                      input_names=list(inputs),
-                      output_names=['features'])
-    subprocess.run([
-        'model_transform.py', '--model_name', name, '--model_def', name + '.onnx', '--mlir',
-        name + '.mlir'
-    ],
-                   cwd=folder,
-                   check=True)
+    torch.onnx.export(net.eval(), tuple(inputs.values()), str(folder / (name + '.onnx')),
+                      opset_version=17, dynamo=False, input_names=list(inputs), output_names=['features'])
+    subprocess.run(['model_transform.py', '--model_name', name, '--model_def', name + '.onnx',
+                    '--mlir', name + '.mlir'], cwd=folder, check=True)
     if only_mlir:
         return folder / (name + '.mlir')
-    subprocess.run([
-        'model_deploy.py', '--mlir', name + '.mlir', '--chip', 'cv84x6', '--quantize', 'BF16',
-        '--num_core',
-        str(cores), '--model', name + '.bmodel'
-    ],
-                   cwd=folder,
-                   check=True)
+    from llm.Qwen4AuxGraphs import resolve_chip
+    subprocess.run(['model_deploy.py', '--mlir', name + '.mlir', '--chip', resolve_chip(chip),
+                    '--quantize', 'BF16', '--num_core', str(cores), '--model', name + '.bmodel'],
+                   cwd=folder, check=True)
     return folder / (name + '.bmodel')

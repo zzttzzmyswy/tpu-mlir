@@ -74,15 +74,5 @@ class LlmLoad:
             return data.float().numpy()
         return data.numpy()
 
-    def read_row(self, key: str, index: int):
-        return self.read_rows(key, index)
-
-    def read_rows(self, key: str, index):
-        resolved = self._resolve_key(key)
-        if resolved is None:
-            raise RuntimeError(f"Can't find key: {key}")
-        source, is_dict = self.key_to_file[resolved]
-        return source[resolved][index] if is_dict else source.get_slice(resolved)[index]
-
     def is_exist(self, key: str):
         return self._resolve_key(key) is not None
