@@ -127,7 +127,8 @@ def export_vision_stage(config, loader, stage, grid, directory, cores=1, only_ml
     if only_mlir:
         return folder / (name + '.mlir')
     from llm.Qwen4AuxGraphs import resolve_chip
+    target = (Path(directory) / (name + '.bmodel')).resolve()
     subprocess.run(['model_deploy.py', '--mlir', name + '.mlir', '--chip', resolve_chip(chip),
-                    '--quantize', 'BF16', '--num_core', str(cores), '--model', name + '.bmodel'],
+                    '--quantize', 'BF16', '--num_core', str(cores), '--model', str(target)],
                    cwd=folder, check=True)
-    return folder / (name + '.bmodel')
+    return target

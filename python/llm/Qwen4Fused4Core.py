@@ -478,16 +478,10 @@ def build_auxiliary_parts(ckpt: Path, out_dir: Path, *, capacity=2304, grid=DEFA
     run_or_reuse("vision_positions", lambda: export_vision_positions(ckpt, out_dir, grid=grid, chip=chip, only_mlir=only_mlir))
     for stage in ["stem", *[str(i) for i in range(vc["depth"])], "merger"]:
         name = f"qwen4_vision_{stage}"
-        def _vis(st=stage, nm=name):
+        def _vis(st=stage):
             nonlocal reader
             reader = reader or SafetensorsReader(ckpt)
-            res = export_vision_stage(vision_cfg, reader, st, grid, out_dir, cores=1, only_mlir=only_mlir, chip=chip)
-            if not only_mlir:
-                target = out_dir / f"{nm}.bmodel"
-                if res.resolve() != target.resolve():
-                    res.replace(target)
-                return target
-            return res
+            return export_vision_stage(vision_cfg, reader, st, grid, out_dir, cores=1, only_mlir=only_mlir, chip=chip)
         run_or_reuse(name, _vis)
     return outputs
 
