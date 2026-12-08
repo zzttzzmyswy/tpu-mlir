@@ -1,36 +1,284 @@
-"""Unit tests for Qwen4Fused4Core weight packing and layout invariants."""
+"""Focused unit tests for the unified self-contained Qwen4 4-core fused compiler."""
+import importlib.util
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
 import numpy as np
 import torch
+from safetensors.torch import save_file
+
+_PY_ROOT = Path(__file__).resolve().parents[1]
+if str(_PY_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PY_ROOT))
+if "llm" not in sys.modules:
+    try:
+        import llm  # noqa: F401
+    except ModuleNotFoundError:
+        _pkg = types.ModuleType("llm")
+        _pkg.__path__ = [str(_PY_ROOT / "llm")]
+        sys.modules["llm"] = _pkg
+
+from llm.Qwen4AuxGraphs import (
+    MultimodalPositionStep, NormalizePixels, PleHash, ProjectGroup, RowIndices,
+    SafetensorsReader, SelectBlocks, TextPositions, VisionPositions,
+    load_ple_controls, pack_embedding_groups, pack_ple_head_from_ckpt, pack_ple_planes,
+    pack_rows, pack_three_bit_rows, render_embedding_mlir, render_ple_lookup_mlir, unpack_rows,
+)
+from llm.Qwen4Fused4Core import (
+    DEFAULT_WINDOWS, Qwen4Fused4CoreConverter, _resolve_prebuilt,
+    add_expert_weights, expected_network_names, pack_expert_w4,
+)
+from llm.Qwen4Vision import VisionBlock, vision_positions
 
 
-def _import_pack():
-    # Import pack_expert_w4 directly without requiring tpu_mlir runtime on pure-CPU test hosts
-    from pathlib import Path
-    src = (Path(__file__).resolve().parents[1] / "llm/Qwen4Fused4Core.py").read_text()
-    marker = "def pack_expert_w4("
-    idx = src.index(marker)
-    end = src.index("\ndef add_expert_weights(", idx)
-    ns = {"torch": torch, "np": np}
-    exec(src[idx:end], ns)
-    return ns["pack_expert_w4"]
+def _load_llm_convert():
+    injected = []
+    for name, attrs in (("pymlir", {}), ("utils", {}), ("utils.tpu_info", {"normalize_chip": lambda c: c})):
+        if name not in sys.modules:
+            try:
+                __import__(name)
+            except ModuleNotFoundError:
+                m = types.ModuleType(name)
+                for k, v in attrs.items():
+                    setattr(m, k, v)
+                sys.modules[name] = m
+                injected.append(name)
+    try:
+        spec = importlib.util.spec_from_file_location("llm_convert_under_test", _PY_ROOT / "tools/llm_convert.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        for name in injected:
+            sys.modules.pop(name, None)
 
 
-def test_pack_expert_w4_roundtrip_accuracy():
-    pack_expert_w4 = _import_pack()
-    rng = np.random.default_rng(7)
-    w = torch.from_numpy(rng.normal(0.0, 0.05, size=(64, 256)).astype(np.float32))
-    packed, scales = pack_expert_w4(w)
-    assert packed.shape == (64, 128)
-    assert packed.dtype == np.uint8
-    assert scales.shape == (64, 2)
-    assert scales.dtype == np.float32
+class Qwen4Fused4CoreTest(unittest.TestCase):
 
-    lo = (packed & 0x0F).astype(np.int16) - 8
-    hi = ((packed >> 4) & 0x0F).astype(np.int16) - 8
-    codes = np.empty((64, 256), dtype=np.float32)
-    codes[:, 0::2] = lo
-    codes[:, 1::2] = hi
-    deq = (codes.reshape(64, 2, 128) * scales[:, :, None]).reshape(64, 256)
-    ref = w.numpy()
-    cos = float(np.dot(ref.ravel(), deq.ravel()) / (np.linalg.norm(ref) * np.linalg.norm(deq)))
-    assert cos > 0.992, f"unexpectedly low W4 cosine: {cos}"
+    def test_pack_expert_w4_roundtrip_accuracy(self):
+        rng = np.random.default_rng(7)
+        w = torch.from_numpy(rng.normal(0.0, 0.05, size=(64, 256)).astype(np.float32))
+        packed, scales = pack_expert_w4(w)
+        self.assertEqual((packed.shape, packed.dtype), ((64, 128), np.uint8))
+        self.assertEqual((scales.shape, scales.dtype), ((64, 2), np.float32))
+        codes = np.empty((64, 256), dtype=np.float32)
+        codes[:, 0::2] = (packed & 0x0F).astype(np.int16) - 8
+        codes[:, 1::2] = ((packed >> 4) & 0x0F).astype(np.int16) - 8
+        deq = (codes.reshape(64, 2, 128) * scales[:, :, None]).reshape(64, 256)
+        ref = w.numpy()
+        cos = float(np.dot(ref.ravel(), deq.ravel()) / (np.linalg.norm(ref) * np.linalg.norm(deq)))
+        self.assertGreater(cos, 0.992)
+
+    def test_add_expert_weights_layout(self):
+        ne, hidden, inter, lanes = 2, 256, 256, 16
+        prefix = "model.language_model.layers.0."
+        rng = torch.Generator().manual_seed(11)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            save_file({
+                prefix + "mlp.experts.gate_up_proj": torch.randn(ne, 2 * inter, hidden, generator=rng),
+                prefix + "mlp.experts.down_proj": torch.randn(ne, hidden, inter, generator=rng),
+            }, str(root / "model.safetensors"))
+            wd = {}
+            add_expert_weights(wd, SafetensorsReader(root), prefix, "L0.", ne, hidden, inter, lanes)
+        self.assertEqual(wd["L0.exp_s0_gate.qweight"].shape, (ne, inter, hidden // 2))
+        self.assertEqual(wd["L0.exp_s0_gate.scales"].shape, (ne, lanes, (inter // lanes) * (hidden // 128)))
+        self.assertEqual(wd["L0.exp_s0_up.qzeros"].shape, (ne, lanes, (inter // lanes) * (hidden // 256)))
+        self.assertEqual(wd["L0.exp_s0_down.scales"].shape, (ne, inter // 128, hidden))
+        self.assertTrue((wd["L0.exp_s0_down.qzeros"] == 0x88).all())
+
+    def test_73_graph_contract_and_no_hardcoded_prebuilt_paths(self):
+        layer_types = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)]
+        cfg = {"text_config": {"layer_types": layer_types, "heads_per_ngram": 8, "ngram_size": 3},
+               "vision_config": {"depth": 27}}
+        names = expected_network_names(cfg)
+        self.assertEqual((len(names), len(set(names))), (73, 73))
+        self.assertEqual(names[:15], [*(f"qwen4_stage_{i}" for i in range(10)), "qwen4_lm_head",
+                                      "qwen4_decode_prep", "token_embedding", "text_positions", "ple_ids"])
+        self.assertEqual(names[15:31], [f"ple_head_{i:02d}" for i in range(16)])
+        self.assertEqual(names[31:45], [*(f"qsa_group_{i}" for i in range(3, 40, 4)), "qsa_select",
+                                        "vision_normalize", "vision_positions", "qwen4_vision_stem"])
+        self.assertEqual(names[45:], [*(f"qwen4_vision_{i}" for i in range(27)), "qwen4_vision_merger"])
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir, cache_dir = Path(tmp) / "out", Path(tmp) / "cache"
+            (cache_dir / "parts").mkdir(parents=True)
+            out_dir.mkdir()
+            self.assertIsNone(_resolve_prebuilt("qsa_select", out_dir, None))
+            cached = cache_dir / "parts/qsa_select.bmodel"
+            cached.write_bytes(b"stub")
+            self.assertEqual(_resolve_prebuilt("qsa_select", out_dir, cache_dir), cached)
+            local = out_dir / "qsa_select.bmodel"
+            local.write_bytes(b"local")
+            self.assertEqual(_resolve_prebuilt("qsa_select", out_dir, cache_dir), local)
+        src = (_PY_ROOT / "llm/Qwen4Fused4Core.py").read_text()
+        self.assertNotIn("/m3244", src)
+        self.assertNotIn('"/int"', src)
+
+    def test_llm_convert_routing_and_converter_validation(self):
+        mod = _load_llm_convert()
+        self.assertEqual(mod.find_converter_spec("qwen4_moe"),
+                         ("llm.Qwen4Fused4Core", "Qwen4Fused4CoreConverter", {"default_max_shape": (256, 256)}))
+        cfg = SimpleNamespace(text_config=SimpleNamespace(indexer_budget=2048),
+                              vision_config=SimpleNamespace(patch_size=16, spatial_merge_size=2))
+        ok = SimpleNamespace(model_path="/unused", out_dir="/unused", chip="cv84x6", num_device=1,
+                             batch=1, dynamic=False, seq_length=DEFAULT_WINDOWS[-1], max_shape=[256, 256], only_mlir=True)
+        Qwen4Fused4CoreConverter(ok, cfg).validate()
+        for bad_kw in ({"chip": "bm1684x"}, {"dynamic": True}, {"batch": 2},
+                       {"num_device": 2}, {"max_shape": [250, 256]}, {"seq_length": 1024}):
+            with self.assertRaises(ValueError):
+                Qwen4Fused4CoreConverter(SimpleNamespace(**{**ok.__dict__, **bad_kw}), cfg).validate()
+
+
+class Qwen4AuxGraphsTest(unittest.TestCase):
+
+    def test_ple_hash_and_row_indices(self):
+        mult = [23703573157769, 20109073645365, 8052911324071]
+        sizes, eos = [10000019, 10000079, 10000223, 10000339], 248046
+        windows = np.random.default_rng(3244).integers(0, 248320, (300, 3), dtype=np.int32)
+        windows[:5] = [(0, 0, 0), (248319, 248319, 248319), (1, eos, 248319), (eos, 42, 1), (100000, 65536, 255)]
+        eff = windows.copy()
+        eff[eff[:, 1] == eos, 2] = eos
+        a, b, c = (eff * np.array(mult, dtype=np.int64)).T
+        expected = np.stack([a ^ b, a ^ b, a ^ b ^ c, a ^ b ^ c], axis=1) % sizes
+        np.testing.assert_array_equal(PleHash(mult, sizes, eos, 248320)(torch.from_numpy(windows)).numpy(), expected)
+        rids = RowIndices(mult, sizes, eos, 248320)(torch.from_numpy(windows[:8]))
+        self.assertEqual((rids.shape, rids.dtype), ((4, 8), torch.int32))
+        np.testing.assert_array_equal(rids.numpy(), expected[:8].T)
+
+    def test_ple_bit_planes_and_mlir_render(self):
+        x = np.random.default_rng(41).normal(size=(16, 128)).astype(np.float32)
+        x[0], errors = 0, []
+        for bits in (3, 4):
+            enc, sc = pack_ple_planes(x, bits, fit_scale=True)
+            self.assertEqual((enc.shape, sc.dtype), ((16, bits, 16), np.float16))
+            planes = np.unpackbits(enc, axis=-1, bitorder="little").astype(np.float32)
+            w = np.array([1 << i for i in range(bits)], np.float32)
+            w[-1] *= -1
+            dec = (planes * w[None, :, None]).sum(1) * sc
+            np.testing.assert_array_equal(dec[0], x[0])
+            errors.append(np.linalg.norm(dec - x))
+            self.assertIn(f"16x{bits}x16xui8", render_ple_lookup_mlir("ple_head_00", 16, 0, bits=bits))
+            self.assertIn("8x2048xf32", render_ple_lookup_mlir("ple_head_15", 16, 15, bits=bits))
+        self.assertLess(errors[1], 0.65 * errors[0])
+        p3, s3 = pack_three_bit_rows(np.array([[-3, -2, -1, 0, 1, 2, 3, 0]], dtype=np.float32))
+        np.testing.assert_array_equal(p3.ravel(), [0b01010101, 0b01100110, 0b00000111])
+        self.assertEqual(s3.item(), 1.0)
+        r = np.array([[0, 0, 0, 0], [-7, -1, 0, 7], [2, 6, -4, -6]], np.float32)
+        packed, sc = pack_rows(r)
+        restored = unpack_rows(packed, sc)
+        np.testing.assert_array_equal(restored[:2], r[:2])
+        self.assertLessEqual(np.max(np.abs(restored[2] - r[2])), sc[2, 0] * 0.51)
+
+    def test_self_contained_ple_shard_slicing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {"model_type": "qwen4_moe",
+                   "text_config": {"ple_layer_ids": [2], "split_ngram_parts": 3, "vocab_size": 100, "eos_token_id": 1},
+                   "vision_config": {"depth": 1}}
+            (root / "config.json").write_text(json.dumps(cfg))
+            p, rng = "model.language_model.layers.1.ple.ple_embedding.", torch.Generator().manual_seed(99)
+            shards = [torch.randn(10, 128, generator=rng).bfloat16() for _ in range(3)]
+            full = torch.cat(shards, dim=0).float().numpy()
+            save_file({
+                p + "layer_multipliers": torch.tensor([3, 5, 7], dtype=torch.int64),
+                p + "ngram_heads_vocab_sizes": torch.tensor([12, 14], dtype=torch.int64),
+                p + "ngram_heads_offsets": torch.tensor([0, 12], dtype=torch.int64),
+                **{f"{p}ngram_embedding.shard_{i}.weight": shards[i] for i in range(3)},
+            }, str(root / "model.safetensors"))
+            ctrl = load_ple_controls(root)
+            self.assertEqual((ctrl.total_rows, ctrl.counts), (30, [12, 18]))
+            packed, scales = pack_ple_head_from_ckpt(root, 12, 18, bits=4, fit_scale=True)
+            ref_p, ref_s = pack_ple_planes(full[12:30], 4, fit_scale=True)
+            np.testing.assert_array_equal(packed, ref_p)
+            np.testing.assert_array_equal(scales, ref_s)
+
+    def test_token_embedding_packing_and_mlir(self):
+        x = np.zeros((2, 128), dtype=np.float32)
+        x[1] = np.arange(-64, 64)
+        codes, scales = pack_embedding_groups(x, 8)
+        self.assertEqual((codes.shape, scales.shape, scales.dtype), ((2, 128), (2, 1), np.float16))
+        dec = (codes.astype(np.float32) - 128) * scales
+        np.testing.assert_array_equal(dec[0], x[0])
+        self.assertLess(np.abs(dec - x).max(), 0.26)
+        self.assertIn("248320x2048xui8", render_embedding_mlir(248320, 2048, bits=8))
+        self.assertIn("248320x1024xui8", render_embedding_mlir(248320, 2048, bits=4))
+        self.assertIn("248320x2048xbf16", render_embedding_mlir(248320, 2048, bits=16))
+
+    def test_mrope_positions_and_multimodal_cursor(self):
+        cfg = SimpleNamespace(head_dim=256, rope_parameters={"partial_rotary_factor": 0.25, "rope_theta": 1e7, "mrope_section": [11, 11, 10]})
+        p = torch.tensor([2011, 230, 73], dtype=torch.int32)
+        lookup = TextPositions(cfg, 2304)
+        cos, sin = lookup(p)
+        inv = 1 / (1e7**(torch.arange(0, 64, 2).float() / 64))
+        phase = (p[0] * inv).clone()
+        phase[1:33:3], phase[2:30:3] = p[1] * inv[1:33:3], p[2] * inv[2:30:3]
+        torch.testing.assert_close(cos, phase.repeat(2).cos().reshape(1, -1))
+        torch.testing.assert_close(sin, phase.repeat(2).sin().reshape(1, -1))
+
+        step, cursor = MultimodalPositionStep(cfg, 2304, (8, 8)), torch.tensor([0], dtype=torch.int32)
+        patches = [-1, *range(64), -1, *range(64), -1]
+        refs = [[0, 0, 0], *[[1, 1 + h, 1 + w] for h in range(8) for w in range(8)],
+                [9, 9, 9], *[[10, 10 + h, 10 + w] for h in range(8) for w in range(8)], [18, 18, 18]]
+        for patch, exp in zip(patches, refs):
+            c, s, pos, cursor = step(cursor, torch.tensor([patch], dtype=torch.int32))
+            ids = torch.tensor(exp, dtype=torch.int32)
+            torch.testing.assert_close(pos, ids)
+            wc, ws = lookup(ids)
+            torch.testing.assert_close(c, wc)
+            torch.testing.assert_close(s, ws)
+        self.assertEqual(cursor.item(), 19)
+
+    def test_qsa_project_group_and_select_blocks(self):
+        prefix = "model.language_model.layers.3.self_attn.indexer."
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            save_file({
+                prefix + "index_qk_proj.weight": torch.tensor([[1., 0.], [0., 1.], [0., 1.], [1., 1.]]),
+                prefix + "q_layernorm.weight": torch.zeros(2),
+                prefix + "k_layernorm.weight": torch.zeros(2),
+            }, str(root / "model.safetensors"))
+            cfg = SimpleNamespace(hidden_size=2, indexer_n_heads=1, indexer_head_dim=2,
+                                  indexer_compress_ratio=2, indexer_budget=8, rms_norm_eps=1e-6)
+            proj = ProjectGroup(cfg, 3, SafetensorsReader(root))
+        q, k = proj(torch.tensor([[1., 0.], [1., 0.]]), torch.ones(2, 2), torch.zeros(2, 2))
+        torch.testing.assert_close(q[0, 0], torch.tensor([2**0.5, 0.0]), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(k[0], torch.tensor([0.0, 2**0.5]), atol=1e-5, rtol=1e-5)
+
+        sel_cfg = SimpleNamespace(indexer_compress_ratio=4, indexer_budget=8, indexer_head_dim=2)
+        keys, query = torch.tensor([[-1., 0.], [1., 0.], [2., 0.], [3., 0.]]), torch.tensor([[1., 0.]])
+        np.testing.assert_array_equal(SelectBlocks(sel_cfg, 16)(query, keys, torch.tensor([13.])),
+                                      [8, 9, 10, 11, 4, 5, 6, 7, 12, -1, -1])
+        out_i32 = SelectBlocks(sel_cfg, 16, as_int=True)(query * 0, keys, torch.tensor([6.]))
+        self.assertEqual(out_i32.dtype, torch.int32)
+        np.testing.assert_array_equal(out_i32.numpy(), [0, 1, 2, 3, -1, -1, -1, -1, 4, 5, -1])
+
+    def test_vision_positions_block_and_normalize(self):
+        h, w, c, s = vision_positions(4, 6, 2, 8, 10000.0)
+        self.assertEqual((h[:8].tolist(), w[:8].tolist()), ([0, 0, 1, 1, 0, 0, 1, 1], [0, 1, 0, 1, 2, 3, 2, 3]))
+        torch.testing.assert_close(c[:, :4], c[:, 4:])
+        torch.testing.assert_close(s[:, 2], w.float().sin())
+        vc = SimpleNamespace(hidden_size=16, num_heads=2, intermediate_size=24, spatial_merge_size=2)
+        vc_cos, vc_sin = VisionPositions(vc, grid=(2, 4))(torch.arange(8, dtype=torch.int32))
+        _, _, ref_cos, ref_sin = vision_positions(2, 4, 2, 8, 10000.0)
+        torch.testing.assert_close(vc_cos, ref_cos)
+        torch.testing.assert_close(vc_sin, ref_sin)
+
+        torch.manual_seed(3246)
+        block, x = VisionBlock(vc), torch.randn(8, 16)
+        q, k, v = block.attn.qkv(block.norm1(x)).reshape(8, 3, 2, 8).unbind(1)
+        rot = lambda a: a * ref_cos[:, None] + torch.cat((-a.chunk(2, -1)[1], a.chunk(2, -1)[0]), -1) * ref_sin[:, None]
+        out = torch.nn.functional.scaled_dot_product_attention(rot(q).transpose(0, 1), rot(k).transpose(0, 1), v.transpose(0, 1))
+        mid = x + block.attn.proj(out.transpose(0, 1).reshape(8, 16))
+        expected = mid + block.mlp.linear_fc2(torch.nn.functional.gelu(block.mlp.linear_fc1(block.norm2(mid)), approximate="tanh"))
+        torch.testing.assert_close(block(x, ref_cos, ref_sin), expected)
+        pix = torch.tensor([[0.0, 255.0, 127.5, 0.0, 255.0, 127.5]])
+        torch.testing.assert_close(NormalizePixels([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])(pix), (pix / 255.0 - 0.5) / 0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

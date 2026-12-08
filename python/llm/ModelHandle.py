@@ -211,12 +211,6 @@ class SafetensorsModelHandle(ModelHandle):
     def read(self, key: str) -> np.ndarray:
         return self.model.read(key)
 
-    def read_row(self, key: str, index: int):
-        return self.model.read_row(key, index)
-
-    def read_rows(self, key: str, first: int, end: int):
-        return self.model.read_rows(key, slice(first, end))
-
     def is_exist(self, key: str) -> bool:
         return self.model.is_exist(key)
 
