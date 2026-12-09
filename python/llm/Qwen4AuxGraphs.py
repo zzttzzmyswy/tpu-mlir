@@ -1,6 +1,7 @@
 """Self-contained auxiliary TPU subgraphs for Qwen4-35B-A3B (PLE, embedding, M-RoPE, QSA, vision controls)."""
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -92,7 +93,8 @@ def _compile_tpu_mlir(mlir_path: Path, bmodel_path: Path, cleanup_npz: Path = No
 
 
 def compile_onnx_subgraph(name, net, sample_args, input_names, output_names, out_dir: Path, *,
-                          chip="cv84x6", precision="F32", cores=1, opset=13, only_mlir=False):
+                          chip="cv84x6", precision="F32", cores=1, opset=13, only_mlir=False,
+                          bf16_matmul=False):
     """Export a PyTorch module to ONNX -> TOP MLIR -> optional CV84X6 BModel."""
     folder = Path(out_dir) / name
     folder.mkdir(parents=True, exist_ok=True)
@@ -105,9 +107,20 @@ def compile_onnx_subgraph(name, net, sample_args, input_names, output_names, out
                     "--mlir", mlir_path.name], cwd=folder, check=True)
     if only_mlir:
         return mlir_path
-    subprocess.run(["model_deploy.py", "--mlir", mlir_path.name, "--chip", resolve_chip(chip),
-                    "--num_core", str(cores), "--quantize", precision, "--model",
-                    str(bmodel_path.resolve())], cwd=folder, check=True)
+    cmd = ["model_deploy.py", "--mlir", mlir_path.name, "--chip", resolve_chip(chip),
+           "--num_core", str(cores), "--quantize", precision, "--model", str(bmodel_path.resolve())]
+    if bf16_matmul:
+        mlir_txt = mlir_path.read_text()
+        q_lines = []
+        for ln in re.findall(r"top\.MatMul.*loc\((#loc\d+)\)", mlir_txt):
+            m = re.search(rf'{re.escape(ln)} = loc\("([^"]+)"\)', mlir_txt)
+            if m:
+                q_lines.append(f"{m.group(1)} BF16\n")
+        if q_lines:
+            qtable = folder / f"{name}_qtable.txt"
+            qtable.write_text("".join(q_lines))
+            cmd += ["--quantize_table", qtable.name]
+    subprocess.run(cmd, cwd=folder, check=True)
     return bmodel_path
 
 
@@ -706,7 +719,7 @@ class SelectBlocks(nn.Module):
         self.register_buffer("lanes", torch.arange(self.group, dtype=torch.float32))
 
     def forward(self, query, keys, count):
-        scores = (query[:, None, :] * keys).sum(-1).relu().sum(0) * (self.dim**-0.5)
+        scores = torch.matmul(query, keys.transpose(0, 1)).relu().sum(0) * (self.dim**-0.5)
         complete = torch.floor(count / self.group)
         masked = torch.where(self.groups < complete, scores, -1.0)
         best = masked.topk(self.k, sorted=True).indices if torch.onnx.is_in_onnx_export() else masked.argsort(descending=True, stable=True)[:self.k]
@@ -731,4 +744,4 @@ def export_qsa_select(ckpt: Path, out_dir: Path, capacity=2304, chip="cv84x6", o
     net = SelectBlocks(text, capacity, as_int=True)
     args = (torch.zeros(text.indexer_n_heads, net.dim), torch.zeros(len(net.groups), net.dim), torch.ones(1))
     return compile_onnx_subgraph("qsa_select", net, args, ["query", "keys", "count"], ["indices"],
-                                 out_dir, chip=chip, only_mlir=only_mlir)
+                                 out_dir, chip=chip, only_mlir=only_mlir, bf16_matmul=True)
