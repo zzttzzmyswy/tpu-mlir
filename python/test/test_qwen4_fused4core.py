@@ -23,6 +23,8 @@ if "llm" not in sys.modules:
         _pkg.__path__ = [str(_PY_ROOT / "llm")]
         sys.modules["llm"] = _pkg
 
+from unittest import mock
+
 from llm.Qwen4AuxGraphs import (
     MultimodalPositionStep, NormalizePixels, PleHash, ProjectGroup, RowIndices,
     SafetensorsReader, SelectBlocks, TextPositions, VisionPositions,
@@ -32,7 +34,7 @@ from llm.Qwen4AuxGraphs import (
 )
 from llm.Qwen4Fused4Core import (
     DEFAULT_WINDOWS, Qwen4Fused4CoreConverter, _resolve_prebuilt,
-    add_expert_weights, expected_network_names, pack_expert_w4,
+    add_expert_weights, combine_all, expected_network_names, pack_expert_w4, stage_windows,
 )
 from llm.Qwen4Vision import VisionBlock, vision_positions
 
@@ -136,6 +138,44 @@ class Qwen4Fused4CoreTest(unittest.TestCase):
                        {"num_device": 2}, {"max_shape": [250, 256]}, {"seq_length": 1024}):
             with self.assertRaises(ValueError):
                 Qwen4Fused4CoreConverter(SimpleNamespace(**{**ok.__dict__, **bad_kw}), cfg).validate()
+
+    def test_128k_stage_windows_and_combine_model_name(self):
+        self.assertEqual(stage_windows(131072), DEFAULT_WINDOWS)
+        self.assertEqual(stage_windows(2304), DEFAULT_WINDOWS)
+        self.assertEqual(stage_windows(2048), (64, 128, 512, 2048))
+        cfg = SimpleNamespace(text_config=SimpleNamespace(indexer_budget=2048),
+                              vision_config=SimpleNamespace(patch_size=16, spatial_merge_size=2))
+        args = SimpleNamespace(model_path="/unused", out_dir="/unused", chip="cv84x6", num_device=1,
+                               batch=1, dynamic=False, seq_length=131072, max_shape=[256, 256], only_mlir=True)
+        with mock.patch("llm.Qwen4Fused4Core.build_all", return_value=Path("/unused")) as build_mock:
+            Qwen4Fused4CoreConverter(args, cfg).run()
+            self.assertEqual(build_mock.call_args.kwargs["capacity"], 131072)
+            self.assertEqual(build_mock.call_args.kwargs["windows"], DEFAULT_WINDOWS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt, out_dir, cache_a, cache_b = root / "ckpt", root / "out", root / "a", root / "b"
+            for d in (ckpt, out_dir, cache_a, cache_b):
+                d.mkdir()
+            layer_types = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)]
+            cfg_json = {"text_config": {"layer_types": layer_types, "vocab_size": 248320, "heads_per_ngram": 8, "ngram_size": 3},
+                        "vision_config": {"depth": 27}}
+            (ckpt / "config.json").write_text(json.dumps(cfg_json))
+            names = expected_network_names(cfg_json)
+            for idx, name in enumerate(names):
+                target = cache_a if idx < 20 else cache_b
+                (target / f"{name}.bmodel").write_bytes(b"stub")
+            custom_name = "qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_fused4_quad4_20261209.bmodel"
+            with mock.patch("llm.Qwen4Fused4Core.subprocess.run") as run_mock, \
+                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output", return_value="info"):
+                final = combine_all(out_dir, ckpt, capacity=131072, windows=stage_windows(131072),
+                                    prebuilt_dir=[cache_a, cache_b], model_name=custom_name)
+                self.assertEqual(final, out_dir / custom_name)
+                self.assertIn(str(out_dir / custom_name), run_mock.call_args.args[0])
+            manifest = json.loads((out_dir / "model-manifest.json").read_text())
+            self.assertEqual(manifest["model"], custom_name)
+            self.assertEqual(manifest["capacity"], 131072)
+            self.assertEqual(manifest["windows"], list(DEFAULT_WINDOWS))
+            self.assertEqual(manifest["network_count"], 61)
 
 
 class Qwen4AuxGraphsTest(unittest.TestCase):
@@ -292,6 +332,28 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
         out_i32 = SelectBlocks(sel_cfg, 16, as_int=True)(query * 0, keys, torch.tensor([6.]))
         self.assertEqual(out_i32.dtype, torch.int32)
         np.testing.assert_array_equal(out_i32.numpy(), [0, 1, 2, 3, -1, -1, -1, -1, 4, 5, -1])
+
+        # Verify matmul equivalence against broadcast sum and 128K (32768-group) shape/selection
+        gen = torch.Generator().manual_seed(128)
+        cfg_ref = SimpleNamespace(indexer_compress_ratio=4, indexer_budget=64, indexer_head_dim=32)
+        q_ref = torch.randn(8, 32, generator=gen)
+        k_ref = torch.randn(256, 32, generator=gen)
+        broadcast_scores = (q_ref[:, None, :] * k_ref).sum(-1).relu().sum(0) * (32**-0.5)
+        matmul_scores = torch.matmul(q_ref, k_ref.transpose(0, 1)).relu().sum(0) * (32**-0.5)
+        torch.testing.assert_close(matmul_scores, broadcast_scores, atol=1e-5, rtol=1e-5)
+        sel_128k_cfg = SimpleNamespace(indexer_compress_ratio=4, indexer_budget=2048, indexer_head_dim=128)
+        sel_128k = SelectBlocks(sel_128k_cfg, 131072, as_int=True)
+        self.assertEqual(len(sel_128k.groups), 32768)
+        q_128k = torch.zeros(32, 128)
+        q_128k[0, 0] = 1.0
+        k_128k = torch.zeros(32768, 128)
+        k_128k[32767, 0] = 10.0
+        k_128k[12345, 0] = 5.0
+        idx_128k = sel_128k(q_128k, k_128k, torch.tensor([131071.])).numpy()
+        self.assertEqual(idx_128k.shape, (2051,))
+        # count=131071 -> complete=32767 (group 32767 is tail: 131068,131069,131070), top complete group is 12345
+        np.testing.assert_array_equal(idx_128k[:4], [12345 * 4 + i for i in range(4)])
+        np.testing.assert_array_equal(idx_128k[-3:], [131068, 131069, 131070])
 
     def test_vision_positions_block_and_normalize(self):
         h, w, c, s = vision_positions(4, 6, 2, 8, 10000.0)

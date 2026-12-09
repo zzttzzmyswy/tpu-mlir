@@ -23,6 +23,12 @@ CONFIG_FILES = ("config.json", "preprocessor_config.json", "tokenizer_config.jso
                 "generation_config.json", "tiktoken.model")
 
 
+def stage_windows(capacity: int, base=DEFAULT_WINDOWS):
+    """Derive static stage KV windows capped at base[-1] (2304) for QSA sparse attention."""
+    cap = min(int(capacity), base[-1])
+    return tuple(w for w in base if w < cap) + (cap,)
+
+
 def _mlir_env():
     import tpu_mlir  # noqa: F401 - initializes libppl_host.so
     from mlir.ir import Location, StringAttr
@@ -467,8 +473,14 @@ def expected_network_names(cfg: dict, ple_layout="quad4"):
     ]
 
 
-def _resolve_prebuilt(name: str, out_dir: Path, prebuilt_dir: Path):
-    for cand in [out_dir / f"{name}.bmodel"] + ([prebuilt_dir / f"{name}.bmodel", prebuilt_dir / "parts" / f"{name}.bmodel"] if prebuilt_dir else []):
+def _resolve_prebuilt(name: str, out_dir: Path, prebuilt_dir):
+    dirs = []
+    if prebuilt_dir is not None:
+        dirs = [Path(prebuilt_dir)] if isinstance(prebuilt_dir, (str, Path)) else [Path(p) for p in prebuilt_dir]
+    cands = [out_dir / f"{name}.bmodel"]
+    for d in dirs:
+        cands.extend([d / f"{name}.bmodel", d / "parts" / f"{name}.bmodel"])
+    for cand in cands:
         if cand.is_file():
             return cand
     return None
@@ -507,7 +519,7 @@ def build_auxiliary_parts(ckpt: Path, out_dir: Path, *, capacity=2304, grid=DEFA
 
 
 def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
-                windows=DEFAULT_WINDOWS, prebuilt_dir: Path = None):
+                windows=DEFAULT_WINDOWS, prebuilt_dir=None, model_name="model.bmodel"):
     cfg = json.loads((ckpt / "config.json").read_text())
     parts, missing = [], []
     for name in expected_network_names(cfg):
@@ -515,11 +527,11 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
         (missing.append(name) if p is None else parts.append(p))
     if missing:
         raise FileNotFoundError(f"Missing bmodel parts: {missing[:5]} (total {len(missing)})")
-    final_model = out_dir / "model.bmodel"
+    final_model = out_dir / Path(model_name).name
     subprocess.run(["model_tool", "--combine", *[str(p) for p in parts], "-o", str(final_model)], check=True)
     (out_dir / "model.info").write_text(subprocess.check_output(["model_tool", "--info", str(final_model)], text=True))
     manifest = {
-        "model": "model.bmodel", "capacity": capacity, "tile": 1, "grid": list(grid),
+        "model": final_model.name, "capacity": capacity, "tile": 1, "grid": list(grid),
         "logits_slab": cfg["text_config"]["vocab_size"] // 4, "indexer": "tpu-qsa-fused4",
         "stages": len(cfg["text_config"]["layer_types"]) // 4, "windows": list(windows),
         "network_count": len(parts), "ple_layout": "quad4", "lm_head_argmax": True,
@@ -533,10 +545,11 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
     return final_model
 
 
-def build_all(ckpt: Path, out_dir: Path, *, chip="cv84x6", capacity=2304, windows=DEFAULT_WINDOWS,
-              grid=DEFAULT_GRID, prebuilt_dir: Path = None, ple_bits=4, fit_ple_scale=True,
-              embedding_bits=8, only_mlir=False):
+def build_all(ckpt: Path, out_dir: Path, *, chip="cv84x6", capacity=2304, windows=None,
+              grid=DEFAULT_GRID, prebuilt_dir=None, ple_bits=4, fit_ple_scale=True,
+              embedding_bits=8, only_mlir=False, model_name="model.bmodel"):
     out_dir.mkdir(parents=True, exist_ok=True)
+    windows = stage_windows(capacity) if windows is None else windows
     cfg = json.loads((ckpt / "config.json").read_text())
     for s in range(len(cfg["text_config"]["layer_types"]) // 4):
         build_stage(s, ckpt, out_dir, windows=windows, chip=chip, only_mlir=only_mlir)
@@ -544,7 +557,8 @@ def build_all(ckpt: Path, out_dir: Path, *, chip="cv84x6", capacity=2304, window
     build_decode_prep(ckpt, out_dir, capacity=capacity, chip=chip, only_mlir=only_mlir)
     build_auxiliary_parts(ckpt, out_dir, capacity=capacity, grid=grid, chip=chip, prebuilt_dir=prebuilt_dir,
                           ple_bits=ple_bits, fit_ple_scale=fit_ple_scale, embedding_bits=embedding_bits, only_mlir=only_mlir)
-    return out_dir if only_mlir else combine_all(out_dir, ckpt, capacity=capacity, grid=grid, windows=windows, prebuilt_dir=prebuilt_dir)
+    return out_dir if only_mlir else combine_all(out_dir, ckpt, capacity=capacity, grid=grid, windows=windows,
+                                                 prebuilt_dir=prebuilt_dir, model_name=model_name)
 
 
 class Qwen4Fused4CoreConverter:
@@ -571,7 +585,7 @@ class Qwen4Fused4CoreConverter:
         args, vc = self.args, getattr(self.config, "vision_config", None)
         grid = tuple(n // vc.patch_size for n in reversed(args.max_shape)) if vc is not None else DEFAULT_GRID
         capacity = args.seq_length or DEFAULT_WINDOWS[-1]
-        windows = tuple(w for w in DEFAULT_WINDOWS if w < capacity) + (capacity,)
+        windows = stage_windows(capacity)
         return build_all(Path(args.model_path), Path(args.out_dir), chip=args.chip, capacity=capacity,
                          windows=windows, grid=grid, only_mlir=bool(getattr(args, "only_mlir", False)))
 
@@ -582,16 +596,17 @@ def main():
     ap.add_argument("--out_dir", type=Path, required=True)
     ap.add_argument("--chip", default="cv84x6")
     ap.add_argument("--capacity", type=int, default=DEFAULT_WINDOWS[-1])
-    ap.add_argument("--prebuilt_dir", type=Path, default=None, help="Optional cache directory of prebuilt .bmodel parts")
+    ap.add_argument("--model_name", default="model.bmodel", help="Output combined .bmodel filename")
+    ap.add_argument("--prebuilt_dir", type=Path, action="append", default=None, help="Optional cache directory of prebuilt .bmodel parts (repeatable)")
     ap.add_argument("--only_mlir", action="store_true")
     ap.add_argument("--stage", type=int, default=None)
     ap.add_argument("--ple_quad", type=int, default=None)
-    for flag in ("lm_head", "decode_prep", "token_embedding", "controls", "ple", "qsa", "vision", "combine"):
+    for flag in ("lm_head", "decode_prep", "token_embedding", "controls", "text_positions", "ple", "qsa", "qsa_select", "vision", "combine"):
         ap.add_argument(f"--{flag}", action="store_true")
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    windows = tuple(w for w in DEFAULT_WINDOWS if w < args.capacity) + (args.capacity,)
+    windows = stage_windows(args.capacity)
     if args.stage is not None:
         build_stage(args.stage, args.model_path, args.out_dir, windows=windows, chip=args.chip, only_mlir=args.only_mlir)
     elif args.ple_quad is not None:
@@ -602,6 +617,8 @@ def main():
         build_decode_prep(args.model_path, args.out_dir, capacity=args.capacity, chip=args.chip, only_mlir=args.only_mlir)
     elif args.token_embedding:
         export_token_embedding(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+    elif args.text_positions:
+        export_text_positions(args.model_path, args.out_dir, capacity=args.capacity, chip=args.chip, only_mlir=args.only_mlir)
     elif args.controls:
         export_text_positions(args.model_path, args.out_dir, capacity=args.capacity, chip=args.chip, only_mlir=args.only_mlir)
         export_vision_normalize(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
@@ -610,6 +627,8 @@ def main():
         export_ple_ids(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
         for q in range(4):
             export_ple_quad(args.model_path, q, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+    elif args.qsa_select:
+        export_qsa_select(args.model_path, args.out_dir, capacity=args.capacity, chip=args.chip, only_mlir=args.only_mlir)
     elif args.qsa:
         cfg = json.loads((args.model_path / "config.json").read_text())
         for lid, kind in enumerate(cfg["text_config"]["layer_types"]):
@@ -622,10 +641,12 @@ def main():
         for st in ["stem", *[str(i) for i in range(vc.depth)], "merger"]:
             export_vision_stage(vc, reader, st, DEFAULT_GRID, args.out_dir, cores=1, only_mlir=args.only_mlir, chip=args.chip)
     elif args.combine:
-        combine_all(args.out_dir, args.model_path, capacity=args.capacity, windows=windows, prebuilt_dir=args.prebuilt_dir)
+        combine_all(args.out_dir, args.model_path, capacity=args.capacity, windows=windows,
+                    prebuilt_dir=args.prebuilt_dir, model_name=args.model_name)
     else:
         build_all(args.model_path, args.out_dir, chip=args.chip, capacity=args.capacity,
-                  windows=windows, prebuilt_dir=args.prebuilt_dir, only_mlir=args.only_mlir)
+                  windows=windows, prebuilt_dir=args.prebuilt_dir, only_mlir=args.only_mlir,
+                  model_name=args.model_name)
 
 
 if __name__ == "__main__":
