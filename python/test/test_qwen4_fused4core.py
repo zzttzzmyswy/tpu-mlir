@@ -26,8 +26,9 @@ if "llm" not in sys.modules:
 from llm.Qwen4AuxGraphs import (
     MultimodalPositionStep, NormalizePixels, PleHash, ProjectGroup, RowIndices,
     SafetensorsReader, SelectBlocks, TextPositions, VisionPositions,
-    load_ple_controls, pack_embedding_groups, pack_ple_head_from_ckpt, pack_ple_planes,
-    pack_rows, pack_three_bit_rows, render_embedding_mlir, render_ple_lookup_mlir, unpack_rows,
+    export_decode_rope_prep, load_ple_controls, pack_embedding_groups, pack_ple_head_from_ckpt,
+    pack_ple_planes, pack_rows, pack_three_bit_rows, render_embedding_mlir,
+    render_ple_lookup_mlir, render_ple_quad_mlir, unpack_rows,
 )
 from llm.Qwen4Fused4Core import (
     DEFAULT_WINDOWS, Qwen4Fused4CoreConverter, _resolve_prebuilt,
@@ -92,18 +93,21 @@ class Qwen4Fused4CoreTest(unittest.TestCase):
         self.assertEqual(wd["L0.exp_s0_down.scales"].shape, (ne, inter // 128, hidden))
         self.assertTrue((wd["L0.exp_s0_down.qzeros"] == 0x88).all())
 
-    def test_73_graph_contract_and_no_hardcoded_prebuilt_paths(self):
+    def test_61_and_73_graph_contract_and_no_hardcoded_prebuilt_paths(self):
         layer_types = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)]
         cfg = {"text_config": {"layer_types": layer_types, "heads_per_ngram": 8, "ngram_size": 3},
                "vision_config": {"depth": 27}}
         names = expected_network_names(cfg)
-        self.assertEqual((len(names), len(set(names))), (73, 73))
+        self.assertEqual((len(names), len(set(names))), (61, 61))
         self.assertEqual(names[:15], [*(f"qwen4_stage_{i}" for i in range(10)), "qwen4_lm_head",
                                       "qwen4_decode_prep", "token_embedding", "text_positions", "ple_ids"])
-        self.assertEqual(names[15:31], [f"ple_head_{i:02d}" for i in range(16)])
-        self.assertEqual(names[31:45], [*(f"qsa_group_{i}" for i in range(3, 40, 4)), "qsa_select",
+        self.assertEqual(names[15:19], [f"ple_quad_{i}" for i in range(4)])
+        self.assertEqual(names[19:33], [*(f"qsa_group_{i}" for i in range(3, 40, 4)), "qsa_select",
                                         "vision_normalize", "vision_positions", "qwen4_vision_stem"])
-        self.assertEqual(names[45:], [*(f"qwen4_vision_{i}" for i in range(27)), "qwen4_vision_merger"])
+        self.assertEqual(names[33:], [*(f"qwen4_vision_{i}" for i in range(27)), "qwen4_vision_merger"])
+        legacy = expected_network_names(cfg, ple_layout="head16")
+        self.assertEqual((len(legacy), len(set(legacy))), (73, 73))
+        self.assertEqual(legacy[15:31], [f"ple_head_{i:02d}" for i in range(16)])
         with tempfile.TemporaryDirectory() as tmp:
             out_dir, cache_dir = Path(tmp) / "out", Path(tmp) / "cache"
             (cache_dir / "parts").mkdir(parents=True)
@@ -164,6 +168,12 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
             errors.append(np.linalg.norm(dec - x))
             self.assertIn(f"16x{bits}x16xui8", render_ple_lookup_mlir("ple_head_00", 16, 0, bits=bits))
             self.assertIn("8x2048xf32", render_ple_lookup_mlir("ple_head_15", 16, 15, bits=bits))
+            q0_mlir = render_ple_quad_mlir("ple_quad_0", 0, [16, 17, 18, 19], 1, bits=bits)
+            q3_mlir = render_ple_quad_mlir("ple_quad_3", 12, [16, 17, 18, 19], 8, preceding_quads=3, bits=bits)
+            self.assertIn("module.cores = 4", q0_mlir)
+            self.assertIn("tensor<1x512xbf16>", q0_mlir)
+            self.assertIn("tensor<8x2048xbf16>", q3_mlir)
+            self.assertIn("offset=[15,0]", q3_mlir)
         self.assertLess(errors[1], 0.65 * errors[0])
         p3, s3 = pack_three_bit_rows(np.array([[-3, -2, -1, 0, 1, 2, 3, 0]], dtype=np.float32))
         np.testing.assert_array_equal(p3.ravel(), [0b01010101, 0b01100110, 0b00000111])
@@ -208,6 +218,32 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
         self.assertIn("248320x2048xui8", render_embedding_mlir(248320, 2048, bits=8))
         self.assertIn("248320x1024xui8", render_embedding_mlir(248320, 2048, bits=4))
         self.assertIn("248320x2048xbf16", render_embedding_mlir(248320, 2048, bits=16))
+        tiled = render_embedding_mlir(248320, 2048, bits=8, rows_n=1, bf16_tiled=True, cores=4)
+        self.assertIn("module.cores = 4", tiled)
+        self.assertIn("tensor<1x8192xbf16>", tiled)
+
+    def test_decode_rope_prep_mlir_and_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {
+                "text_config": {
+                    "head_dim": 256,
+                    "rope_parameters": {"partial_rotary_factor": 0.25, "rope_theta": 1e7, "mrope_section": [11, 11, 10]},
+                },
+                "vision_config": {"depth": 1},
+            }
+            (root / "config.json").write_text(json.dumps(cfg))
+            out = root / "out"
+            mp = export_decode_rope_prep(root, out, capacity=64, only_mlir=True)
+            text = mp.read_text()
+            self.assertIn("module.cores = 4", text)
+            self.assertIn("tensor<1x1x1x64xbf16>", text)
+            self.assertIn("tensor<1x64xf32>", text)
+            npz = np.load(out / "decode_prep/qwen4_decode_prep.npz")
+            self.assertEqual(npz["cos_tbl"].shape, (64, 64))
+            self.assertEqual(npz["sin_tbl"].shape, (64, 64))
+            np.testing.assert_allclose(npz["cos_tbl"][0], np.ones(64, dtype=np.float32), atol=1e-6)
+            np.testing.assert_allclose(npz["sin_tbl"][0], np.zeros(64, dtype=np.float32), atol=1e-6)
 
     def test_mrope_positions_and_multimodal_cursor(self):
         cfg = SimpleNamespace(head_dim=256, rope_parameters={"partial_rotary_factor": 0.25, "rope_theta": 1e7, "mrope_section": [11, 11, 10]})

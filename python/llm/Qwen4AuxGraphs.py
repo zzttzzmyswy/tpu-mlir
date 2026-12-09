@@ -66,10 +66,10 @@ def _load_configs(ckpt: Path):
     return SimpleNamespace(**raw["text_config"]), SimpleNamespace(**raw["vision_config"]), raw
 
 
-def _mlir_header(name: str, weight_file: str, chip: str) -> str:
+def _mlir_header(name: str, weight_file: str, chip: str, cores: int = 1) -> str:
     return (
         f'module @{name} attributes {{module.FLOPs = 1024 : i64, module.addr_mode = "io_tag", '
-        f'module.asymmetric = false, module.chip = "{chip}", module.cores = 1 : i64, '
+        f'module.asymmetric = false, module.chip = "{chip}", module.cores = {cores} : i64, '
         f'module.devices = 1 : i64, module.high_precision = false, module.mode = "F32", '
         f'module.platform = "LLM", module.q_group_size = 0 : i64, module.q_symmetric = false, '
         f'module.state = "TPU_LOWERED", module.top_run_mode = "STATIC", '
@@ -293,13 +293,121 @@ def pack_ple_head_from_ckpt(ckpt: Path, start: int, count: int, *, bits=4, fit_s
     return packed, scales
 
 
-def export_ple_ids(ckpt: Path, out_dir: Path, chip="cv84x6", only_mlir=False):
+def render_ple_quad_mlir(name, head_base, counts, rows_n, *, preceding_quads=0, bits=4,
+                         chip="cv84x6", cores=4, weight_file=None):
+    """Merge 4 PLE heads into one 4-core static TPU MLIR graph outputting BF16 directly."""
+    if bits not in (3, 4) or len(counts) != 4:
+        raise ValueError("Expected 4 PLE heads with 3 or 4 lexical bit planes")
+    dt = "bf16"
+    qt = f"tensor<{rows_n}x512x{dt}>"
+    extra_args = "".join(f", %arg{i + 1}: {qt}" for i in range(preceding_quads))
+    extra_in = "".join(f'    %q{i} = "top.Input"(%arg{i + 1}) : ({qt}) -> {qt} loc("quad_{i}")\n'
+                       for i in range(preceding_quads))
+    in_ty = f"tensor<16x{rows_n}xsi32>"
+    w_out = (preceding_quads + 1) * 512
+    lines = [
+        _mlir_header(name, weight_file or f"{name}.npz", chip, cores=cores),
+        f'  func.func @main(%arg0: {in_ty}{extra_args}) -> tensor<{rows_n}x{w_out}x{dt}> {{\n',
+        '    %none = "top.None"() : () -> none loc(unknown)\n',
+        f'    %ids = "top.Input"(%arg0) : ({in_ty}) -> {in_ty} loc("rows")\n{extra_in}',
+        '    %lut = "top.Weight"() : () -> tensor<256x8xf32> loc("bits")\n',
+        f'    %sign = "top.Weight"() : () -> tensor<1x{bits}x1x1xf32> loc("bit_weights")\n',
+    ]
+    h_outs = []
+    for k, nrows in enumerate(counts):
+        row_off = head_base + k
+        lines += [
+            f'    %w{k} = "top.Weight"() : () -> tensor<{nrows}x{bits}x16xui8> loc("pairs_{k}")\n',
+            f'    %s{k} = "top.Weight"() : () -> tensor<{nrows}x1xf16> loc("scales_{k}")\n',
+            f'    %sl{k} = "tpu.Slice"(%ids,%none,%none,%none,%none) {{ends=[{row_off + 1},{rows_n}],hasparamConvert_axes=[],offset=[{row_off},0],steps=[1,1]}} : ({in_ty},none,none,none,none) -> tensor<1x{rows_n}xsi32> loc("sl_{k}")\n',
+            f'    %i{k} = "tpu.Reshape"(%sl{k}) {{shape=[{rows_n}]}} : (tensor<1x{rows_n}xsi32>) -> tensor<{rows_n}xsi32> loc("row_{k}")\n',
+            f'    %p{k} = "tpu.Gather"(%w{k},%i{k},%none) {{axis=0:si32,if_neg_index=false}} : (tensor<{nrows}x{bits}x16xui8>,tensor<{rows_n}xsi32>,none) -> tensor<{rows_n}x{bits}x16xui8> loc("packed_{k}")\n',
+            f'    %idx{k} = "tpu.Cast"(%p{k}) {{with_scale=false}} : (tensor<{rows_n}x{bits}x16xui8>) -> tensor<{rows_n}x{bits}x16xsi32> loc("idx_{k}")\n',
+            f'    %c{k} = "tpu.Gather"(%lut,%idx{k},%none) {{axis=0:si32,if_neg_index=false}} : (tensor<256x8xf32>,tensor<{rows_n}x{bits}x16xsi32>,none) -> tensor<{rows_n}x{bits}x16x8xf32> loc("codes_{k}")\n',
+            f'    %sg{k} = "tpu.Mul"(%c{k},%sign) : (tensor<{rows_n}x{bits}x16x8xf32>,tensor<1x{bits}x1x1xf32>) -> tensor<{rows_n}x{bits}x16x8xf32> loc("wbits_{k}")\n',
+            f'    %sm{k} = "tpu.Reduce"(%sg{k},%none,%none) {{axes=[1],keepdims=false,mode="ReduceSum"}} : (tensor<{rows_n}x{bits}x16x8xf32>,none,none) -> tensor<{rows_n}x16x8xf32> loc("icodes_{k}")\n',
+            f'    %fl{k} = "tpu.Reshape"(%sm{k}) {{shape=[{rows_n},128]}} : (tensor<{rows_n}x16x8xf32>) -> tensor<{rows_n}x128xf32> loc("flat_{k}")\n',
+            f'    %sc{k} = "tpu.Gather"(%s{k},%i{k},%none) {{axis=0:si32,if_neg_index=false}} : (tensor<{nrows}x1xf16>,tensor<{rows_n}xsi32>,none) -> tensor<{rows_n}x1xf16> loc("rsc_{k}")\n',
+            f'    %sf{k} = "tpu.Cast"(%sc{k}) {{with_scale=false}} : (tensor<{rows_n}x1xf16>) -> tensor<{rows_n}x1xf32> loc("scf_{k}")\n',
+            f'    %o{k} = "tpu.Mul"(%fl{k},%sf{k}) : (tensor<{rows_n}x128xf32>,tensor<{rows_n}x1xf32>) -> tensor<{rows_n}x128xf32> loc("h_{k}")\n',
+        ]
+        h_outs.append(f"%o{k}")
+    lines.append(f'    %qcat = "tpu.Concat"({",".join(h_outs)}) {{axis=1:si32}} : ({",".join([f"tensor<{rows_n}x128xf32>"] * 4)}) -> tensor<{rows_n}x512xf32> loc("qcat")\n')
+    lines.append(f'    %qout = "tpu.Cast"(%qcat) {{with_scale=false}} : (tensor<{rows_n}x512xf32>) -> {qt} loc("qout")\n')
+    if preceding_quads:
+        for i in range(preceding_quads):
+            lines.append(f'    %qp{i} = "tpu.AddConst"(%q{i}) {{const_val = 0.0 : f64}} : ({qt}) -> {qt} loc("cp_{i}")\n')
+        vals = ", ".join([f"%qp{i}" for i in range(preceding_quads)] + ["%qout"])
+        types = ", ".join([qt] * (preceding_quads + 1))
+        lines.append(f'    %all = "tpu.Concat"({vals}) {{axis=1:si32}} : ({types}) -> tensor<{rows_n}x{w_out}x{dt}> loc("lexical")\n')
+        lines.append(f'    return %all : tensor<{rows_n}x{w_out}x{dt}>\n  }}\n}}\n')
+    else:
+        lines.append(f'    return %qout : {qt}\n  }}\n}}\n')
+    return "".join(lines)
+
+
+def export_ple_ids(ckpt: Path, out_dir: Path, chip="cv84x6", only_mlir=False, two_stage=True, cores=4):
     text, _, _ = _load_configs(ckpt)
     ctrl = load_ple_controls(ckpt)
     eos = text.eos_token_id[0] if isinstance(text.eos_token_id, list) else text.eos_token_id
     net = RowIndices(ctrl.multipliers, ctrl.widths, eos, text.vocab_size)
-    return compile_onnx_subgraph("ple_ids", net, torch.zeros(8, 3, dtype=torch.int32),
-                                 ["window"], ["row_ids"], out_dir, chip=chip, only_mlir=only_mlir)
+    if only_mlir or not two_stage:
+        return compile_onnx_subgraph("ple_ids", net, torch.zeros(8, 3, dtype=torch.int32),
+                                     ["window"], ["row_ids"], out_dir, chip=chip, cores=1, only_mlir=only_mlir)
+    bms = []
+    for rn in (1, 8):
+        sub = Path(out_dir) / f"ple_ids_r{rn}"
+        sub.mkdir(parents=True, exist_ok=True)
+        bms.append(str(compile_onnx_subgraph("ple_ids", net, torch.zeros(rn, 3, dtype=torch.int32),
+                                             ["window"], ["row_ids"], sub, chip=chip, cores=cores)))
+    out_bm = Path(out_dir) / "ple_ids.bmodel"
+    subprocess.run(["model_tool", "--combine", *bms, "-o", str(out_bm)], check=True)
+    return out_bm
+
+
+def export_ple_quad(ckpt: Path, quad_idx: int, out_dir: Path, *, bits=4, fit_scale=True,
+                    chip="cv84x6", cores=4, only_mlir=False):
+    reader = SafetensorsReader(ckpt)
+    ctrl = load_ple_controls(ckpt, reader)
+    name = f"ple_quad_{quad_idx}"
+    head_base = quad_idx * 4
+    counts = ctrl.counts[head_base:head_base + 4]
+    preceding = 3 if quad_idx == 3 else 0
+    folder = Path(out_dir) / name
+    folder.mkdir(parents=True, exist_ok=True)
+    target = chip if only_mlir else resolve_chip(chip)
+    bit_lut = np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1, bitorder="little").astype(np.float32)
+    weights = np.array([1 << i for i in range(bits)], dtype=np.float32)
+    weights[-1] *= -1
+    wd = {"bits": bit_lut, "bit_weights": weights.reshape(1, bits, 1, 1)}
+    for k in range(4):
+        h = head_base + k
+        packed, scales = pack_ple_head_from_ckpt(ckpt, ctrl.offsets[h], ctrl.counts[h],
+                                                 bits=bits, fit_scale=fit_scale, reader=reader, extents=ctrl.extents)
+        wd[f"pairs_{k}"] = packed
+        wd[f"scales_{k}"] = scales.view(np.uint16)
+    npz_path = folder / f"{name}.npz"
+    np.savez(npz_path, **wd)
+    del wd
+    if only_mlir:
+        mlir_path = folder / f"{name}.mlir"
+        mlir_path.write_text(render_ple_quad_mlir(name, head_base, counts, 1, preceding_quads=preceding,
+                                                  bits=bits, chip=target, cores=cores))
+        return mlir_path
+    bms = []
+    for rn in (1, 8):
+        sub = folder / f"r{rn}"
+        sub.mkdir(exist_ok=True)
+        mp = sub / f"{name}.mlir"
+        mp.write_text(render_ple_quad_mlir(name, head_base, counts, rn, preceding_quads=preceding,
+                                           bits=bits, chip=target, cores=cores, weight_file=f"../{name}.npz"))
+        bms.append(str(_compile_tpu_mlir(mp, sub / f"{name}.bmodel")))
+    out_bm = Path(out_dir) / f"{name}.bmodel"
+    subprocess.run(["model_tool", "--combine", *bms, "-o", str(out_bm)], check=True)
+    npz_path.unlink(missing_ok=True)
+    for b in bms:
+        Path(b).unlink(missing_ok=True)
+    return out_bm
 
 
 def export_ple_head(ckpt: Path, head_idx: int, out_dir: Path, *, bits=4, fit_scale=True,
@@ -337,43 +445,53 @@ def pack_embedding_groups(rows, bits):
     return (code + 128).astype(np.uint8), scale
 
 
-def render_embedding_mlir(vocab: int, width: int, *, bits=8, chip="cv84x6"):
-    hdr = _mlir_header("token_embedding", "token_embedding.npz", chip)
+def render_embedding_mlir(vocab: int, width: int, *, bits=8, chip="cv84x6",
+                          rows_n=8, bf16_tiled=False, cores=1, weight_file="token_embedding.npz"):
+    hdr = _mlir_header("token_embedding", weight_file, chip, cores=cores)
     if bits == 16:
         return hdr + (
-            f'  func.func @main(%arg0: tensor<8xsi32>) -> tensor<8x{width}xf32> {{\n'
+            f'  func.func @main(%arg0: tensor<{rows_n}xsi32>) -> tensor<{rows_n}x{width}xf32> {{\n'
             f'    %none = "top.None"() : () -> none loc(unknown)\n'
-            f'    %i = "top.Input"(%arg0) : (tensor<8xsi32>) -> tensor<8xsi32> loc("row")\n'
+            f'    %i = "top.Input"(%arg0) : (tensor<{rows_n}xsi32>) -> tensor<{rows_n}xsi32> loc("row")\n'
             f'    %w = "top.Weight"() : () -> tensor<{vocab}x{width}xbf16> loc("bf16")\n'
-            f'    %rows = "tpu.Gather"(%w,%i,%none) {{axis=0:si32,if_neg_index=false}} : (tensor<{vocab}x{width}xbf16>,tensor<8xsi32>,none) -> tensor<8x{width}xbf16> loc("rows")\n'
-            f'    %out = "tpu.Cast"(%rows) {{with_scale=false}} : (tensor<8x{width}xbf16>) -> tensor<8x{width}xf32> loc("embedding")\n'
-            f'    return %out : tensor<8x{width}xf32>\n  }}\n}}\n'
+            f'    %rows = "tpu.Gather"(%w,%i,%none) {{axis=0:si32,if_neg_index=false}} : (tensor<{vocab}x{width}xbf16>,tensor<{rows_n}xsi32>,none) -> tensor<{rows_n}x{width}xbf16> loc("rows")\n'
+            f'    %out = "tpu.Cast"(%rows) {{with_scale=false}} : (tensor<{rows_n}x{width}xbf16>) -> tensor<{rows_n}x{width}xf32> loc("embedding")\n'
+            f'    return %out : tensor<{rows_n}x{width}xf32>\n  }}\n}}\n'
         )
     if bits not in (4, 8) or width % 128:
         raise ValueError("Grouped token_embedding requires bits in (4, 8) and width divisible by 128")
     per_byte, groups = 8 // bits, width // 128
     stored = width // per_byte
+    ret_ty = f"tensor<{rows_n}x{width * 4}xbf16>" if bf16_tiled else f"tensor<{rows_n}x{width}xf32>"
+    tail = (
+        f'    %emb = "tpu.Reshape"(%group) {{shape=[{rows_n},{width}]}} : (tensor<{rows_n}x{groups}x128xf32>) -> tensor<{rows_n}x{width}xf32> loc("emb_f32")\n'
+        f'    %bf = "tpu.Cast"(%emb) {{with_scale=false}} : (tensor<{rows_n}x{width}xf32>) -> tensor<{rows_n}x{width}xbf16> loc("emb_bf16")\n'
+        f'    %out = "tpu.Concat"(%bf,%bf,%bf,%bf) {{axis=1:si32}} : (tensor<{rows_n}x{width}xbf16>,tensor<{rows_n}x{width}xbf16>,tensor<{rows_n}x{width}xbf16>,tensor<{rows_n}x{width}xbf16>) -> {ret_ty} loc("embedding")\n'
+        if bf16_tiled else
+        f'    %out = "tpu.Reshape"(%group) {{shape=[{rows_n},{width}]}} : (tensor<{rows_n}x{groups}x128xf32>) -> {ret_ty} loc("embedding")\n'
+    )
     return hdr + (
-        f'  func.func @main(%arg0: tensor<8xsi32>) -> tensor<8x{width}xf32> {{\n'
+        f'  func.func @main(%arg0: tensor<{rows_n}xsi32>) -> {ret_ty} {{\n'
         f'    %none = "top.None"() : () -> none loc(unknown)\n'
-        f'    %i = "top.Input"(%arg0) : (tensor<8xsi32>) -> tensor<8xsi32> loc("row")\n'
+        f'    %i = "top.Input"(%arg0) : (tensor<{rows_n}xsi32>) -> tensor<{rows_n}xsi32> loc("row")\n'
         f'    %w = "top.Weight"() : () -> tensor<{vocab}x{stored}xui8> loc("pairs")\n'
         f'    %s = "top.Weight"() : () -> tensor<{vocab}x{groups}xf16> loc("scales")\n'
         f'    %lut = "top.Weight"() : () -> tensor<256x{per_byte}xf32> loc("nibbles")\n'
-        f'    %packed = "tpu.Gather"(%w,%i,%none) {{axis=0:si32,if_neg_index=false}} : (tensor<{vocab}x{stored}xui8>,tensor<8xsi32>,none) -> tensor<8x{stored}xui8> loc("packed_rows")\n'
-        f'    %lookup = "tpu.Cast"(%packed) {{with_scale=false}} : (tensor<8x{stored}xui8>) -> tensor<8x{stored}xsi32> loc("index")\n'
-        f'    %codes = "tpu.Gather"(%lut,%lookup,%none) {{axis=0:si32,if_neg_index=false}} : (tensor<256x{per_byte}xf32>,tensor<8x{stored}xsi32>,none) -> tensor<8x{stored}x{per_byte}xf32> loc("pairs_to_codes")\n'
-        f'    %flat = "tpu.Reshape"(%codes) {{shape=[8,{groups},128]}} : (tensor<8x{stored}x{per_byte}xf32>) -> tensor<8x{groups}x128xf32> loc("codes")\n'
-        f'    %scale = "tpu.Gather"(%s,%i,%none) {{axis=0:si32,if_neg_index=false}} : (tensor<{vocab}x{groups}xf16>,tensor<8xsi32>,none) -> tensor<8x{groups}xf16> loc("row_scales")\n'
-        f'    %float = "tpu.Cast"(%scale) {{with_scale=false}} : (tensor<8x{groups}xf16>) -> tensor<8x{groups}xf32> loc("scale_f32")\n'
-        f'    %row_scale = "tpu.Reshape"(%float) {{shape=[8,{groups},1]}} : (tensor<8x{groups}xf32>) -> tensor<8x{groups}x1xf32> loc("group_scale")\n'
-        f'    %group = "tpu.Mul"(%flat,%row_scale) : (tensor<8x{groups}x128xf32>,tensor<8x{groups}x1xf32>) -> tensor<8x{groups}x128xf32> loc("scaled")\n'
-        f'    %out = "tpu.Reshape"(%group) {{shape=[8,{width}]}} : (tensor<8x{groups}x128xf32>) -> tensor<8x{width}xf32> loc("embedding")\n'
-        f'    return %out : tensor<8x{width}xf32>\n  }}\n}}\n'
+        f'    %packed = "tpu.Gather"(%w,%i,%none) {{axis=0:si32,if_neg_index=false}} : (tensor<{vocab}x{stored}xui8>,tensor<{rows_n}xsi32>,none) -> tensor<{rows_n}x{stored}xui8> loc("packed_rows")\n'
+        f'    %lookup = "tpu.Cast"(%packed) {{with_scale=false}} : (tensor<{rows_n}x{stored}xui8>) -> tensor<{rows_n}x{stored}xsi32> loc("index")\n'
+        f'    %codes = "tpu.Gather"(%lut,%lookup,%none) {{axis=0:si32,if_neg_index=false}} : (tensor<256x{per_byte}xf32>,tensor<{rows_n}x{stored}xsi32>,none) -> tensor<{rows_n}x{stored}x{per_byte}xf32> loc("pairs_to_codes")\n'
+        f'    %flat = "tpu.Reshape"(%codes) {{shape=[{rows_n},{groups},128]}} : (tensor<{rows_n}x{stored}x{per_byte}xf32>) -> tensor<{rows_n}x{groups}x128xf32> loc("codes")\n'
+        f'    %scale = "tpu.Gather"(%s,%i,%none) {{axis=0:si32,if_neg_index=false}} : (tensor<{vocab}x{groups}xf16>,tensor<{rows_n}xsi32>,none) -> tensor<{rows_n}x{groups}xf16> loc("row_scales")\n'
+        f'    %float = "tpu.Cast"(%scale) {{with_scale=false}} : (tensor<{rows_n}x{groups}xf16>) -> tensor<{rows_n}x{groups}xf32> loc("scale_f32")\n'
+        f'    %row_scale = "tpu.Reshape"(%float) {{shape=[{rows_n},{groups},1]}} : (tensor<{rows_n}x{groups}xf32>) -> tensor<{rows_n}x{groups}x1xf32> loc("group_scale")\n'
+        f'    %group = "tpu.Mul"(%flat,%row_scale) : (tensor<{rows_n}x{groups}x128xf32>,tensor<{rows_n}x{groups}x1xf32>) -> tensor<{rows_n}x{groups}x128xf32> loc("scaled")\n'
+        f'{tail}'
+        f'    return %out : {ret_ty}\n  }}\n}}\n'
     )
 
 
-def export_token_embedding(ckpt: Path, out_dir: Path, *, bits=8, chip="cv84x6", only_mlir=False):
+def export_token_embedding(ckpt: Path, out_dir: Path, *, bits=8, chip="cv84x6", only_mlir=False,
+                           bf16_tiled=True, cores=4):
     text, _, _ = _load_configs(ckpt)
     vocab, width = text.vocab_size, text.hidden_size
     folder = Path(out_dir) / "token_embedding"
@@ -395,9 +513,60 @@ def export_token_embedding(ckpt: Path, out_dir: Path, *, bits=8, chip="cv84x6", 
         byte = np.arange(256, dtype=np.int32)
         nibbles = (np.stack(((byte & 15) ^ 8, (byte >> 4) ^ 8), axis=1) - 8) if bits == 4 else (byte - 128)[:, None]
         np.savez(npz_path, pairs=pairs, scales=scales.view(np.uint16), nibbles=nibbles.astype(np.float32))
-    mlir_path = folder / "token_embedding.mlir"
-    mlir_path.write_text(render_embedding_mlir(vocab, width, bits=bits, chip=target))
-    return mlir_path if only_mlir else _compile_tpu_mlir(mlir_path, Path(out_dir) / "token_embedding.bmodel", npz_path)
+    if not bf16_tiled or bits == 16 or only_mlir:
+        mlir_path = folder / "token_embedding.mlir"
+        mlir_path.write_text(render_embedding_mlir(vocab, width, bits=bits, chip=target,
+                                                   rows_n=1 if bf16_tiled and bits != 16 else 8,
+                                                   bf16_tiled=(bf16_tiled and bits != 16),
+                                                   cores=cores if bf16_tiled and bits != 16 else 1))
+        return mlir_path if only_mlir else _compile_tpu_mlir(mlir_path, Path(out_dir) / "token_embedding.bmodel", npz_path)
+    bms = []
+    for rn in (1, 8):
+        sub = folder / f"r{rn}"
+        sub.mkdir(exist_ok=True)
+        mp = sub / "token_embedding.mlir"
+        mp.write_text(render_embedding_mlir(vocab, width, bits=bits, chip=target, rows_n=rn,
+                                            bf16_tiled=True, cores=cores, weight_file="../token_embedding.npz"))
+        bms.append(str(_compile_tpu_mlir(mp, sub / "token_embedding.bmodel")))
+    out_bm = Path(out_dir) / "token_embedding.bmodel"
+    subprocess.run(["model_tool", "--combine", *bms, "-o", str(out_bm)], check=True)
+    npz_path.unlink(missing_ok=True)
+    for b in bms:
+        Path(b).unlink(missing_ok=True)
+    return out_bm
+
+
+def export_decode_rope_prep(ckpt: Path, out_dir: Path, *, capacity=2304, chip="cv84x6", cores=4, only_mlir=False):
+    """4-core 1-token text RoPE Gather table outputting BF16 stage inputs + FP32 QSA history."""
+    text, _, _ = _load_configs(ckpt)
+    tp = TextPositions(text, capacity)
+    cos_tbl = torch.cat([tp.cos, tp.cos], dim=-1).numpy().astype(np.float32)
+    sin_tbl = torch.cat([tp.sin, tp.sin], dim=-1).numpy().astype(np.float32)
+    rot_w = cos_tbl.shape[1]
+    folder = Path(out_dir) / "decode_prep"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = chip if only_mlir else resolve_chip(chip)
+    npz_path = folder / "qwen4_decode_prep.npz"
+    np.savez(npz_path, cos_tbl=cos_tbl, sin_tbl=sin_tbl)
+    mlir_path = folder / "qwen4_decode_prep.mlir"
+    mlir_path.write_text(
+        _mlir_header("qwen4_decode_prep", "qwen4_decode_prep.npz", target, cores=cores) + (
+            f'  func.func @main(%arg0: tensor<1xsi32>) -> (tensor<1x1x1x{rot_w}xbf16>, tensor<1x1x1x{rot_w}xbf16>, tensor<1x{rot_w}xf32>, tensor<1x{rot_w}xf32>) {{\n'
+            f'    %none = "top.None"() : () -> none loc(unknown)\n'
+            f'    %p = "top.Input"(%arg0) : (tensor<1xsi32>) -> tensor<1xsi32> loc("pos")\n'
+            f'    %ct = "top.Weight"() : () -> tensor<{capacity}x{rot_w}xf32> loc("cos_tbl")\n'
+            f'    %st = "top.Weight"() : () -> tensor<{capacity}x{rot_w}xf32> loc("sin_tbl")\n'
+            f'    %cf = "tpu.Gather"(%ct,%p,%none) {{axis=0:si32,if_neg_index=false}} : (tensor<{capacity}x{rot_w}xf32>,tensor<1xsi32>,none) -> tensor<1x{rot_w}xf32> loc("cos_f32")\n'
+            f'    %sf = "tpu.Gather"(%st,%p,%none) {{axis=0:si32,if_neg_index=false}} : (tensor<{capacity}x{rot_w}xf32>,tensor<1xsi32>,none) -> tensor<1x{rot_w}xf32> loc("sin_f32")\n'
+            f'    %cb = "tpu.Cast"(%cf) {{with_scale=false}} : (tensor<1x{rot_w}xf32>) -> tensor<1x{rot_w}xbf16> loc("cb2")\n'
+            f'    %sb = "tpu.Cast"(%sf) {{with_scale=false}} : (tensor<1x{rot_w}xf32>) -> tensor<1x{rot_w}xbf16> loc("sb2")\n'
+            f'    %c4 = "tpu.Reshape"(%cb) {{shape=[1,1,1,{rot_w}]}} : (tensor<1x{rot_w}xbf16>) -> tensor<1x1x1x{rot_w}xbf16> loc("cos_out")\n'
+            f'    %s4 = "tpu.Reshape"(%sb) {{shape=[1,1,1,{rot_w}]}} : (tensor<1x{rot_w}xbf16>) -> tensor<1x1x1x{rot_w}xbf16> loc("sin_out")\n'
+            f'    return %c4, %s4, %cf, %sf : tensor<1x1x1x{rot_w}xbf16>, tensor<1x1x1x{rot_w}xbf16>, tensor<1x{rot_w}xf32>, tensor<1x{rot_w}xf32>\n'
+            f'  }}\n}}\n'
+        )
+    )
+    return mlir_path if only_mlir else _compile_tpu_mlir(mlir_path, Path(out_dir) / "qwen4_decode_prep.bmodel", npz_path)
 
 
 # --- M-RoPE & Vision control subgraphs ---
