@@ -1,6 +1,7 @@
 """Focused unit tests for the unified self-contained Qwen4 4-core fused compiler."""
 import importlib.util
 import json
+import struct
 import sys
 import tempfile
 import types
@@ -26,11 +27,14 @@ if "llm" not in sys.modules:
 from unittest import mock
 
 from llm.Qwen4AuxGraphs import (
+    EMBED_W8_HEADER_BYTES, EMBED_W8_MAGIC, PLE_W4_HEADER_BYTES, PLE_W4_MAGIC, PLE_W4_ROW_STRIDE,
     MultimodalPositionStep, NormalizePixels, PleHash, ProjectGroup, RowIndices,
     SafetensorsReader, SelectBlocks, TextPositions, VisionPositions,
-    export_decode_rope_prep, load_ple_controls, pack_embedding_groups, pack_ple_head_from_ckpt,
-    pack_ple_planes, pack_rows, pack_three_bit_rows, render_embedding_mlir,
-    render_ple_lookup_mlir, render_ple_quad_mlir, unpack_rows,
+    export_decode_rope_prep, export_embed_w8_bin, export_ple_w4_bin, load_ple_controls,
+    pack_embed_w8_rows, pack_embedding_groups, pack_ple_head_from_ckpt, pack_ple_planes,
+    pack_ple_w4_rows, pack_rows, pack_three_bit_rows, render_embedding_mlir,
+    render_ple_lookup_mlir, render_ple_quad_mlir, unpack_embed_w8_rows, unpack_ple_w4_rows,
+    unpack_rows,
 )
 from llm.Qwen4Fused4Core import (
     DEFAULT_WINDOWS, Qwen4Fused4CoreConverter, _resolve_prebuilt,
@@ -176,6 +180,135 @@ class Qwen4Fused4CoreTest(unittest.TestCase):
             self.assertEqual(manifest["capacity"], 131072)
             self.assertEqual(manifest["windows"], list(DEFAULT_WINDOWS))
             self.assertEqual(manifest["network_count"], 61)
+
+    def test_slim_51_net_cpu_ple_inventory_and_manifest(self):
+        layer_types = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)]
+        cfg = {"text_config": {"layer_types": layer_types, "vocab_size": 248320, "heads_per_ngram": 8, "ngram_size": 3},
+               "vision_config": {"depth": 27}}
+        slim = expected_network_names(cfg, ple_layout="cpu_w4", embed_layout="cpu_w8", rope_layout="cpu", vision_prep="cpu")
+        self.assertEqual((len(slim), len(set(slim))), (51, 51))
+        for stripped in ("qwen4_decode_prep", "token_embedding", "text_positions", "ple_ids",
+                         "ple_quad_0", "ple_quad_1", "ple_quad_2", "ple_quad_3", "ple_head_00",
+                         "vision_normalize", "vision_positions"):
+            self.assertNotIn(stripped, slim)
+        for kept in ("qwen4_stage_0", "qwen4_stage_9", "qwen4_lm_head", "qsa_group_3", "qsa_group_39",
+                     "qsa_select", "qwen4_vision_stem", "qwen4_vision_0", "qwen4_vision_26", "qwen4_vision_merger"):
+            self.assertIn(kept, slim)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt, out_dir, cache = root / "ckpt", root / "out", root / "cache"
+            for d in (ckpt, out_dir, cache):
+                d.mkdir()
+            (ckpt / "config.json").write_text(json.dumps(cfg))
+            for name in slim:
+                (cache / f"{name}.bmodel").write_bytes(b"stub")
+            slim_name = "qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_fused4_cpuple_20261209.bmodel"
+            with mock.patch("llm.Qwen4Fused4Core.subprocess.run") as run_mock, \
+                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output", return_value="info"):
+                final = combine_all(out_dir, ckpt, capacity=131072, windows=stage_windows(131072),
+                                    prebuilt_dir=[cache], model_name=slim_name, cpu_ple=True)
+                self.assertEqual(final, out_dir / slim_name)
+                cmd = run_mock.call_args.args[0]
+                self.assertEqual(cmd[:2], ["model_tool", "--combine"])
+                self.assertEqual(len(cmd), 2 + 51 + 2)
+            manifest = json.loads((out_dir / "model-manifest.json").read_text())
+            self.assertEqual(manifest["model"], slim_name)
+            self.assertEqual(manifest["network_count"], 51)
+            self.assertEqual(manifest["capacity"], 131072)
+            self.assertEqual(manifest["ple_layout"], "cpu_w4")
+            self.assertEqual(manifest["ple_file"], "ple_w4.bin")
+            self.assertEqual(manifest["embed_layout"], "cpu_w8")
+            self.assertEqual(manifest["embed_file"], "embed_w8.bin")
+            self.assertEqual(manifest["rope_layout"], "cpu")
+            self.assertTrue(manifest["lm_head_argmax"])
+
+    def test_cpu_ple_w4_and_embed_w8_binary_export_bit_exact(self):
+        rng = np.random.default_rng(20261209)
+        x_ple = rng.normal(0.0, 0.08, size=(32, 128)).astype(np.float32)
+        x_ple[0] = 0.0
+        # Bit-exact check vs pack_ple_planes(..., bits=4, fit_scale=True)
+        enc_planes, sc_planes = pack_ple_planes(x_ple, 4, fit_scale=True)
+        planes = np.unpackbits(enc_planes, axis=-1, bitorder="little").astype(np.float32)
+        bw = np.array([1.0, 2.0, 4.0, -8.0], dtype=np.float32)
+        ref_ple = (planes * bw[None, :, None]).sum(1) * sc_planes.astype(np.float32)
+        raw_ple = pack_ple_w4_rows(x_ple, fit_scale=True)
+        self.assertEqual(raw_ple.shape, (32, PLE_W4_ROW_STRIDE))
+        got_ple = unpack_ple_w4_rows(raw_ple)
+        np.testing.assert_array_equal(got_ple, ref_ple)
+
+        # Bit-exact check vs pack_embedding_groups(..., bits=8)
+        x_emb = rng.normal(0.0, 0.1, size=(12, 2048)).astype(np.float32)
+        x_emb[0] = 0.0
+        u8_ref, sc_ref = pack_embedding_groups(x_emb.reshape(-1, 128), 8)
+        ref_emb = ((u8_ref.astype(np.float32) - 128.0) * sc_ref.astype(np.float32)).reshape(12, 2048)
+        raw_emb = pack_embed_w8_rows(x_emb, group_size=128)
+        self.assertEqual(raw_emb.shape, (12, 2048 + 32))
+        got_emb = unpack_embed_w8_rows(raw_emb, hidden_size=2048, group_size=128)
+        np.testing.assert_array_equal(got_emb, ref_emb)
+
+        # End-to-end binary file export + header/payload verification
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {"model_type": "qwen4_moe",
+                   "text_config": {"ple_layer_ids": [2], "split_ngram_parts": 3, "vocab_size": 12,
+                                   "hidden_size": 2048, "eos_token_id": [1, 2]},
+                   "vision_config": {"depth": 1}}
+            (root / "config.json").write_text(json.dumps(cfg))
+            p = "model.language_model.layers.1.ple.ple_embedding."
+            s0 = torch.from_numpy(x_ple[:12]).bfloat16()
+            s1 = torch.from_numpy(x_ple[12:22]).bfloat16()
+            s2 = torch.from_numpy(x_ple[22:32]).bfloat16()
+            emb_t = torch.from_numpy(x_emb).bfloat16()
+            save_file({
+                p + "layer_multipliers": torch.tensor([3, 5, 7], dtype=torch.int64),
+                p + "ngram_heads_vocab_sizes": torch.tensor([11, 17], dtype=torch.int64),
+                p + "ngram_heads_offsets": torch.tensor([0, 11], dtype=torch.int64),
+                f"{p}ngram_embedding.shard_0.weight": s0,
+                f"{p}ngram_embedding.shard_1.weight": s1,
+                f"{p}ngram_embedding.shard_2.weight": s2,
+                "model.language_model.embed_tokens.weight": emb_t,
+            }, str(root / "model.safetensors"))
+
+            ple_bin = export_ple_w4_bin(root, root / "ple_w4.bin", workers=2, chunk_rows=7)
+            blob = ple_bin.read_bytes()
+            self.assertEqual(len(blob), PLE_W4_HEADER_BYTES + 28 * PLE_W4_ROW_STRIDE)
+            hdr = struct.unpack("<8I3Q16I16QQ", blob[:PLE_W4_HEADER_BYTES])
+            self.assertEqual(hdr[:8], (PLE_W4_MAGIC, 1, 1, 12, 2, 128, PLE_W4_ROW_STRIDE, PLE_W4_HEADER_BYTES))
+            self.assertEqual(hdr[8:11], (3, 5, 7))
+            self.assertEqual(hdr[11:13], (11, 17))
+            self.assertEqual(hdr[27:29], (0, 11))
+            self.assertEqual(hdr[43], 28)
+            rows_from_bin = np.frombuffer(blob[PLE_W4_HEADER_BYTES:], dtype=np.uint8).reshape(28, PLE_W4_ROW_STRIDE)
+            full_bf16_f32 = torch.cat([s0, s1, s2], dim=0)[:28].float().numpy()
+            np.testing.assert_array_equal(unpack_ple_w4_rows(rows_from_bin), unpack_ple_w4_rows(pack_ple_w4_rows(full_bf16_f32)))
+
+            emb_bin = export_embed_w8_bin(root, root / "embed_w8.bin", chunk_rows=5)
+            eblob = emb_bin.read_bytes()
+            self.assertEqual(len(eblob), EMBED_W8_HEADER_BYTES + 12 * 2080)
+            ehdr = struct.unpack("<7I9I", eblob[:EMBED_W8_HEADER_BYTES])
+            self.assertEqual(ehdr[:7], (EMBED_W8_MAGIC, 1, 12, 2048, 128, 2080, EMBED_W8_HEADER_BYTES))
+            erows = np.frombuffer(eblob[EMBED_W8_HEADER_BYTES:], dtype=np.uint8).reshape(12, 2080)
+            np.testing.assert_array_equal(unpack_embed_w8_rows(erows), unpack_embed_w8_rows(pack_embed_w8_rows(emb_t.float().numpy())))
+
+    def test_mrope_128k_bf16_exact_cpu_formula(self):
+        cfg = SimpleNamespace(head_dim=256, rope_parameters={"partial_rotary_factor": 0.25, "rope_theta": 1e7, "mrope_section": [11, 11, 10]})
+        tp = TextPositions(cfg, 131072)
+        inv = (1.0 / (1e7 ** (np.arange(0, 64, 2, dtype=np.float64) / 64.0))).astype(np.float32)
+        for p in (0, 1, 37, 2050, 2051, 4096):
+            phase = np.float32(p) * inv
+            c_cpu = torch.from_numpy(np.concatenate([np.cos(phase), np.cos(phase)])).bfloat16()
+            s_cpu = torch.from_numpy(np.concatenate([np.sin(phase), np.sin(phase)])).bfloat16()
+            c_ref, s_ref = tp(torch.tensor([p, p, p], dtype=torch.int32))
+            self.assertEqual(int((c_cpu.view(torch.uint16) != c_ref.reshape(-1).bfloat16().view(torch.uint16)).sum()), 0)
+            self.assertEqual(int((s_cpu.view(torch.uint16) != s_ref.reshape(-1).bfloat16().view(torch.uint16)).sum()), 0)
+        for p in (65535, 131070, 131071):
+            phase = np.float32(p) * inv
+            c_cpu = np.concatenate([np.cos(phase), np.cos(phase)])
+            s_cpu = np.concatenate([np.sin(phase), np.sin(phase)])
+            c_ref, s_ref = tp(torch.tensor([p, p, p], dtype=torch.int32))
+            self.assertLess(float(np.abs(c_cpu - c_ref.reshape(-1).numpy()).max()), 5e-3)
+            self.assertLess(float(np.abs(s_cpu - s_ref.reshape(-1).numpy()).max()), 5e-3)
 
 
 class Qwen4AuxGraphsTest(unittest.TestCase):

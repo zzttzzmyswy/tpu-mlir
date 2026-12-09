@@ -2,7 +2,9 @@
 import json
 import os
 import re
+import struct
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -145,7 +147,7 @@ def unpack_rows(packed, scales):
     return (((codes ^ 8) - 8).reshape(len(codes), -1)).astype(np.float32) * scales.astype(np.float32)
 
 
-def pack_ple_planes(values, bits, *, fit_scale=False):
+def _quantize_ple_codes(values, bits, *, fit_scale=False):
     if bits not in (3, 4):
         raise ValueError("Expected three or four lexical bit planes")
     bound = 1 << (bits - 1)
@@ -164,8 +166,158 @@ def pack_ple_planes(values, bits, *, fit_scale=False):
         scale = (scale * direction).astype(np.float16)
     else:
         codes, scale = _quantize_rows(values, bound - 1)
+    return codes, scale
+
+
+def pack_ple_planes(values, bits, *, fit_scale=False):
+    codes, scale = _quantize_ple_codes(values, bits, fit_scale=fit_scale)
     planes = [np.packbits((codes >> bit) & 1, axis=1, bitorder="little") for bit in range(bits)]
     return np.stack(planes, axis=1), scale
+
+
+PLE_W4_MAGIC = 0x504C4534  # "PLE4"
+PLE_W4_VERSION = 1
+PLE_W4_HEADER_BYTES = 256
+PLE_W4_ROW_STRIDE = 66  # 64B packed nibbles (128 x int4) + 2B fp16 scale
+EMBED_W8_MAGIC = 0x454D4238  # "EMB8"
+EMBED_W8_VERSION = 1
+EMBED_W8_HEADER_BYTES = 64
+
+
+def pack_ple_w4_rows(values, *, fit_scale=True):
+    """Pack [N, 128] PLE rows into CPU NEON-friendly [N, 66] uint8: [64B nibbles | 2B fp16 scale]."""
+    if values.ndim != 2 or values.shape[1] != 128:
+        raise ValueError(f"Expected [N, 128] PLE rows, got {values.shape}")
+    codes, scale = _quantize_ple_codes(values, 4, fit_scale=fit_scale)
+    u4 = codes.view(np.uint8) & np.uint8(0x0F)
+    out = np.empty((values.shape[0], PLE_W4_ROW_STRIDE), dtype=np.uint8)
+    out[:, :64] = u4[:, 0::2] | (u4[:, 1::2] << np.uint8(4))
+    out[:, 64:66] = np.ascontiguousarray(scale, dtype="<f2").view(np.uint8).reshape(-1, 2)
+    return out
+
+
+def unpack_ple_w4_rows(raw_rows):
+    """Decode [N, 66] packed CPU PLE W4 rows back to [N, 128] float32."""
+    raw = np.asarray(raw_rows, dtype=np.uint8)
+    if raw.ndim != 2 or raw.shape[1] != PLE_W4_ROW_STRIDE:
+        raise ValueError(f"Expected [N, {PLE_W4_ROW_STRIDE}] uint8 rows, got {raw.shape}")
+    nib = raw[:, :64]
+    lo = ((nib & np.uint8(0x0F)).astype(np.int16) ^ 8) - 8
+    hi = ((nib >> np.uint8(4)).astype(np.int16) ^ 8) - 8
+    codes = np.empty((raw.shape[0], 128), dtype=np.float32)
+    codes[:, 0::2] = lo
+    codes[:, 1::2] = hi
+    scales = np.ascontiguousarray(raw[:, 64:66]).view("<f2").reshape(-1, 1).astype(np.float32)
+    return codes * scales
+
+
+def pack_embed_w8_rows(values, *, group_size=128):
+    """Pack [N, H] embedding rows into CPU NEON-friendly [N, H + 2*(H/G)] uint8: [int8 codes | fp16 scales]."""
+    if values.ndim != 2 or values.shape[1] % group_size != 0:
+        raise ValueError(f"Expected [N, H] divisible by {group_size}, got {values.shape}")
+    n, hidden = values.shape
+    groups = hidden // group_size
+    u8_codes, scales = pack_embedding_groups(values.reshape(-1, group_size), 8)
+    i8_codes = (u8_codes.astype(np.int16) - 128).astype(np.int8).reshape(n, hidden)
+    out = np.empty((n, hidden + groups * 2), dtype=np.uint8)
+    out[:, :hidden] = i8_codes.view(np.uint8)
+    out[:, hidden:] = np.ascontiguousarray(scales.reshape(n, groups), dtype="<f2").view(np.uint8)
+    return out
+
+
+def unpack_embed_w8_rows(raw_rows, hidden_size=2048, group_size=128):
+    """Decode [N, H + 2*(H/G)] packed CPU W8 embedding rows back to [N, H] float32."""
+    raw = np.asarray(raw_rows, dtype=np.uint8)
+    groups = hidden_size // group_size
+    stride = hidden_size + groups * 2
+    if raw.ndim != 2 or raw.shape[1] != stride:
+        raise ValueError(f"Expected [N, {stride}] uint8 rows, got {raw.shape}")
+    codes = raw[:, :hidden_size].view(np.int8).astype(np.float32).reshape(-1, groups, group_size)
+    scales = np.ascontiguousarray(raw[:, hidden_size:]).view("<f2").reshape(-1, groups, 1).astype(np.float32)
+    return (codes * scales).reshape(-1, hidden_size)
+
+
+def export_ple_w4_bin(ckpt: Path, out_path: Path, *, fit_scale=True, reader: SafetensorsReader = None,
+                      workers: int = 8, chunk_rows: int = 16384) -> Path:
+    """Export Qwen4 PLE W4 table to a standalone CPU/ION-mmap binary with fixed 256B header."""
+    text, _, _ = _load_configs(ckpt)
+    reader = reader or SafetensorsReader(ckpt)
+    ctrl = load_ple_controls(ckpt, reader)
+    num_heads = len(ctrl.widths)
+    if num_heads > 16 or len(ctrl.multipliers) != 3:
+        raise ValueError(f"Unsupported PLE head/multiplier layout: {num_heads} heads, {len(ctrl.multipliers)} mults")
+    eos = int(text.eos_token_id[0] if isinstance(text.eos_token_id, list) else text.eos_token_id)
+    vocab = int(text.vocab_size)
+    widths_pad = [int(w) for w in ctrl.widths] + [0] * (16 - num_heads)
+    offsets_pad = [int(o) for o in ctrl.offsets] + [0] * (16 - num_heads)
+    total_rows = int(sum(ctrl.widths))
+    hdr = struct.pack(
+        "<8I3Q16I16QQ",
+        PLE_W4_MAGIC, PLE_W4_VERSION, eos, vocab, num_heads, 128,
+        PLE_W4_ROW_STRIDE, PLE_W4_HEADER_BYTES,
+        int(ctrl.multipliers[0]), int(ctrl.multipliers[1]), int(ctrl.multipliers[2]),
+        *widths_pad, *offsets_pad, total_rows,
+    )
+    assert len(hdr) == PLE_W4_HEADER_BYTES
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+
+    def _pack_chunk(arr_f32):
+        return pack_ple_w4_rows(arr_f32, fit_scale=fit_scale)
+
+    max_workers = max(1, int(workers))
+    with open(tmp_path, "wb") as f:
+        f.write(hdr)
+        written = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for key, first, rows in ctrl.extents:
+                if first >= total_rows:
+                    break
+                take = min(rows, total_rows - first)
+                sl = reader.slice(key)
+                pending = []
+                for off in range(0, take, chunk_rows):
+                    stop = min(off + chunk_rows, take)
+                    arr = sl[off:stop].float().numpy()
+                    pending.append(pool.submit(_pack_chunk, arr))
+                    if len(pending) >= max_workers * 2:
+                        f.write(pending.pop(0).result().tobytes())
+                for fut in pending:
+                    f.write(fut.result().tobytes())
+                written += take
+        if written != total_rows:
+            raise ValueError(f"Expected {total_rows} PLE rows, wrote {written}")
+    tmp_path.replace(out_path)
+    return out_path
+
+
+def export_embed_w8_bin(ckpt: Path, out_path: Path, *, group_size: int = 128,
+                        reader: SafetensorsReader = None, chunk_rows: int = 4096) -> Path:
+    """Export Qwen4 token_embedding W8 table to a standalone CPU/ION-mmap binary with fixed 64B header."""
+    text, _, _ = _load_configs(ckpt)
+    reader = reader or SafetensorsReader(ckpt)
+    vocab, hidden = int(text.vocab_size), int(text.hidden_size)
+    if hidden % group_size != 0:
+        raise ValueError(f"hidden_size {hidden} not divisible by group_size {group_size}")
+    row_stride = hidden + (hidden // group_size) * 2
+    hdr = struct.pack(
+        "<7I9I",
+        EMBED_W8_MAGIC, EMBED_W8_VERSION, vocab, hidden, group_size,
+        row_stride, EMBED_W8_HEADER_BYTES, *([0] * 9),
+    )
+    assert len(hdr) == EMBED_W8_HEADER_BYTES
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    sl = reader.slice("model.language_model.embed_tokens.weight")
+    with open(tmp_path, "wb") as f:
+        f.write(hdr)
+        for start in range(0, vocab, chunk_rows):
+            rows = sl[start:min(start + chunk_rows, vocab)].float().numpy()
+            f.write(pack_embed_w8_rows(rows, group_size=group_size).tobytes())
+    tmp_path.replace(out_path)
+    return out_path
 
 
 def pack_three_bit_rows(values, *, fit_scale=False):

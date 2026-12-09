@@ -11,9 +11,10 @@ import numpy as np
 import torch
 
 from llm.Qwen4AuxGraphs import (
-    SafetensorsReader, export_decode_rope_prep, export_ple_head, export_ple_ids, export_ple_quad,
-    export_qsa_group, export_qsa_select, export_text_positions, export_token_embedding,
-    export_vision_normalize, export_vision_positions, resolve_chip,
+    SafetensorsReader, export_decode_rope_prep, export_embed_w8_bin, export_ple_head,
+    export_ple_ids, export_ple_quad, export_ple_w4_bin, export_qsa_group, export_qsa_select,
+    export_text_positions, export_token_embedding, export_vision_normalize,
+    export_vision_positions, resolve_chip,
 )
 from llm.Qwen4Vision import export_vision_stage
 
@@ -456,21 +457,35 @@ def build_decode_prep(ckpt: Path, out_dir: Path, *, capacity=2304, chip="cv84x6"
     return export_decode_rope_prep(ckpt, out_dir, capacity=capacity, chip=chip, cores=4, only_mlir=only_mlir)
 
 
-def expected_network_names(cfg: dict, ple_layout="quad4"):
-    """Exact ordered 61-graph (quad4) or 73-graph (head16) inventory for cv84x6-llm-server tpu-qsa-fused4."""
+def expected_network_names(cfg: dict, ple_layout="quad4", *, embed_layout="tpu", rope_layout="tpu", vision_prep="tpu"):
+    """Exact ordered 61-graph (quad4), 73-graph (head16), or 51-graph (cpu_ple) inventory for cv84x6-llm-server."""
     tc, vc = cfg["text_config"], cfg["vision_config"]
     full_layers = [i for i, k in enumerate(tc["layer_types"]) if k == "full_attention"]
     ple_heads = tc.get("heads_per_ngram", 8) * (tc.get("ngram_size", 3) - 1)
-    ple_nets = ([f"ple_quad_{i}" for i in range(ple_heads // 4)] if ple_layout == "quad4"
-                else [f"ple_head_{i:02d}" for i in range(ple_heads)])
-    return [
-        *(f"qwen4_stage_{s}" for s in range(len(tc["layer_types"]) // 4)),
-        "qwen4_lm_head", "qwen4_decode_prep", "token_embedding", "text_positions", "ple_ids",
-        *ple_nets,
-        *(f"qsa_group_{lid}" for lid in full_layers),
-        "qsa_select", "vision_normalize", "vision_positions", "qwen4_vision_stem",
-        *(f"qwen4_vision_{i}" for i in range(vc["depth"])), "qwen4_vision_merger",
-    ]
+    names = [*(f"qwen4_stage_{s}" for s in range(len(tc["layer_types"]) // 4)), "qwen4_lm_head"]
+    if rope_layout == "tpu":
+        names.append("qwen4_decode_prep")
+    elif rope_layout != "cpu":
+        raise ValueError(f"Unsupported rope_layout: {rope_layout}")
+    if embed_layout == "tpu":
+        names.append("token_embedding")
+    elif embed_layout != "cpu_w8":
+        raise ValueError(f"Unsupported embed_layout: {embed_layout}")
+    if rope_layout == "tpu":
+        names.append("text_positions")
+    if ple_layout == "quad4":
+        names.extend(["ple_ids", *(f"ple_quad_{i}" for i in range(ple_heads // 4))])
+    elif ple_layout == "head16":
+        names.extend(["ple_ids", *(f"ple_head_{i:02d}" for i in range(ple_heads))])
+    elif ple_layout != "cpu_w4":
+        raise ValueError(f"Unsupported ple_layout: {ple_layout}")
+    names.extend([*(f"qsa_group_{lid}" for lid in full_layers), "qsa_select"])
+    if vision_prep == "tpu":
+        names.extend(["vision_normalize", "vision_positions"])
+    elif vision_prep != "cpu":
+        raise ValueError(f"Unsupported vision_prep: {vision_prep}")
+    names.extend(["qwen4_vision_stem", *(f"qwen4_vision_{i}" for i in range(vc["depth"])), "qwen4_vision_merger"])
+    return names
 
 
 def _resolve_prebuilt(name: str, out_dir: Path, prebuilt_dir):
@@ -487,7 +502,8 @@ def _resolve_prebuilt(name: str, out_dir: Path, prebuilt_dir):
 
 
 def build_auxiliary_parts(ckpt: Path, out_dir: Path, *, capacity=2304, grid=DEFAULT_GRID, chip="cv84x6",
-                        prebuilt_dir: Path = None, ple_bits=4, fit_ple_scale=True, embedding_bits=8, only_mlir=False):
+                        prebuilt_dir: Path = None, ple_bits=4, fit_ple_scale=True, embedding_bits=8,
+                        only_mlir=False, cpu_ple=False):
     cfg = json.loads((ckpt / "config.json").read_text())
     tc, vc = cfg["text_config"], cfg["vision_config"]
     full_layers = [i for i, k in enumerate(tc["layer_types"]) if k == "full_attention"]
@@ -498,16 +514,24 @@ def build_auxiliary_parts(ckpt: Path, out_dir: Path, *, capacity=2304, grid=DEFA
         cached = None if only_mlir else _resolve_prebuilt(name, out_dir, prebuilt_dir)
         outputs[name] = cached if cached is not None else fn()
 
-    run_or_reuse("token_embedding", lambda: export_token_embedding(ckpt, out_dir, bits=embedding_bits, chip=chip, only_mlir=only_mlir))
-    run_or_reuse("text_positions", lambda: export_text_positions(ckpt, out_dir, capacity=capacity, grid=grid, chip=chip, only_mlir=only_mlir))
-    run_or_reuse("ple_ids", lambda: export_ple_ids(ckpt, out_dir, chip=chip, only_mlir=only_mlir))
-    for q in range(ple_heads // 4):
-        run_or_reuse(f"ple_quad_{q}", lambda idx=q: export_ple_quad(ckpt, idx, out_dir, bits=ple_bits, fit_scale=fit_ple_scale, chip=chip, only_mlir=only_mlir))
+    if cpu_ple:
+        if not only_mlir:
+            ple_bin = Path(out_dir) / "ple_w4.bin"
+            emb_bin = Path(out_dir) / "embed_w8.bin"
+            outputs["ple_w4.bin"] = ple_bin if ple_bin.is_file() else export_ple_w4_bin(ckpt, ple_bin, fit_scale=fit_ple_scale)
+            outputs["embed_w8.bin"] = emb_bin if emb_bin.is_file() else export_embed_w8_bin(ckpt, emb_bin)
+    else:
+        run_or_reuse("token_embedding", lambda: export_token_embedding(ckpt, out_dir, bits=embedding_bits, chip=chip, only_mlir=only_mlir))
+        run_or_reuse("text_positions", lambda: export_text_positions(ckpt, out_dir, capacity=capacity, grid=grid, chip=chip, only_mlir=only_mlir))
+        run_or_reuse("ple_ids", lambda: export_ple_ids(ckpt, out_dir, chip=chip, only_mlir=only_mlir))
+        for q in range(ple_heads // 4):
+            run_or_reuse(f"ple_quad_{q}", lambda idx=q: export_ple_quad(ckpt, idx, out_dir, bits=ple_bits, fit_scale=fit_ple_scale, chip=chip, only_mlir=only_mlir))
     for lid in full_layers:
         run_or_reuse(f"qsa_group_{lid}", lambda layer=lid: export_qsa_group(ckpt, layer, out_dir, chip=chip, only_mlir=only_mlir))
     run_or_reuse("qsa_select", lambda: export_qsa_select(ckpt, out_dir, capacity=capacity, chip=chip, only_mlir=only_mlir))
-    run_or_reuse("vision_normalize", lambda: export_vision_normalize(ckpt, out_dir, grid=grid, chip=chip, only_mlir=only_mlir))
-    run_or_reuse("vision_positions", lambda: export_vision_positions(ckpt, out_dir, grid=grid, chip=chip, only_mlir=only_mlir))
+    if not cpu_ple:
+        run_or_reuse("vision_normalize", lambda: export_vision_normalize(ckpt, out_dir, grid=grid, chip=chip, only_mlir=only_mlir))
+        run_or_reuse("vision_positions", lambda: export_vision_positions(ckpt, out_dir, grid=grid, chip=chip, only_mlir=only_mlir))
     for stage in ["stem", *[str(i) for i in range(vc["depth"])], "merger"]:
         name = f"qwen4_vision_{stage}"
         def _vis(st=stage):
@@ -519,10 +543,15 @@ def build_auxiliary_parts(ckpt: Path, out_dir: Path, *, capacity=2304, grid=DEFA
 
 
 def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
-                windows=DEFAULT_WINDOWS, prebuilt_dir=None, model_name="model.bmodel"):
+                windows=DEFAULT_WINDOWS, prebuilt_dir=None, model_name="model.bmodel", cpu_ple=False):
     cfg = json.loads((ckpt / "config.json").read_text())
+    ple_layout = "cpu_w4" if cpu_ple else "quad4"
+    embed_layout = "cpu_w8" if cpu_ple else "tpu"
+    rope_layout = "cpu" if cpu_ple else "tpu"
+    vision_prep = "cpu" if cpu_ple else "tpu"
     parts, missing = [], []
-    for name in expected_network_names(cfg):
+    for name in expected_network_names(cfg, ple_layout=ple_layout, embed_layout=embed_layout,
+                                       rope_layout=rope_layout, vision_prep=vision_prep):
         p = _resolve_prebuilt(name, out_dir, prebuilt_dir)
         (missing.append(name) if p is None else parts.append(p))
     if missing:
@@ -534,8 +563,15 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
         "model": final_model.name, "capacity": capacity, "tile": 1, "grid": list(grid),
         "logits_slab": cfg["text_config"]["vocab_size"] // 4, "indexer": "tpu-qsa-fused4",
         "stages": len(cfg["text_config"]["layer_types"]) // 4, "windows": list(windows),
-        "network_count": len(parts), "ple_layout": "quad4", "lm_head_argmax": True,
+        "network_count": len(parts), "ple_layout": ple_layout, "lm_head_argmax": True,
     }
+    if cpu_ple:
+        manifest.update({
+            "ple_file": "ple_w4.bin",
+            "embed_layout": embed_layout,
+            "embed_file": "embed_w8.bin",
+            "rope_layout": rope_layout,
+        })
     (out_dir / "model-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     cfg_out = out_dir / "config"
     cfg_out.mkdir(exist_ok=True)
@@ -547,18 +583,20 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
 
 def build_all(ckpt: Path, out_dir: Path, *, chip="cv84x6", capacity=2304, windows=None,
               grid=DEFAULT_GRID, prebuilt_dir=None, ple_bits=4, fit_ple_scale=True,
-              embedding_bits=8, only_mlir=False, model_name="model.bmodel"):
+              embedding_bits=8, only_mlir=False, model_name="model.bmodel", cpu_ple=False):
     out_dir.mkdir(parents=True, exist_ok=True)
     windows = stage_windows(capacity) if windows is None else windows
     cfg = json.loads((ckpt / "config.json").read_text())
     for s in range(len(cfg["text_config"]["layer_types"]) // 4):
         build_stage(s, ckpt, out_dir, windows=windows, chip=chip, only_mlir=only_mlir)
     build_lm_head(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
-    build_decode_prep(ckpt, out_dir, capacity=capacity, chip=chip, only_mlir=only_mlir)
+    if not cpu_ple:
+        build_decode_prep(ckpt, out_dir, capacity=capacity, chip=chip, only_mlir=only_mlir)
     build_auxiliary_parts(ckpt, out_dir, capacity=capacity, grid=grid, chip=chip, prebuilt_dir=prebuilt_dir,
-                          ple_bits=ple_bits, fit_ple_scale=fit_ple_scale, embedding_bits=embedding_bits, only_mlir=only_mlir)
+                          ple_bits=ple_bits, fit_ple_scale=fit_ple_scale, embedding_bits=embedding_bits,
+                          only_mlir=only_mlir, cpu_ple=cpu_ple)
     return out_dir if only_mlir else combine_all(out_dir, ckpt, capacity=capacity, grid=grid, windows=windows,
-                                                 prebuilt_dir=prebuilt_dir, model_name=model_name)
+                                                 prebuilt_dir=prebuilt_dir, model_name=model_name, cpu_ple=cpu_ple)
 
 
 class Qwen4Fused4CoreConverter:
@@ -587,7 +625,8 @@ class Qwen4Fused4CoreConverter:
         capacity = args.seq_length or DEFAULT_WINDOWS[-1]
         windows = stage_windows(capacity)
         return build_all(Path(args.model_path), Path(args.out_dir), chip=args.chip, capacity=capacity,
-                         windows=windows, grid=grid, only_mlir=bool(getattr(args, "only_mlir", False)))
+                         windows=windows, grid=grid, only_mlir=bool(getattr(args, "only_mlir", False)),
+                         cpu_ple=bool(getattr(args, "cpu_ple", False)))
 
 
 def main():
@@ -599,9 +638,11 @@ def main():
     ap.add_argument("--model_name", default="model.bmodel", help="Output combined .bmodel filename")
     ap.add_argument("--prebuilt_dir", type=Path, action="append", default=None, help="Optional cache directory of prebuilt .bmodel parts (repeatable)")
     ap.add_argument("--only_mlir", action="store_true")
+    ap.add_argument("--cpu-ple", "--cpu_ple", "--hybrid-cpu", "--hybrid_cpu", dest="cpu_ple", action="store_true",
+                    help="Export 51-net slim BModel + standalone CPU ple_w4.bin and embed_w8.bin")
     ap.add_argument("--stage", type=int, default=None)
     ap.add_argument("--ple_quad", type=int, default=None)
-    for flag in ("lm_head", "decode_prep", "token_embedding", "controls", "text_positions", "ple", "qsa", "qsa_select", "vision", "combine"):
+    for flag in ("lm_head", "decode_prep", "token_embedding", "controls", "text_positions", "ple", "ple_w4_bin", "embed_w8_bin", "qsa", "qsa_select", "vision", "combine"):
         ap.add_argument(f"--{flag}", action="store_true")
     args = ap.parse_args()
 
@@ -611,6 +652,10 @@ def main():
         build_stage(args.stage, args.model_path, args.out_dir, windows=windows, chip=args.chip, only_mlir=args.only_mlir)
     elif args.ple_quad is not None:
         export_ple_quad(args.model_path, args.ple_quad, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+    elif args.ple_w4_bin:
+        export_ple_w4_bin(args.model_path, args.out_dir / "ple_w4.bin")
+    elif args.embed_w8_bin:
+        export_embed_w8_bin(args.model_path, args.out_dir / "embed_w8.bin")
     elif args.lm_head:
         build_lm_head(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.decode_prep:
@@ -642,11 +687,11 @@ def main():
             export_vision_stage(vc, reader, st, DEFAULT_GRID, args.out_dir, cores=1, only_mlir=args.only_mlir, chip=args.chip)
     elif args.combine:
         combine_all(args.out_dir, args.model_path, capacity=args.capacity, windows=windows,
-                    prebuilt_dir=args.prebuilt_dir, model_name=args.model_name)
+                    prebuilt_dir=args.prebuilt_dir, model_name=args.model_name, cpu_ple=args.cpu_ple)
     else:
         build_all(args.model_path, args.out_dir, chip=args.chip, capacity=args.capacity,
                   windows=windows, prebuilt_dir=args.prebuilt_dir, only_mlir=args.only_mlir,
-                  model_name=args.model_name)
+                  model_name=args.model_name, cpu_ple=args.cpu_ple)
 
 
 if __name__ == "__main__":
