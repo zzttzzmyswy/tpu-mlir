@@ -634,7 +634,7 @@ def build_all(ckpt: Path, out_dir: Path, *, chip="cv84x6", capacity=2304, window
             build_stage(s, ckpt, out_dir, windows=windows, chip=chip, only_mlir=only_mlir)
     if batched_prefill:
         build_pf_gdn(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
-        build_pf_hc_add(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
+        build_pf_hc_add(ckpt, out_dir, lens=prefill_lens, chip=chip, only_mlir=only_mlir)
         build_pf_fa(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
         build_qsa_score(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
         build_pf_expert_mlp(ckpt, out_dir, count=1, chip=chip, only_mlir=only_mlir)
@@ -693,8 +693,8 @@ def main():
     ap.add_argument("--cpu-ple", "--cpu_ple", "--hybrid-cpu", "--hybrid_cpu", dest="cpu_ple", action="store_true",
                     help="Export 51-net slim BModel + standalone CPU ple_w4.bin and embed_w8.bin")
     ap.add_argument("--batched-prefill", "--batched_prefill", dest="batched_prefill", action="store_true",
-                    help="Bundle zero-duplication per-layer batched prefill graphs (L=64/256/512/2048) with fused Decode")
-    ap.add_argument("--prefill_lens", default="4,16,64,256,512,2048",
+                    help="Bundle zero-duplication per-layer batched prefill graphs (L=4/16/64/256/512/1024/2048) with fused Decode")
+    ap.add_argument("--prefill_lens", default=",".join(str(x) for x in DEFAULT_PREFILL_LENS),
                     help="Comma-separated batched prefill chunk lengths (multiples of 4)")
     ap.add_argument("--stage", type=int, default=None)
     ap.add_argument("--ple_quad", type=int, default=None)
@@ -714,7 +714,7 @@ def main():
     elif args.pf_gdn:
         build_pf_gdn(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.pf_hc_add:
-        build_pf_hc_add(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+        build_pf_hc_add(args.model_path, args.out_dir, lens=prefill_lens, chip=args.chip, only_mlir=args.only_mlir)
     elif args.pf_fa:
         build_pf_fa(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.pf_expert_mlp:
