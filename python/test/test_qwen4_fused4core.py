@@ -36,6 +36,10 @@ from llm.Qwen4AuxGraphs import (
     render_ple_lookup_mlir, render_ple_quad_mlir, unpack_embed_w8_rows, unpack_ple_w4_rows,
     unpack_rows,
 )
+from llm.Qwen4BatchedPrefill import (
+    DEFAULT_FA_CONFIGS, DEFAULT_GDN_LENS, DEFAULT_MOE_LENS, DEFAULT_PREFILL_LENS, DEFAULT_QSA_SCORE_CONFIGS,
+    add_expert_weights_split2, parse_final_mlir_weights, remap_final_mlir_to_stage,
+)
 from llm.Qwen4Fused4Core import (
     DEFAULT_WINDOWS, Qwen4Fused4CoreConverter, _resolve_prebuilt,
     add_expert_weights, combine_all, expected_network_names, pack_expert_w4, stage_windows,
@@ -509,6 +513,100 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
         torch.testing.assert_close(block(x, ref_cos, ref_sin), expected)
         pix = torch.tensor([[0.0, 255.0, 127.5, 0.0, 255.0, 127.5]])
         torch.testing.assert_close(NormalizePixels([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])(pix), (pix / 255.0 - 0.5) / 0.5)
+
+    def test_batched_prefill_inventory_split2_and_weight_remap(self):
+        layer_types = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)]
+        cfg = {"text_config": {"layer_types": layer_types, "heads_per_ngram": 8, "ngram_size": 3},
+               "vision_config": {"depth": 27}}
+        names = expected_network_names(cfg, ple_layout="cpu_w4", embed_layout="cpu_w8",
+                                       rope_layout="cpu", vision_prep="cpu", batched_prefill=True)
+        self.assertEqual((len(names), len(set(names))), (55, 55))
+        self.assertIn("qwen4_pf_gdn", names)
+        self.assertIn("qwen4_pf_hc_add", names)
+        self.assertIn("qwen4_pf_fa", names)
+        self.assertIn("qwen4_qsa_score", names)
+        self.assertEqual(DEFAULT_PREFILL_LENS, (64, 256, 512, 2048))
+        self.assertEqual(DEFAULT_GDN_LENS, (64, 256))
+        self.assertEqual(DEFAULT_MOE_LENS, (16, 64, 256))
+        self.assertEqual(DEFAULT_FA_CONFIGS, ((64, 2112), (256, 2304), (512, 2560)))
+        self.assertGreaterEqual(len(DEFAULT_QSA_SCORE_CONFIGS), 9)
+
+        # Split-2 MoE weight layout
+        ne, hidden, inter, lanes = 2, 256, 512, 16
+        prefix = "model.language_model.layers.0."
+        rng = torch.Generator().manual_seed(3402)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            save_file({
+                prefix + "mlp.experts.gate_up_proj": torch.randn(ne, 2 * inter, hidden, generator=rng),
+                prefix + "mlp.experts.down_proj": torch.randn(ne, hidden, inter, generator=rng),
+            }, str(root / "model.safetensors"))
+            wd = {}
+            add_expert_weights_split2(wd, SafetensorsReader(root), prefix, "L0.", ne, hidden, inter, lanes, pack_expert_w4)
+            for sp in (0, 1):
+                self.assertEqual(wd[f"L0.exp_s{sp}_gate.qweight"].shape, (ne, inter // 2, hidden // 2))
+                self.assertEqual(wd[f"L0.exp_s{sp}_down.scales"].shape, (ne, (inter // 2) // 128, hidden))
+
+            # Weight address remapping for zero-duplication model_tool --combine
+            stage_mlir = root / "stage.mlir"
+            pf_mlir = root / "pf.mlir"
+            out_mlir = root / "out.mlir"
+            stage_mlir.write_text(
+                'module @st attributes {module.coeff_addr = 4294967296 : i64, module.coeff_size = 8192 : i64, module.weight_file = "stage_w.npz"} {\n'
+                '  func.func @subfunc_0() {\n'
+                '    %0 = "top.Weight"() {do_compress = false} : () -> tensor<64x64xbf16, 4294967296 : i64> loc(#loc1)\n'
+                '    %1 = "top.Weight"() {do_compress = false} : () -> tensor<64x64xbf16, 4294971392 : i64> loc(#loc2)\n'
+                '    return\n'
+                '  }\n'
+                '}\n#loc1 = loc("L0.w1")\n#loc2 = loc("L1.w2")\n'
+            )
+            pf_mlir.write_text(
+                'module @pf attributes {module.coeff_addr = 4294967296 : i64, module.coeff_size = 4096 : i64, module.weight_file = "pf_w.npz"} {\n'
+                '  func.func @subfunc_0() {\n'
+                '    %0 = "top.Weight"() {do_compress = false} : () -> tensor<64x64xbf16, 4294975488 : i64> loc(#loc9)\n'
+                '    return\n'
+                '  }\n'
+                '}\n#loc9 = loc("L0.w1")\n'
+            )
+            ca, cs, wf, _, by_name, _ = parse_final_mlir_weights(stage_mlir.read_text())
+            self.assertEqual((ca, cs, wf), (4294967296, 8192, "stage_w.npz"))
+            self.assertEqual(by_name["L0.w1"], ("64x64xbf16", 4294967296))
+            remap_final_mlir_to_stage(pf_mlir, stage_mlir, "/abs/stage_w.npz", out_mlir)
+            remapped = out_mlir.read_text()
+            self.assertIn("4294967296 : i64", remapped)
+            self.assertNotIn("4294975488 : i64", remapped)
+            self.assertIn("module.coeff_size = 8192 : i64", remapped)
+            self.assertIn('module.weight_file = "/abs/stage_w.npz"', remapped)
+            self.assertIn("L1.w2", remapped)
+
+    def test_block_recursive_gdn_triangular_inverse_bf16_stability(self):
+        C = 64
+        rng = np.random.default_rng(42)
+        k = rng.normal(0.0, 0.25, size=(C, 32)).astype(np.float32)
+        k = k / (np.linalg.norm(k, axis=-1, keepdims=True) + 1e-6)
+        # Coherent keys + strict lower triangular decay
+        k = 0.7 * k[0:1] + 0.3 * k
+        k = k / (np.linalg.norm(k, axis=-1, keepdims=True) + 1e-6)
+        L = np.tril(k @ k.T * 0.5, k=-1).astype(np.float32)
+        ref = np.linalg.inv(np.eye(C, dtype=np.float32) + L)
+        L_bf = torch.from_numpy(L).bfloat16()
+        eye_bf = torch.eye(C, dtype=torch.bfloat16)
+        masks = []
+        for s in range(6):
+            bs = 1 << s
+            m = torch.zeros((C, C), dtype=torch.bfloat16)
+            for r in range(C):
+                for c in range(C):
+                    if (r // (2 * bs) == c // (2 * bs)) and ((r % (2 * bs)) >= bs) and ((c % (2 * bs)) < bs):
+                        m[r, c] = 1.0
+            masks.append(m)
+        A = eye_bf - (L_bf * masks[0])
+        for s in range(1, 6):
+            Ls = L_bf * masks[s]
+            A = A - (A @ Ls) @ A
+        got = A.float().numpy()
+        cos = float(np.dot(ref.ravel(), got.ravel()) / (np.linalg.norm(ref) * np.linalg.norm(got)))
+        self.assertGreater(cos, 0.9999)
 
 
 if __name__ == "__main__":
