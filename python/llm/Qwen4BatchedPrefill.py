@@ -1,17 +1,19 @@
 """Batched 4-core static Prefill emitters and zero-duplication weight sharing for Qwen4-35B-A3B.
 
 Key architectural properties:
-1. Pure static 4-core MLIR block-recursive ChunkGatedDeltaRule (C=64) avoids dynamic
+1. Pure static 4-core MLIR block-recursive ChunkGatedDeltaRule (C=min(L,64)) avoids dynamic
    ChunkGatedDeltaRuleOp, stays O(1)-conditioned in BF16 (cos=0.99998 on CV84X6), and
    runs >3x faster on CV84X6.
-2. Split-2 MoE (2 x MlpOp with intermediate=256, q_group_size=128) avoids the FW_BMNET_MLP
-   firmware half-channel bug when intermediate > 2 * q_group_size, achieving 100% bit-exact
-   parity (cos=1.000000, max_abs=0.0000) between L=1 Decode and L>=64 Prefill.
+2. Weight-free 4-core static IO_TAG `qwen4_pf_expert_mlp` (1x & 2x paired) replaces dynamic
+   FW_BMNET_MLP (`cap=16`) during Prefill, reading unsplit `mi=512` expert weights zero-copy
+   from `qwen4_stage_s` `coeff_mem` via `bmrt_get_coeff_info` (0 extra weight bytes,
+   cos=0.999982 at M=256, ~28-33 ms/layer for 256 cold experts), while keeping L=1 Decode
+   `qwen4_stage_s` unsplit `mi=512` at full >=39.4 tok/s speed.
 3. Explicit mul/add RoPE avoids the tpu.Rope layer-group local-memory overlap bug at L=2048.
-4. Per-layer Prefill graphs keep attention/GDN 100% TPU_STATIC (preventing MlpOp's
-   TPU_DYNAMIC subnet from contaminating subsequent layers) while `remap_final_mlir_to_stage`
-   remaps every top.Weight address to the 4-layer fused Decode `qwen4_stage_s` coeff_mem so
-   standard `model_tool --combine` achieves 100% zero-extra-byte weight sharing (~17.8 GiB total).
+4. Per-layer Prefill graphs (`_pre`/`_mid`) stay 100% TPU_STATIC across L in (4, 16, 64, 256,
+   512, 2048) (eliminating 4K/8K/16K 60-token `step_one_qsa` tails), while
+   `remap_final_mlir_to_stage` remaps every top.Weight address to `qwen4_stage_s` coeff_mem
+   so `model_tool --combine` achieves 100% zero-extra-byte weight sharing (~17.8 GiB total).
 5. Gate 2 QSA batched helpers (`qsa_group_{layer}` 2-stage N=4/256 + weight-free `qwen4_qsa_score`)
    accelerate sparse block indexing and scoring for 4K/8K/16K+ Prefill.
 """
@@ -25,11 +27,15 @@ import numpy as np
 
 from llm.Qwen4AuxGraphs import resolve_chip
 
-DEFAULT_PREFILL_LENS = (64, 256, 512, 2048)
+DEFAULT_PREFILL_LENS = (4, 16, 64, 256, 512, 2048)
+DEFAULT_EXPERT_MLP_LENS = (16, 32, 64, 128, 256, 512, 1024)
+DEFAULT_EXPERT_MLP_2X_LENS = (16, 32, 64, 128, 256)
 DEFAULT_MOE_LENS = (16, 64, 256)
-DEFAULT_GDN_LENS = (64, 256)
-DEFAULT_FA_CONFIGS = ((64, 2112), (256, 2304), (512, 2560))
+DEFAULT_GDN_LENS = (4, 16, 64, 256)
+DEFAULT_FA_CONFIGS = ((4, 2112), (16, 2112), (64, 2112), (256, 2304), (512, 2560))
 DEFAULT_QSA_SCORE_CONFIGS = (
+    (4, 1024), (4, 4096), (4, 32768),
+    (16, 1024), (16, 4096), (16, 32768),
     (64, 1024), (64, 4096), (64, 32768),
     (256, 1024), (256, 2048), (256, 4096), (256, 8192), (256, 16384), (256, 32768),
 )
@@ -148,6 +154,46 @@ def emit_iter_topk_L(m, p, probs, ne, top_k, L):
     vcat = top.ConcatOp(T([1, L, top_k]), vs, axis=2, loc=loc(f"{p}tk_vals"), ip=ip).output
     icat = top.ConcatOp(T([1, L, top_k]), is_, axis=2, loc=loc(f"{p}tk_idxs"), ip=ip).output
     return vcat, icat
+
+
+def emit_fused_moe_unsplit(m, p, mixed_op, hidden, si, mi, ne, top_k, lanes):
+    """Unsplit mi=512 single-MlpOp Decode MoE emitter for L=1 (preserves >=39.4 tok/s Decode speed
+    and exposes contiguous [256, 512, 1024] / [256, 2048, 256] weights in stage coeff_mem for
+    zero-copy Prefill `qwen4_pf_expert_mlp`)."""
+    loc, StringAttr, top, _, _ = _mlir_env()
+    T, ip = m.get_tensor_type, m.insert_point
+    sg = top.SigmoidOp(T([1, 1, 1]), top.MatMulOp(T([1, 1, 1]), mixed_op, m.create_weight_op(f"{p}shared_gate_t.weight", [1, hidden]), m.none_op, right_transpose=True, loc=loc(f"{p}shared_gate"), ip=ip).output, loc=loc(f"{p}sg_sig"), ip=ip).output
+    se_gu = top.MatMulOp(T([1, 1, 2 * si]), mixed_op, m.create_weight_op(f"{p}se_gu.weight", [hidden, 2 * si]), m.none_op, loc=loc(f"{p}se_gu"), ip=ip).output
+    se_g = top.SiLUOp(T([1, 1, si]), _sl(m, top, loc, [1, 1, si], se_gu, [0, 0, 0], [1, 1, si], f"{p}se_gs"), loc=loc(f"{p}se_silu"), ip=ip).output
+    se_u = _sl(m, top, loc, [1, 1, si], se_gu, [0, 0, si], [1, 1, 2 * si], f"{p}se_us")
+    se_d = top.MatMulOp(T([1, 1, hidden]), top.MulOp(T([1, 1, si]), [se_g, se_u], loc=loc(f"{p}se_mul"), ip=ip).output, m.create_weight_op(f"{p}se_down.weight", [si, hidden]), m.none_op, loc=loc(f"{p}se_down"), ip=ip).output
+    shared_out = top.MulOp(T([1, 1, hidden]), [se_d, sg], loc=loc(f"{p}shared_out"), ip=ip).output
+    logits = top.MatMulOp(T([1, 1, ne]), mixed_op, m.create_weight_op(f"{p}router.weight", [hidden, ne]), m.none_op, loc=loc(f"{p}router"), ip=ip).output
+    probs = top.SoftmaxOp(T([1, 1, ne]), logits, axis=2, loc=loc(f"{p}router_sm"), ip=ip).output
+    tk_vals, tk_idxs = emit_iter_topk_L(m, p, probs, ne, top_k, 1)
+    ssum = top.ReduceOp(T([1, 1, 1]), tk_vals, axes=[2], keepdims=True, mode=StringAttr.get("ReduceSum"), loc=loc(f"{p}rsum"), ip=ip).output
+    s_norm = top.DivOp(T([1, 1, top_k]), [tk_vals, ssum], loc=loc(f"{p}rdiv"), ip=ip).output
+    b = f"{p}exp_s0"
+    eout = top.MlpOp(
+        T([1, top_k, hidden]), mixed_op,
+        m.create_weight_op(f"{b}_gate.qweight", [ne, mi, hidden // 2], "UINT8"),
+        m.create_weight_op(f"{b}_up.qweight", [ne, mi, hidden // 2], "UINT8"),
+        m.create_weight_op(f"{b}_down.qweight", [ne, hidden, mi // 2], "UINT8"),
+        m.none_op, m.none_op, m.none_op, tk_idxs,
+        scale_gate=m.create_weight_op(f"{b}_gate.scales", [ne, lanes, (mi // lanes) * (hidden // 128)]),
+        scale_up=m.create_weight_op(f"{b}_up.scales", [ne, lanes, (mi // lanes) * (hidden // 128)]),
+        scale_down=m.create_weight_op(f"{b}_down.scales", [ne, mi // 128, hidden]),
+        zp_gate=m.create_weight_op(f"{b}_gate.qzeros", [ne, lanes, (mi // lanes) * (hidden // 256)], "UINT8"),
+        zp_up=m.create_weight_op(f"{b}_up.qzeros", [ne, lanes, (mi // lanes) * (hidden // 256)], "UINT8"),
+        zp_down=m.create_weight_op(f"{b}_down.qzeros", [ne, mi // 256, hidden], "UINT8"),
+        right_transpose_gate=True, right_transpose_up=True, right_transpose_down=False,
+        is_expert=True, quantized=True, q_group_size=128, weight_bits=4,
+        num_expert=ne, num_expert_per_tok=top_k, loc=loc(f"{b}_mlp"), ip=ip,
+    ).output
+    s_col = top.ReshapeOp(T([1, top_k, 1]), s_norm, shape=[1, top_k, 1], loc=loc(f"{p}rs3_c"), ip=ip).output
+    wexp = top.MulOp(T([1, top_k, hidden]), [eout, s_col], loc=loc(f"{p}wexp"), ip=ip).output
+    part = top.ReshapeOp(T([1, 1, hidden]), top.ReduceOp(T([1, hidden]), wexp, axes=[1], keepdims=False, mode=StringAttr.get("ReduceSum"), loc=loc(f"{p}ereduce"), ip=ip).output, shape=[1, 1, hidden], loc=loc(f"{p}eout"), ip=ip).output
+    return top.AddOp(T([1, 1, hidden]), [shared_out, part], loc=loc(f"{p}moe_out"), ip=ip).output
 
 
 def emit_fused_moe_split2(m, p, mixed_op, hidden, si, mi, ne, top_k, lanes, L):
@@ -411,7 +457,7 @@ def emit_lin_layer_unified(m, lid, in0, in_conv, in_rec, cfg, lanes, L,
     kdim, vdim, ck = kh * hd, vh * hd, tc["linear_conv_kernel_dim"]
     cdim = 2 * kdim + vdim
     ne, top_k, si, mi = tc["num_experts"], tc["num_experts_per_tok"], tc["shared_expert_intermediate_size"], tc["moe_intermediate_size"]
-    p, T, ip = f"L{lid}.", m.get_tensor_type, m.insert_point
+    p, T, ip = f"L{lid:02d}.", m.get_tensor_type, m.insert_point
 
     ple_hist_out = None
     if ple_emb is not None:
@@ -456,7 +502,10 @@ def emit_lin_layer_unified(m, lid, in0, in_conv, in_rec, cfg, lanes, L,
     o = top.MatMulOp(T([1, L, hidden]), core, m.create_weight_op(f"{p}out_proj.weight", [vdim, hidden]), m.none_op, loc=loc(f"{p}out_proj"), ip=ip).output
     res = emit_hc_add_L(m, f"{p}attn_add", in0, o, a_inj, hidden, hc, L)
     mm, minj = emit_hc_L(m, f"{p}mlp_hc", res, hc, hidden, hc_lr, eps, L)
-    moe = emit_fused_moe_split2(m, p, mm, hidden, si, mi, ne, top_k, lanes, L)
+    if L == 1:
+        moe = emit_fused_moe_unsplit(m, p, mm, hidden, si, mi, ne, top_k, lanes)
+    else:
+        moe = emit_fused_moe_split2(m, p, mm, hidden, si, mi, ne, top_k, lanes, L)
     return emit_hc_add_L(m, f"{p}mlp_add", res, moe, minj, hidden, hc, L), conv_out, rec_out, ple_hist_out
 
 
@@ -467,7 +516,7 @@ def emit_attn_pre_L(m, lid, in0, cos, sin, cfg, L):
     hidden, hc, hc_lr, eps = tc["hidden_size"], tc["hc_count"], tc["hc_lowrank"], tc["rms_norm_eps"]
     qh, kvh, hd = tc["num_attention_heads"], tc["num_key_value_heads"], tc["head_dim"]
     qdim, kvdim, rot_dim = qh * hd, kvh * hd, int(hd * tc["rope_parameters"]["partial_rotary_factor"])
-    p, T, ip = f"L{lid}.", m.get_tensor_type, m.insert_point
+    p, T, ip = f"L{lid:02d}.", m.get_tensor_type, m.insert_point
 
     mixed, a_inj = emit_hc_L(m, f"{p}attn_hc", in0, hc, hidden, hc_lr, eps, L)
     qg = top.ReshapeOp(T([1, L, qh, 2 * hd]), top.MatMulOp(T([1, L, 2 * qdim]), mixed, m.create_weight_op(f"{p}q_proj.weight", [hidden, 2 * qdim]), m.none_op, loc=loc(f"{p}q_proj"), ip=ip).output, shape=[1, L, qh, 2 * hd], loc=loc(f"{p}qg_r"), ip=ip).output
@@ -497,7 +546,7 @@ def emit_lin_pre_L(m, lid, in0, in_conv, cfg, L, ple_emb=None, ple_hist=None):
     kh, vh, hd = tc["linear_num_key_heads"], tc["linear_num_value_heads"], tc["linear_key_head_dim"]
     kdim, vdim, ck = kh * hd, vh * hd, tc["linear_conv_kernel_dim"]
     cdim = 2 * kdim + vdim
-    p, T, ip = f"L{lid}.", m.get_tensor_type, m.insert_point
+    p, T, ip = f"L{lid:02d}.", m.get_tensor_type, m.insert_point
 
     ple_hist_out = None
     x_ple = in0
@@ -538,7 +587,7 @@ def emit_lin_mid_L(m, lid, res_in, core_in, z_in, a_inj, cfg, L):
     vh, hd = tc["linear_num_value_heads"], tc["linear_key_head_dim"]
     vdim = vh * hd
     ne, top_k, si = tc["num_experts"], tc["num_experts_per_tok"], tc["shared_expert_intermediate_size"]
-    p, T, ip = f"L{lid}.", m.get_tensor_type, m.insert_point
+    p, T, ip = f"L{lid:02d}.", m.get_tensor_type, m.insert_point
 
     core = top.RMSNormOp(T([1, L, vh, hd]), core_in, m.create_weight_op(f"{p}linear_norm.weight", [hd]), eps=eps, loc=loc(f"{p}gdn_norm"), ip=ip).output
     core = top.MulOp(T([1, L, vdim]), [top.ReshapeOp(T([1, L, vdim]), core, shape=[1, L, vdim], loc=loc(f"{p}gdn_flat"), ip=ip).output, z_in], loc=loc(f"{p}ggate"), ip=ip).output
@@ -558,7 +607,7 @@ def emit_attn_mid_L(m, lid, res_in, fa_out, gate_raw, a_inj, cfg, L):
     qh, hd = tc["num_attention_heads"], tc["head_dim"]
     qdim = qh * hd
     ne, top_k, si = tc["num_experts"], tc["num_experts_per_tok"], tc["shared_expert_intermediate_size"]
-    p, T, ip = f"L{lid}.", m.get_tensor_type, m.insert_point
+    p, T, ip = f"L{lid:02d}.", m.get_tensor_type, m.insert_point
 
     gate = top.SigmoidOp(T([1, L, qdim]), gate_raw, loc=loc(f"{p}g_sig"), ip=ip).output
     fa_g = top.MulOp(T([1, L, qdim]), [fa_out, gate], loc=loc(f"{p}fag"), ip=ip).output
@@ -578,14 +627,17 @@ def emit_attn_post_L(m, lid, res_in, fa_out, gate_raw, a_inj, cfg, lanes, L):
     qh, hd = tc["num_attention_heads"], tc["head_dim"]
     qdim = qh * hd
     ne, top_k, si, mi = tc["num_experts"], tc["num_experts_per_tok"], tc["shared_expert_intermediate_size"], tc["moe_intermediate_size"]
-    p, T, ip = f"L{lid}.", m.get_tensor_type, m.insert_point
+    p, T, ip = f"L{lid:02d}.", m.get_tensor_type, m.insert_point
 
     gate = top.SigmoidOp(T([1, L, qdim]), gate_raw, loc=loc(f"{p}g_sig"), ip=ip).output
     fa_g = top.MulOp(T([1, L, qdim]), [fa_out, gate], loc=loc(f"{p}fag"), ip=ip).output
     o = top.MatMulOp(T([1, L, hidden]), fa_g, m.create_weight_op(f"{p}o_proj.weight", [qdim, hidden]), m.none_op, loc=loc(f"{p}o_proj"), ip=ip).output
     res = emit_hc_add_L(m, f"{p}attn_add", res_in, o, a_inj, hidden, hc, L)
     mm, minj = emit_hc_L(m, f"{p}mlp_hc", res, hc, hidden, hc_lr, eps, L)
-    moe = emit_fused_moe_split2(m, p, mm, hidden, si, mi, ne, top_k, lanes, L)
+    if L == 1:
+        moe = emit_fused_moe_unsplit(m, p, mm, hidden, si, mi, ne, top_k, lanes)
+    else:
+        moe = emit_fused_moe_split2(m, p, mm, hidden, si, mi, ne, top_k, lanes, L)
     return emit_hc_add_L(m, f"{p}mlp_add", res, moe, minj, hidden, hc, L)
 
 
@@ -595,7 +647,7 @@ def emit_attn_layer_unified(m, lid, in0, cos, sin, mask_op, cfg, lanes, L,
     tc = cfg["text_config"]
     qh, kvh, hd = tc["num_attention_heads"], tc["num_key_value_heads"], tc["head_dim"]
     qdim, kvdim = qh * hd, kvh * hd
-    p, T, ip = f"L{lid}.", m.get_tensor_type, m.insert_point
+    p, T, ip = f"L{lid:02d}.", m.get_tensor_type, m.insert_point
 
     q, k_cat, v, gate, a_inj, mixed = emit_attn_pre_L(m, lid, in0, cos, sin, cfg, L)
     if kv_len > 0:
@@ -717,8 +769,8 @@ def _deploy_and_remap(sub: Path, mlir_text: str, net_name: str, qfile: Path,
 def build_pf_gdn(ckpt: Path, out_dir: Path, lens=DEFAULT_GDN_LENS, chip="cv84x6", only_mlir=False):
     """Build 1 shared weight-free 4-core static block-recursive GDN net (`qwen4_pf_gdn.bmodel`).
 
-    Running C=64 block-recursive GDN in 256-token static slices avoids 160MB DDR spills of
-    unrolled L=2048 GDN (3.37ms/256tok = 27ms/2048tok vs 164.7ms unrolled and 76.6ms PPL).
+    Supports small-L tail chunks (L=4 with C=4, L=16 with C=16) and large chunks (L=64/256 with C=64),
+    avoiding both 160MB DDR spills of unrolled L=2048 GDN and per-token step_one_qsa tail penalties.
     """
     final_bm = out_dir / "qwen4_pf_gdn.bmodel"
     if not only_mlir and final_bm.exists():
@@ -731,15 +783,17 @@ def build_pf_gdn(ckpt: Path, out_dir: Path, lens=DEFAULT_GDN_LENS, chip="cv84x6"
     gdir.mkdir(parents=True, exist_ok=True)
     bmodels, mlirs = [], []
     for L in lens:
+        C = min(int(L), 64)
+        n_steps = int(math.log2(C))
         sub = gdir / f"n{L}"
         sub.mkdir(exist_ok=True)
         in_sh = [[1, L, kh, hd], [1, L, kh, hd], [1, L, vh, hd], [1, L, vh], [1, L, vh], [1, vh, hd, hd],
-                 [64, 64], [1, 1, 64, 64], [6, 1, 64, 64], [1, 1, 64, 64]]
+                 [C, C], [1, 1, C, C], [n_steps, 1, C, C], [1, 1, C, C]]
         out_sh = [[1, L, vh, hd], [1, vh, hd, hd]]
         with MLIRImporter(in_sh, out_sh, "qwen4_pf_gdn", Platform.LLM, ["F32"] * 10, weight_file="") as m:
             q, k, v, g, beta, rec0 = [m.create_input_op(loc(n), i) for i, n in enumerate(["q", "k", "v", "g", "beta", "r0"])]
             gc = tuple(m.create_input_op(loc(n), 6 + i) for i, n in enumerate(["tril_t", "tril_inc", "block_masks", "eye"]))
-            out, sout = emit_static_chunk_gdn(m, q, k, v, g, beta, rec0, gc, L, kh=kh, vh=vh, d=hd, C=64, prefix="gdn.")
+            out, sout = emit_static_chunk_gdn(m, q, k, v, g, beta, rec0, gc, L, kh=kh, vh=vh, d=hd, C=C, prefix="gdn.")
             m.create_return_op([out, sout])
             mp = sub / "qwen4_pf_gdn.mlir"
             mp.write_text(m.print_module())
@@ -750,6 +804,139 @@ def build_pf_gdn(ckpt: Path, out_dir: Path, lens=DEFAULT_GDN_LENS, chip="cv84x6"
                             "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric",
                             "--quant_input", "--quant_output", "--model", str(bm.resolve())], cwd=sub, check=True)
             bmodels.append(str(bm))
+    if only_mlir:
+        return mlirs
+    subprocess.run(["model_tool", "--combine", *bmodels, "-o", str(final_bm)], check=True)
+    return final_bm
+
+
+def _render_pf_expert_mlp_mlir(M: int, hidden: int, inter: int, lanes: int, target: str,
+                               net_name: str, count: int = 1) -> str:
+    """Render 4-core static IO_TAG Scheme-A `tpu.A16MatMul` expert MLP MLIR (1x or 2x paired).
+
+    Directly consumes native `qwen4_stage_s` `coeff_mem` layouts (`gw/uw` [inter, hidden/2] ui8,
+    `gs_raw/us_raw` [lanes, inter/lanes, hidden/128] bf16, `dw` [hidden, inter/2] ui8,
+    `ds_raw` [inter/128, hidden] bf16) and synthesizes CV84X6 noTrans `s_zp` (zp=8.0) on TPU
+    with zero extra ION/RAM buffers.
+    """
+    gh = hidden // 128
+    gi = inter // 128
+    il = inter // lanes
+    hl = hidden // lanes
+    assert hidden % 128 == 0 and inter % 128 == 0 and inter % lanes == 0 and hidden % lanes == 0
+
+    in_names, out_names, sig_args, ret_types, body = [], [], [], [], []
+    body.append('    %none = "top.None"() : () -> none')
+    body.append(f'    %zp_gu = "top.Weight"() : () -> tensor<{lanes}x{il}x{gh}x1xbf16> loc("zp_gu")')
+    body.append(f'    %zp_dn = "top.Weight"() : () -> tensor<{lanes}x{hl}x{gi}x1xbf16> loc("zp_dn")')
+
+    for k in range(count):
+        sfx = "" if count == 1 else str(k)
+        b = k * 7
+        names = [f"x{sfx}", f"gw{sfx}", f"gs{sfx}_raw", f"uw{sfx}", f"us{sfx}_raw", f"dw{sfx}", f"ds{sfx}_raw"]
+        types = [
+            f"tensor<1x{M}x{hidden}xbf16>",
+            f"tensor<{inter}x{hidden // 2}xui8>",
+            f"tensor<{lanes}x{il}x{gh}xbf16>",
+            f"tensor<{inter}x{hidden // 2}xui8>",
+            f"tensor<{lanes}x{il}x{gh}xbf16>",
+            f"tensor<{hidden}x{inter // 2}xui8>",
+            f"tensor<{gi}x{hidden}xbf16>",
+        ]
+        in_names.extend(names)
+        out_names.append(f"down{sfx}")
+        ret_types.append(f"tensor<1x{M}x{hidden}xbf16>")
+        for i, (nm, tp) in enumerate(zip(names, types)):
+            sig_args.append(f"%arg{b + i}: {tp}")
+            body.append(f'    %{nm} = "top.Input"(%arg{b + i}) : ({tp}) -> {tp} loc("{nm}")')
+
+        for tag, raw in ((f"gs{sfx}", f"gs{sfx}_raw"), (f"us{sfx}", f"us{sfx}_raw")):
+            body.append(f'    %{tag}_0 = "tpu.Reshape"(%{raw}) {{shape = [1, {lanes}, {il}, {gh}]}} : (tensor<{lanes}x{il}x{gh}xbf16>) -> tensor<1x{lanes}x{il}x{gh}xbf16> loc("{tag}_0")')
+            body.append(f'    %{tag}_p = "tpu.Permute"(%{tag}_0, %none) {{order = [0, 2, 1, 3]}} : (tensor<1x{lanes}x{il}x{gh}xbf16>, none) -> tensor<1x{il}x{lanes}x{gh}xbf16> loc("{tag}_p")')
+            body.append(f'    %{tag}_r = "tpu.Reshape"(%{tag}_p) {{shape = [{lanes}, {il}, {gh}, 1]}} : (tensor<1x{il}x{lanes}x{gh}xbf16>) -> tensor<{lanes}x{il}x{gh}x1xbf16> loc("{tag}_r")')
+            body.append(f'    %{tag}_c = "tpu.Concat"(%zp_gu, %{tag}_r) {{axis = 3 : si32, do_relu = false, only_merge = false, relu_limit = -1.000000e+00 : f64}} : (tensor<{lanes}x{il}x{gh}x1xbf16>, tensor<{lanes}x{il}x{gh}x1xbf16>) -> tensor<{lanes}x{il}x{gh}x2xbf16> loc("{tag}_c")')
+            body.append(f'    %{tag} = "tpu.Reshape"(%{tag}_c) {{shape = [{lanes}, {il}, {2 * gh}]}} : (tensor<{lanes}x{il}x{gh}x2xbf16>) -> tensor<{lanes}x{il}x{2 * gh}xbf16> loc("{tag}")')
+
+        ds = f"ds{sfx}"
+        body.append(f'    %{ds}_3 = "tpu.Reshape"(%{ds}_raw) {{shape = [1, {gi}, {hidden}]}} : (tensor<{gi}x{hidden}xbf16>) -> tensor<1x{gi}x{hidden}xbf16> loc("{ds}_3")')
+        body.append(f'    %{ds}_p = "tpu.Permute"(%{ds}_3, %none) {{order = [0, 2, 1]}} : (tensor<1x{gi}x{hidden}xbf16>, none) -> tensor<1x{hidden}x{gi}xbf16> loc("{ds}_p")')
+        body.append(f'    %{ds}_r = "tpu.Reshape"(%{ds}_p) {{shape = [{lanes}, {hl}, {gi}, 1]}} : (tensor<1x{hidden}x{gi}xbf16>) -> tensor<{lanes}x{hl}x{gi}x1xbf16> loc("{ds}_r")')
+        body.append(f'    %{ds}_c = "tpu.Concat"(%zp_dn, %{ds}_r) {{axis = 3 : si32, do_relu = false, only_merge = false, relu_limit = -1.000000e+00 : f64}} : (tensor<{lanes}x{hl}x{gi}x1xbf16>, tensor<{lanes}x{hl}x{gi}x1xbf16>) -> tensor<{lanes}x{hl}x{gi}x2xbf16> loc("{ds}_c")')
+        body.append(f'    %{ds} = "tpu.Reshape"(%{ds}_c) {{shape = [{lanes}, {hl}, {2 * gi}]}} : (tensor<{lanes}x{hl}x{gi}x2xbf16>) -> tensor<{lanes}x{hl}x{2 * gi}xbf16> loc("{ds}")')
+
+        body.append(f'    %g{sfx} = "tpu.A16MatMul"(%x{sfx}, %gw{sfx}, %gs{sfx}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("gate{sfx}")')
+        body.append(f'    %u{sfx} = "tpu.A16MatMul"(%x{sfx}, %uw{sfx}, %us{sfx}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("up{sfx}")')
+        body.append(f'    %s{sfx} = "tpu.Active"(%g{sfx}) {{mode = #tpu<active_mode SILU>}} : (tensor<1x{M}x{inter}xbf16>) -> tensor<1x{M}x{inter}xbf16> loc("silu{sfx}")')
+        body.append(f'    %h{sfx} = "tpu.Mul"(%s{sfx}, %u{sfx}) {{do_relu = false, is_scalar = false, multiplier = 1 : si32, quant_mode = #tpu<rq_mode MultiplierShift>, relu_limit = -1.000000e+00 : f64, rshift = 0 : si32}} : (tensor<1x{M}x{inter}xbf16>, tensor<1x{M}x{inter}xbf16>) -> tensor<1x{M}x{inter}xbf16> loc("mul{sfx}")')
+        body.append(f'    %y{sfx} = "tpu.A16MatMul"(%h{sfx}, %dw{sfx}, %ds{sfx}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{inter}xbf16>, tensor<{hidden}x{inter // 2}xui8>, tensor<{lanes}x{hl}x{2 * gi}xbf16>, none, none) -> tensor<1x{M}x{hidden}xbf16> loc("down{sfx}")')
+
+    rets = ", ".join(f"%y{'' if count == 1 else k}" for k in range(count))
+    ret_sig = ret_types[0] if count == 1 else f"({', '.join(ret_types)})"
+    in_attr = ", ".join(f'"{n}"' for n in in_names)
+    out_attr = ", ".join(f'"{n}"' for n in out_names)
+    body_str = "\n".join(body)
+    return (
+        f'#loc = loc(unknown)\n'
+        f'module @{net_name} attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
+        f'module.asymmetric = false, module.chip = "{target}", module.cores = 4 : i64, '
+        f'module.devices = 1 : i64, module.high_precision = false, '
+        f'module.inputs = [{in_attr}], module.mode = "W4BF16", '
+        f'module.outputs = [{out_attr}], module.platform = "LLM", '
+        f'module.q_group_size = 128 : i64, module.q_symmetric = true, '
+        f'module.state = "TPU_REORDERED", module.weight_file = "zp.npz"}} {{\n'
+        f'  func.func @main({", ".join(sig_args)}) -> {ret_sig} {{\n'
+        f'{body_str}\n'
+        f'    return {rets} : {", ".join(ret_types)}\n'
+        f'  }}\n'
+        f'}}\n'
+    )
+
+
+def build_pf_expert_mlp(ckpt: Path, out_dir: Path, *, count: int = 1, lens=None,
+                        chip="cv84x6", only_mlir=False):
+    """Build weight-free 4-core static IO_TAG `qwen4_pf_expert_mlp` (count=1) or `_2x` (count=2)."""
+    net_name = "qwen4_pf_expert_mlp" if count == 1 else f"qwen4_pf_expert_mlp_{count}x"
+    if lens is None:
+        lens = DEFAULT_EXPERT_MLP_LENS if count == 1 else DEFAULT_EXPERT_MLP_2X_LENS
+    final_bm = out_dir / f"{net_name}.bmodel"
+    if not only_mlir and final_bm.exists():
+        return final_bm
+    from utils.tpu_info import get_tpu_info
+    tc = json.loads((ckpt / "config.json").read_text())["text_config"]
+    hidden, inter = tc["hidden_size"], tc["moe_intermediate_size"]
+    target = resolve_chip(chip)
+    lanes = get_tpu_info(target).npu_num
+    edir = out_dir / net_name
+    edir.mkdir(parents=True, exist_ok=True)
+    bmodels, mlirs = [], []
+    zp_gu = np.full((lanes, inter // lanes, hidden // 128, 1), 0x4100, dtype=np.uint16)
+    zp_dn = np.full((lanes, hidden // lanes, inter // 128, 1), 0x4100, dtype=np.uint16)
+    for M in lens:
+        sub = edir / f"m{M}"
+        sub.mkdir(exist_ok=True)
+        np.savez(sub / "zp.npz", zp_gu=zp_gu, zp_dn=zp_dn)
+        mp = sub / f"{net_name}.mlir"
+        mp.write_text(_render_pf_expert_mlp_mlir(M, hidden, inter, lanes, target, net_name, count=count))
+        mlirs.append(mp)
+        if not only_mlir:
+            tpu_final = sub / f"{net_name}_final.mlir"
+            bm = sub / f"{net_name}.bmodel"
+            subprocess.run([
+                "tpuc-opt", str(mp.resolve()),
+                "--mlir-disable-threading", "--dev-parallel", "--subnet-divide=dynamic=False",
+                "--op-reorder", "--topo-sort",
+                "--layer-group=opt=2 group_by_cores=auto compress_mode=none debugger=0",
+                "--affine-opt", "--core-parallel", "--address-assign",
+                "-o", str(tpu_final.resolve()),
+            ], cwd=sub, check=True)
+            subprocess.run([
+                "tpuc-opt", str(tpu_final.resolve()),
+                f"--codegen=model_file={bm.resolve()} embed_debug_info=False model_version=latest bmodel_only=False gdma_check=False rvti=False",
+                "-o", "/dev/null",
+            ], cwd=sub, check=True)
+            bmodels.append(str(bm))
+            for npz in sub.glob("*.npz"):
+                npz.unlink(missing_ok=True)
     if only_mlir:
         return mlirs
     subprocess.run(["model_tool", "--combine", *bmodels, "-o", str(final_bm)], check=True)
@@ -1029,14 +1216,38 @@ def add_expert_weights_split2(wd: dict, r, prefix: str, p: str, ne: int,
             wd[b + ".qweight"], wd[b + ".scales"], wd[b + ".qzeros"] = packed, scales, zeros
 
 
+def verify_stage_expert_coeff_order(stage_final_path: Path, base_layer: int):
+    """Assert all 4 layers' unsplit exp_s0 `tpu.Mlp.{1,2,5,6,9,10}` weights appear in strict
+    ascending numerical layer order [base+0..base+3] so `bmrt_get_coeff_info` maps cleanly."""
+    txt = stage_final_path.read_text()
+    locs = dict(re.findall(r'^(#loc\d+)\s*=\s*loc\("([^"]+)"\)', txt, re.M))
+    seen = {p: [] for p in ("tpu.Mlp.1", "tpu.Mlp.2", "tpu.Mlp.5", "tpu.Mlp.6", "tpu.Mlp.9", "tpu.Mlp.10")}
+    for ln in txt.splitlines():
+        if '"top.Weight"()' not in ln:
+            continue
+        mp = re.search(r'path = "(tpu\.Mlp\.\d+)"', ln)
+        if not mp or mp.group(1) not in seen:
+            continue
+        ml = re.search(r'loc\((#loc\d+)\)', ln)
+        lname = locs.get(ml.group(1), "") if ml else ""
+        m_lid = re.match(r"L(\d+)\.exp_s0_", lname)
+        if not m_lid:
+            raise ValueError(f"Unexpected expert weight loc {lname!r} for {mp.group(1)} in {stage_final_path}")
+        seen[mp.group(1)].append(int(m_lid.group(1)))
+    expected = [base_layer + i for i in range(4)]
+    for path, lids in seen.items():
+        if lids != expected:
+            raise ValueError(f"{stage_final_path.name}: {path} order {lids} != expected {expected}")
+
+
 def build_stage_batched(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 128, 512, 2304),
                         prefill_lens=DEFAULT_PREFILL_LENS, moe_lens=DEFAULT_MOE_LENS,
                         w8hc_stages=(0, 9), chip="cv84x6", only_mlir=False):
-    """Build 4-layer fused Decode `qwen4_stage_s` + decoupled static `_pre`/`_mid` & cap-16 `_moe`
+    """Build 4-layer unsplit-mi=512 Decode `qwen4_stage_s` + 8 static per-layer `_pre`/`_mid`
     Prefill nets sharing 100% of `qwen4_stage_s` coeff_mem (0 extra weight bytes)."""
     from llm.Qwen4AuxGraphs import SafetensorsReader
     from llm.Qwen4Fused4Core import (
-        add_hc_weights, pack_expert_w4,
+        add_expert_weights, add_hc_weights,
     )
     from utils.tpu_info import get_tpu_info
 
@@ -1065,11 +1276,11 @@ def build_stage_batched(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 
         wd[f"{p}router.weight"] = np.ascontiguousarray(r.f32(prefix + "mlp.gate.weight").T)
         wd[f"{p}topk_idx256"] = np.arange(ne, dtype=np.float32).reshape(1, 1, ne)
         wd[f"{p}topk_neginf"] = np.array([-1e4], dtype=np.float32).reshape(1, 1, 1)
-        add_expert_weights_split2(wd, r, prefix, p, ne, hidden, mi, lanes, pack_expert_w4)
+        add_expert_weights(wd, r, prefix, p, ne, hidden, mi, lanes)
 
     for offset in range(3):
         lid = base + offset
-        prefix, p = f"model.language_model.layers.{lid}.", f"L{lid}."
+        prefix, p = f"model.language_model.layers.{lid}.", f"L{lid:02d}."
         has_ple = (lid == 1)
         if has_ple:
             wd[f"{p}ple.ones"] = np.ones((hidden,), dtype=np.float32)
@@ -1097,10 +1308,10 @@ def build_stage_batched(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 
         ops = [("attn_hc.inject_mm", "BF16"), ("in_proj_a", "BF16"), ("in_proj_b", "BF16"),
                ("mlp_hc.inject_mm", "BF16"), ("shared_gate", "BF16"), ("router", "BF16")]
         ops += (hc_w8 if w8hc else []) + ([("ple.key_proj", "W8BF16"), ("ple.value_proj", "BF16")] if has_ple else [])
-        q_lines.extend(f"L{lid}.{op} {tp}\n" for op, tp in ops)
+        q_lines.extend(f"L{lid:02d}.{op} {tp}\n" for op, tp in ops)
 
     alid = base + 3
-    aprefix, ap = f"model.language_model.layers.{alid}.", f"L{alid}."
+    aprefix, ap = f"model.language_model.layers.{alid}.", f"L{alid:02d}."
     add_hc_weights(wd, r, aprefix + "attn_hyper_connection.", f"{ap}attn_hc", hc, hidden)
     wd[f"{ap}q_proj.weight"] = np.ascontiguousarray(r.f32(aprefix + "self_attn.q_proj.weight").T)
     w_k, w_v = r.f32(aprefix + "self_attn.k_proj.weight"), r.f32(aprefix + "self_attn.v_proj.weight")
@@ -1112,7 +1323,7 @@ def build_stage_batched(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 
     _add_shared_moe(aprefix, ap)
     aops = [("attn_hc.inject_mm", "BF16"), ("kv_proj", "W8BF16"), ("mlp_hc.inject_mm", "BF16"),
             ("shared_gate", "BF16"), ("router", "BF16")] + (hc_w8 if w8hc else [])
-    q_lines.extend(f"L{alid}.{op} {tp}\n" for op, tp in aops)
+    q_lines.extend(f"L{alid:02d}.{op} {tp}\n" for op, tp in aops)
 
     w_npz = sdir / "w.npz"
     q_txt = sdir / "q.txt"
@@ -1176,17 +1387,19 @@ def build_stage_batched(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 
             if stage_final_anchor is None:
                 stage_final_anchor = sub / f"{net_name}_{target}_w4bf16_final.mlir"
                 stage_npz_anchor = str((sub / f"{net_name}_tpu_addressed_{target}_w4bf16_weight.npz").resolve())
+                verify_stage_expert_coeff_order(stage_final_anchor, base)
             else:
                 for npz in sub.glob("*.npz"):
                     npz.unlink(missing_ok=True)
 
-    # 2. Build 3 per-layer linear Prefill nets (`_pre`, `_mid`, `_moe`) with 100% shared weights
+    # 2. Build 2 per-layer linear Prefill nets (`_pre`, `_mid`) with 100% shared weights.
+    # Routed MoE experts are executed via shared weight-free IO_TAG `qwen4_pf_expert_mlp` (_2x)
+    # reading `qwen4_stage_s` coeff_mem zero-copy via `bmrt_get_coeff_info`.
     for offset in range(3):
         lid = base + offset
         has_ple = (lid == 1)
         pf_pre = f"qwen4_pf_L{lid}_pre"
         pf_mid = f"qwen4_pf_L{lid}_mid"
-        pf_moe = f"qwen4_pf_L{lid}_moe"
         for L in prefill_lens:
             # 2a. Linear pre-GDN (100% TPU_STATIC)
             sub_pre = sdir / f"pf_L{lid}_pre_n{L}"
@@ -1234,31 +1447,9 @@ def build_stage_batched(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 
                                        sub_mid / f"{pf_mid}.bmodel", target)
                 fold_bmodel(bm)
 
-        # 2c. Linear Split-2 MoE routed-experts-only (`B = 16, 64, 256`, cap-16 safe)
-        for B in moe_lens:
-            sub_moe = sdir / f"pf_L{lid}_moe_n{B}"
-            sub_moe.mkdir(exist_ok=True)
-            in_sh = [[1, B, 2048], [1, B, 8], [1, B, 8]]
-            out_sh = [[1, B, 2048]]
-            with MLIRImporter(in_sh, out_sh, pf_moe, Platform.LLM, ["F32", "INT32", "F32"], weight_file="../w.npz") as m:
-                mm = top.MulConstOp(m.get_tensor_type([1, B, 2048]), m.create_input_op(loc("mm"), 0), const_val=1.0, loc=loc("mm_bf16"), ip=m.insert_point).output
-                idx = m.create_input_op(loc("idx"), 1)
-                w = m.create_input_op(loc("w"), 2)
-                mo = emit_moe_only_split2(m, f"L{lid}.", mm, idx, w, hidden, mi, ne, tc["num_experts_per_tok"], lanes, B)
-                m.create_return_op([mo])
-                mlir_txt = m.print_module()
-                mp = sub_moe / f"{pf_moe}.mlir"
-                mp.write_text(mlir_txt)
-                mlirs.append(mp)
-            if not only_mlir:
-                bm = _deploy_and_remap(sub_moe, mlir_txt, pf_moe, q_txt, stage_final_anchor, stage_npz_anchor,
-                                       sub_moe / f"{pf_moe}.bmodel", target)
-                fold_bmodel(bm)
-
-    # 3. Build Full-Attention Prefill nets: `_pre`, `_mid`, `_moe` (unified for cold/warm causal & Gate 2 QSA)
+    # 3. Build Full-Attention Prefill nets: `_pre`, `_mid` (unified for cold/warm causal & Gate 2 QSA)
     pf_pre = f"qwen4_pf_L{alid}_pre"
     pf_mid = f"qwen4_pf_L{alid}_mid"
-    pf_moe = f"qwen4_pf_L{alid}_moe"
     for L in prefill_lens:
         # 3a. Split pre-FA (100% TPU_STATIC)
         sub_pre = sdir / f"pf_L{alid}_pre_n{L}"
@@ -1298,27 +1489,6 @@ def build_stage_batched(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 
         if not only_mlir:
             bm = _deploy_and_remap(sub_mid, mlir_txt, pf_mid, q_txt, stage_final_anchor, stage_npz_anchor,
                                    sub_mid / f"{pf_mid}.bmodel", target)
-            fold_bmodel(bm)
-
-    # 3c. Attention Split-2 MoE routed-experts-only (`B = 16, 64, 256`, cap-16 safe)
-    for B in moe_lens:
-        sub_moe = sdir / f"pf_L{alid}_moe_n{B}"
-        sub_moe.mkdir(exist_ok=True)
-        in_sh = [[1, B, 2048], [1, B, 8], [1, B, 8]]
-        out_sh = [[1, B, 2048]]
-        with MLIRImporter(in_sh, out_sh, pf_moe, Platform.LLM, ["F32", "INT32", "F32"], weight_file="../w.npz") as m:
-            mm = top.MulConstOp(m.get_tensor_type([1, B, 2048]), m.create_input_op(loc("mm"), 0), const_val=1.0, loc=loc("mm_bf16"), ip=m.insert_point).output
-            idx = m.create_input_op(loc("idx"), 1)
-            w = m.create_input_op(loc("w"), 2)
-            mo = emit_moe_only_split2(m, f"L{alid}.", mm, idx, w, hidden, mi, ne, tc["num_experts_per_tok"], lanes, B)
-            m.create_return_op([mo])
-            mlir_txt = m.print_module()
-            mp = sub_moe / f"{pf_moe}.mlir"
-            mp.write_text(mlir_txt)
-            mlirs.append(mp)
-        if not only_mlir:
-            bm = _deploy_and_remap(sub_moe, mlir_txt, pf_moe, q_txt, stage_final_anchor, stage_npz_anchor,
-                                   sub_moe / f"{pf_moe}.bmodel", target)
             fold_bmodel(bm)
 
     if only_mlir:

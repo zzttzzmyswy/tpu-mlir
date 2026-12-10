@@ -17,8 +17,10 @@ from llm.Qwen4AuxGraphs import (
     export_vision_positions, resolve_chip,
 )
 from llm.Qwen4BatchedPrefill import (
-    DEFAULT_FA_CONFIGS, DEFAULT_GDN_LENS, DEFAULT_MOE_LENS, DEFAULT_PREFILL_LENS, DEFAULT_QSA_SCORE_CONFIGS,
-    build_pf_fa, build_pf_gdn, build_pf_hc_add, build_qsa_group_batched, build_qsa_score, build_stage_batched,
+    DEFAULT_EXPERT_MLP_2X_LENS, DEFAULT_EXPERT_MLP_LENS, DEFAULT_FA_CONFIGS, DEFAULT_GDN_LENS,
+    DEFAULT_PREFILL_LENS, DEFAULT_QSA_SCORE_CONFIGS,
+    build_pf_expert_mlp, build_pf_fa, build_pf_gdn, build_pf_hc_add, build_qsa_group_batched,
+    build_qsa_score, build_stage_batched,
 )
 from llm.Qwen4Vision import export_vision_stage
 
@@ -474,7 +476,10 @@ def expected_network_names(cfg: dict, ple_layout="quad4", *, embed_layout="tpu",
     ple_heads = tc.get("heads_per_ngram", 8) * (tc.get("ngram_size", 3) - 1)
     names = [*(f"qwen4_stage_{s}" for s in range(len(tc["layer_types"]) // 4)), "qwen4_lm_head"]
     if batched_prefill:
-        names.extend(["qwen4_pf_gdn", "qwen4_pf_hc_add", "qwen4_pf_fa", "qwen4_qsa_score"])
+        names.extend([
+            "qwen4_pf_gdn", "qwen4_pf_hc_add", "qwen4_pf_fa", "qwen4_qsa_score",
+            "qwen4_pf_expert_mlp", "qwen4_pf_expert_mlp_2x",
+        ])
     if rope_layout == "tpu":
         names.append("qwen4_decode_prep")
     elif rope_layout != "cpu":
@@ -578,7 +583,7 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
     info_txt = subprocess.check_output(["model_tool", "--info", str(final_model)], text=True)
     (out_dir / "model.info").write_text(info_txt)
     num_stages = len(cfg["text_config"]["layer_types"]) // 4
-    net_count = len(parts) + (num_stages * 12 if batched_prefill else 0)
+    net_count = len(parts) + (num_stages * 8 if batched_prefill else 0)
     manifest = {
         "model": final_model.name, "capacity": capacity, "tile": 1, "grid": list(grid),
         "logits_slab": cfg["text_config"]["vocab_size"] // 4, "indexer": "tpu-qsa-fused4",
@@ -590,12 +595,13 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
             "batched_prefill": True,
             "prefill_lens": list(prefill_lens),
             "gdn_lens": list(DEFAULT_GDN_LENS),
-            "moe_lens": list(DEFAULT_MOE_LENS),
-            "moe_expert_cap": 16,
+            "moe_mode": "a16_expert_mlp",
+            "expert_mlp_lens": list(DEFAULT_EXPERT_MLP_LENS),
+            "expert_mlp_2x_lens": list(DEFAULT_EXPERT_MLP_2X_LENS),
             "fa_configs": [list(c) for c in DEFAULT_FA_CONFIGS],
             "qsa_score_configs": [list(c) for c in DEFAULT_QSA_SCORE_CONFIGS],
             "conv_layout": "1x4x8192",
-            "moe_split": 2,
+            "moe_split": 1,
         })
     if cpu_ple:
         manifest.update({
@@ -631,6 +637,8 @@ def build_all(ckpt: Path, out_dir: Path, *, chip="cv84x6", capacity=2304, window
         build_pf_hc_add(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
         build_pf_fa(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
         build_qsa_score(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
+        build_pf_expert_mlp(ckpt, out_dir, count=1, chip=chip, only_mlir=only_mlir)
+        build_pf_expert_mlp(ckpt, out_dir, count=2, chip=chip, only_mlir=only_mlir)
     build_lm_head(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
     if not cpu_ple:
         build_decode_prep(ckpt, out_dir, capacity=capacity, chip=chip, only_mlir=only_mlir)
@@ -686,11 +694,11 @@ def main():
                     help="Export 51-net slim BModel + standalone CPU ple_w4.bin and embed_w8.bin")
     ap.add_argument("--batched-prefill", "--batched_prefill", dest="batched_prefill", action="store_true",
                     help="Bundle zero-duplication per-layer batched prefill graphs (L=64/256/512/2048) with fused Decode")
-    ap.add_argument("--prefill_lens", default="64,256,512,2048",
-                    help="Comma-separated batched prefill chunk lengths (multiples of 64)")
+    ap.add_argument("--prefill_lens", default="4,16,64,256,512,2048",
+                    help="Comma-separated batched prefill chunk lengths (multiples of 4)")
     ap.add_argument("--stage", type=int, default=None)
     ap.add_argument("--ple_quad", type=int, default=None)
-    for flag in ("lm_head", "decode_prep", "token_embedding", "controls", "text_positions", "ple", "ple_w4_bin", "embed_w8_bin", "qsa", "qsa_select", "qsa_score", "vision", "pf_gdn", "pf_hc_add", "pf_fa", "combine"):
+    for flag in ("lm_head", "decode_prep", "token_embedding", "controls", "text_positions", "ple", "ple_w4_bin", "embed_w8_bin", "qsa", "qsa_select", "qsa_score", "vision", "pf_gdn", "pf_hc_add", "pf_fa", "pf_expert_mlp", "combine"):
         ap.add_argument(f"--{flag}", action="store_true")
     args = ap.parse_args()
 
@@ -709,6 +717,9 @@ def main():
         build_pf_hc_add(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.pf_fa:
         build_pf_fa(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+    elif args.pf_expert_mlp:
+        build_pf_expert_mlp(args.model_path, args.out_dir, count=1, chip=args.chip, only_mlir=args.only_mlir)
+        build_pf_expert_mlp(args.model_path, args.out_dir, count=2, chip=args.chip, only_mlir=args.only_mlir)
     elif args.qsa_score:
         build_qsa_score(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.ple_quad is not None:

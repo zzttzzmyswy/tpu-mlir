@@ -37,8 +37,10 @@ from llm.Qwen4AuxGraphs import (
     unpack_rows,
 )
 from llm.Qwen4BatchedPrefill import (
-    DEFAULT_FA_CONFIGS, DEFAULT_GDN_LENS, DEFAULT_MOE_LENS, DEFAULT_PREFILL_LENS, DEFAULT_QSA_SCORE_CONFIGS,
-    add_expert_weights_split2, parse_final_mlir_weights, remap_final_mlir_to_stage,
+    DEFAULT_EXPERT_MLP_2X_LENS, DEFAULT_EXPERT_MLP_LENS, DEFAULT_FA_CONFIGS, DEFAULT_GDN_LENS,
+    DEFAULT_PREFILL_LENS, DEFAULT_QSA_SCORE_CONFIGS,
+    _render_pf_expert_mlp_mlir, add_expert_weights_split2, parse_final_mlir_weights,
+    remap_final_mlir_to_stage, verify_stage_expert_coeff_order,
 )
 from llm.Qwen4Fused4Core import (
     DEFAULT_WINDOWS, Qwen4Fused4CoreConverter, _resolve_prebuilt,
@@ -514,29 +516,57 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
         pix = torch.tensor([[0.0, 255.0, 127.5, 0.0, 255.0, 127.5]])
         torch.testing.assert_close(NormalizePixels([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])(pix), (pix / 255.0 - 0.5) / 0.5)
 
-    def test_batched_prefill_inventory_split2_and_weight_remap(self):
+    def test_batched_prefill_inventory_expert_mlp_and_weight_remap(self):
         layer_types = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)]
         cfg = {"text_config": {"layer_types": layer_types, "heads_per_ngram": 8, "ngram_size": 3},
                "vision_config": {"depth": 27}}
         names = expected_network_names(cfg, ple_layout="cpu_w4", embed_layout="cpu_w8",
                                        rope_layout="cpu", vision_prep="cpu", batched_prefill=True)
-        self.assertEqual((len(names), len(set(names))), (55, 55))
-        self.assertIn("qwen4_pf_gdn", names)
-        self.assertIn("qwen4_pf_hc_add", names)
-        self.assertIn("qwen4_pf_fa", names)
-        self.assertIn("qwen4_qsa_score", names)
-        self.assertEqual(DEFAULT_PREFILL_LENS, (64, 256, 512, 2048))
-        self.assertEqual(DEFAULT_GDN_LENS, (64, 256))
-        self.assertEqual(DEFAULT_MOE_LENS, (16, 64, 256))
-        self.assertEqual(DEFAULT_FA_CONFIGS, ((64, 2112), (256, 2304), (512, 2560)))
-        self.assertGreaterEqual(len(DEFAULT_QSA_SCORE_CONFIGS), 9)
+        self.assertEqual((len(names), len(set(names))), (57, 57))
+        for req in ("qwen4_pf_gdn", "qwen4_pf_hc_add", "qwen4_pf_fa", "qwen4_qsa_score",
+                    "qwen4_pf_expert_mlp", "qwen4_pf_expert_mlp_2x"):
+            self.assertIn(req, names)
+        self.assertEqual(DEFAULT_PREFILL_LENS, (4, 16, 64, 256, 512, 2048))
+        self.assertEqual(DEFAULT_GDN_LENS, (4, 16, 64, 256))
+        self.assertEqual(DEFAULT_EXPERT_MLP_LENS, (16, 32, 64, 128, 256, 512, 1024))
+        self.assertEqual(DEFAULT_EXPERT_MLP_2X_LENS, (16, 32, 64, 128, 256))
+        self.assertEqual(DEFAULT_FA_CONFIGS, ((4, 2112), (16, 2112), (64, 2112), (256, 2304), (512, 2560)))
+        self.assertGreaterEqual(len(DEFAULT_QSA_SCORE_CONFIGS), 15)
 
-        # Split-2 MoE weight layout
-        ne, hidden, inter, lanes = 2, 256, 512, 16
-        prefix = "model.language_model.layers.0."
-        rng = torch.Generator().manual_seed(3402)
+        mlir_1x = _render_pf_expert_mlp_mlir(64, 2048, 512, 16, "bm1684x2", "qwen4_pf_expert_mlp", count=1)
+        self.assertIn('module.addr_mode = "io_tag"', mlir_1x)
+        self.assertIn('module.cores = 4 : i64', mlir_1x)
+        self.assertIn('tpu.A16MatMul', mlir_1x)
+        mlir_2x = _render_pf_expert_mlp_mlir(64, 2048, 512, 16, "bm1684x2", "qwen4_pf_expert_mlp_2x", count=2)
+        self.assertIn('module.outputs = ["down0", "down1"]', mlir_2x)
+        self.assertEqual(mlir_2x.count('tpu.A16MatMul'), 6)
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            # Verify monotonic L08..L11 ordering check catches lexicographical L10/L11/L8/L9 traps
+            ok_final = root / "ok_stage2.mlir"
+            bad_final = root / "bad_stage2.mlir"
+            def _mk(order):
+                ops, locs = [], []
+                idx = 1
+                for lid in order:
+                    for path, tag in (("tpu.Mlp.1", "mlp_weight"), ("tpu.Mlp.2", "gate.scales_bf16"),
+                                      ("tpu.Mlp.5", "mlp_1_weight"), ("tpu.Mlp.6", "up.scales_bf16"),
+                                      ("tpu.Mlp.9", "mlp_2_weight"), ("tpu.Mlp.10", "down.scales_bf16")):
+                        ops.append(f'  %{idx} = "top.Weight"() {{path = "{path}"}} : () -> tensor<1xbf16, {idx} : i64> loc(#loc{idx})')
+                        locs.append(f'#loc{idx} = loc("L{lid:02d}.exp_s0_{tag}")')
+                        idx += 1
+                return "\n".join(ops + locs) + "\n"
+            ok_final.write_text(_mk([8, 9, 10, 11]))
+            bad_final.write_text(_mk([10, 11, 8, 9]))
+            verify_stage_expert_coeff_order(ok_final, 8)
+            with self.assertRaises(ValueError):
+                verify_stage_expert_coeff_order(bad_final, 8)
+
+            # Legacy Split-2 MoE weight layout helper still works
+            ne, hidden, inter, lanes = 2, 256, 512, 16
+            prefix = "model.language_model.layers.0."
+            rng = torch.Generator().manual_seed(3402)
             save_file({
                 prefix + "mlp.experts.gate_up_proj": torch.randn(ne, 2 * inter, hidden, generator=rng),
                 prefix + "mlp.experts.down_proj": torch.randn(ne, hidden, inter, generator=rng),
@@ -558,7 +588,7 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
                 '    %1 = "top.Weight"() {do_compress = false} : () -> tensor<64x64xbf16, 4294971392 : i64> loc(#loc2)\n'
                 '    return\n'
                 '  }\n'
-                '}\n#loc1 = loc("L0.w1")\n#loc2 = loc("L1.w2")\n'
+                '}\n#loc1 = loc("L00.w1")\n#loc2 = loc("L01.w2")\n'
             )
             pf_mlir.write_text(
                 'module @pf attributes {module.coeff_addr = 4294967296 : i64, module.coeff_size = 4096 : i64, module.weight_file = "pf_w.npz"} {\n'
@@ -566,18 +596,18 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
                 '    %0 = "top.Weight"() {do_compress = false} : () -> tensor<64x64xbf16, 4294975488 : i64> loc(#loc9)\n'
                 '    return\n'
                 '  }\n'
-                '}\n#loc9 = loc("L0.w1")\n'
+                '}\n#loc9 = loc("L00.w1")\n'
             )
             ca, cs, wf, _, by_name, _ = parse_final_mlir_weights(stage_mlir.read_text())
             self.assertEqual((ca, cs, wf), (4294967296, 8192, "stage_w.npz"))
-            self.assertEqual(by_name["L0.w1"], ("64x64xbf16", 4294967296))
+            self.assertEqual(by_name["L00.w1"], ("64x64xbf16", 4294967296))
             remap_final_mlir_to_stage(pf_mlir, stage_mlir, "/abs/stage_w.npz", out_mlir)
             remapped = out_mlir.read_text()
             self.assertIn("4294967296 : i64", remapped)
             self.assertNotIn("4294975488 : i64", remapped)
             self.assertIn("module.coeff_size = 8192 : i64", remapped)
             self.assertIn('module.weight_file = "/abs/stage_w.npz"', remapped)
-            self.assertIn("L1.w2", remapped)
+            self.assertIn("L01.w2", remapped)
 
     def test_block_recursive_gdn_triangular_inverse_bf16_stability(self):
         C = 64
