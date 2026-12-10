@@ -11,7 +11,7 @@ Key architectural properties:
    `qwen4_stage_s` unsplit `mi=512` at full >=39.4 tok/s speed.
 3. Explicit mul/add RoPE avoids the tpu.Rope layer-group local-memory overlap bug at L=2048.
 4. Per-layer Prefill graphs (`_pre`/`_mid`) stay 100% TPU_STATIC across L in (4, 16, 64, 256,
-   512, 2048) (eliminating 4K/8K/16K 60-token `step_one_qsa` tails), while
+   512, 1024, 2048) (eliminating 4K/8K/16K 60-token `step_one_qsa` tails), while
    `remap_final_mlir_to_stage` remaps every top.Weight address to `qwen4_stage_s` coeff_mem
    so `model_tool --combine` achieves 100% zero-extra-byte weight sharing (~17.8 GiB total).
 5. Gate 2 QSA batched helpers (`qsa_group_{layer}` 2-stage N=4/256 + weight-free `qwen4_qsa_score`)
@@ -27,7 +27,7 @@ import numpy as np
 
 from llm.Qwen4AuxGraphs import resolve_chip
 
-DEFAULT_PREFILL_LENS = (4, 16, 64, 256, 512, 2048)
+DEFAULT_PREFILL_LENS = (4, 16, 64, 256, 512, 1024, 2048)
 DEFAULT_EXPERT_MLP_LENS = (16, 32, 64, 128, 256, 512, 1024)
 DEFAULT_EXPERT_MLP_2X_LENS = (16, 32, 64, 128, 256)
 DEFAULT_MOE_LENS = (16, 64, 256)

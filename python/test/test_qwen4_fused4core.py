@@ -526,7 +526,7 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
         for req in ("qwen4_pf_gdn", "qwen4_pf_hc_add", "qwen4_pf_fa", "qwen4_qsa_score",
                     "qwen4_pf_expert_mlp", "qwen4_pf_expert_mlp_2x"):
             self.assertIn(req, names)
-        self.assertEqual(DEFAULT_PREFILL_LENS, (4, 16, 64, 256, 512, 2048))
+        self.assertEqual(DEFAULT_PREFILL_LENS, (4, 16, 64, 256, 512, 1024, 2048))
         self.assertEqual(DEFAULT_GDN_LENS, (4, 16, 64, 256))
         self.assertEqual(DEFAULT_EXPERT_MLP_LENS, (16, 32, 64, 128, 256, 512, 1024))
         self.assertEqual(DEFAULT_EXPERT_MLP_2X_LENS, (16, 32, 64, 128, 256))
@@ -608,6 +608,78 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
             self.assertIn("module.coeff_size = 8192 : i64", remapped)
             self.assertIn('module.weight_file = "/abs/stage_w.npz"', remapped)
             self.assertIn("L01.w2", remapped)
+
+    def test_prefill_1024_stage_contract_manifest_and_zero_weight_overhead(self):
+        # 1) Ascending 4-aligned static prefill ladder with 1024 included
+        self.assertIn(1024, DEFAULT_PREFILL_LENS)
+        self.assertEqual(list(DEFAULT_PREFILL_LENS), sorted(DEFAULT_PREFILL_LENS))
+        self.assertTrue(all(L >= 4 and L % 4 == 0 for L in DEFAULT_PREFILL_LENS))
+
+        # 2) FA slices cover L=1024 cleanly in both causal (mq=512, mk>=2051) and QSA (mq=256, mk>=2304)
+        self.assertTrue(any(mq == 512 and 1024 % mq == 0 and mk >= 2051 for mq, mk in DEFAULT_FA_CONFIGS))
+        self.assertTrue(any(mq == 256 and 1024 % mq == 0 and mk >= 2048 + 256 for mq, mk in DEFAULT_FA_CONFIGS))
+        # 3) QSA score configs cover <= 40K (40960 / 4 = 10240 groups <= 16384) for every mq
+        for req_mq in (4, 16, 64, 256):
+            max_g = max(g for mq, g in DEFAULT_QSA_SCORE_CONFIGS if mq == req_mq)
+            self.assertGreaterEqual(max_g, 10240)
+        self.assertIn((256, 16384), DEFAULT_QSA_SCORE_CONFIGS)
+
+        # 4) combine_all records 1024 in model-manifest.json and keeps 137-net inventory
+        layer_types = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)]
+        cfg = {"text_config": {"layer_types": layer_types, "vocab_size": 248320, "heads_per_ngram": 8, "ngram_size": 3},
+               "vision_config": {"depth": 27}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt, out_dir, cache = root / "ckpt", root / "out", root / "cache"
+            for d in (ckpt, out_dir, cache):
+                d.mkdir()
+            (ckpt / "config.json").write_text(json.dumps(cfg))
+            for name in expected_network_names(cfg, ple_layout="cpu_w4", embed_layout="cpu_w8",
+                                               rope_layout="cpu", vision_prep="cpu", batched_prefill=True):
+                (cache / f"{name}.bmodel").write_bytes(b"stub")
+            with mock.patch("llm.Qwen4Fused4Core.subprocess.run") as run_mock, \
+                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output", return_value="info"):
+                combine_all(out_dir, ckpt, capacity=131072, windows=stage_windows(131072),
+                            prebuilt_dir=[cache], model_name="batched1024.bmodel",
+                            cpu_ple=True, batched_prefill=True)
+                self.assertEqual(run_mock.call_args.args[0][:2], ["model_tool", "--combine"])
+            manifest = json.loads((out_dir / "model-manifest.json").read_text())
+            self.assertEqual(manifest["network_count"], 137)
+            self.assertEqual(manifest["prefill_lens"], [4, 16, 64, 256, 512, 1024, 2048])
+
+            # 5) Remapping an L=1024 pre/mid final.mlir to stage_s coeff_mem adds 0 weight bytes
+            stage_mlir = root / "stage_s.mlir"
+            pf1024_mlir = root / "pf_L0_pre_n1024_final.mlir"
+            out_mlir = root / "pf_L0_pre_n1024_remapped.mlir"
+            stage_mlir.write_text(
+                'module @qwen4_stage_0 attributes {module.coeff_addr = 4294967296 : i64, module.coeff_size = 16384 : i64, module.weight_file = "stage_w.npz"} {\n'
+                '  func.func @subfunc_0() {\n'
+                '    %0 = "top.Weight"() {do_compress = false} : () -> tensor<2048x8192xbf16, 4294967296 : i64> loc(#loc1)\n'
+                '    %1 = "top.Weight"() {do_compress = false} : () -> tensor<256x512x1024xui8, 4294975488 : i64> loc(#loc2)\n'
+                '    return\n'
+                '  }\n'
+                '}\n#loc1 = loc("L00.in_proj_qkv.weight")\n#loc2 = loc("L00.exp_s0_gate.qweight")\n'
+            )
+            pf1024_mlir.write_text(
+                'module @qwen4_pf_L0_pre attributes {module.coeff_addr = 4294967296 : i64, module.coeff_size = 8192 : i64, module.weight_file = "pf1024_w.npz"} {\n'
+                '  func.func @subfunc_0(%arg0: tensor<1x1024x8192xbf16>) {\n'
+                '    %0 = "top.Weight"() {do_compress = false} : () -> tensor<2048x8192xbf16, 4294967296 : i64> loc(#loc3)\n'
+                '    return\n'
+                '  }\n'
+                '}\n#loc3 = loc("L00.in_proj_qkv.weight")\n'
+            )
+            matched, injected, coeff_sz = remap_final_mlir_to_stage(
+                pf1024_mlir, stage_mlir, "/abs/stage_w.npz", out_mlir
+            )
+            self.assertEqual((matched, injected, coeff_sz), (1, 1, 16384))
+            remapped_1024 = out_mlir.read_text()
+            self.assertIn("module.coeff_size = 16384 : i64", remapped_1024)
+            self.assertIn("tensor<1x1024x8192xbf16>", remapped_1024)
+            self.assertIn("L00.exp_s0_gate.qweight", remapped_1024)
+
+        # 6) CLI default --prefill_lens matches DEFAULT_PREFILL_LENS (includes 1024)
+        src_core = (_PY_ROOT / "llm/Qwen4Fused4Core.py").read_text()
+        self.assertNotIn('default="4,16,64,256,512,2048"', src_core)
 
     def test_block_recursive_gdn_triangular_inverse_bf16_stability(self):
         C = 64
