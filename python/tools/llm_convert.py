@@ -249,6 +249,8 @@ if __name__ == '__main__':
                         'auto-generates a test_input npz from its mlir and validates the '
                         'bmodel against an mlir-inferred reference')
     parser.add_argument('--only_mlir', action='store_true', help='only export mlir file, do not convert to bmodel')
+    parser.add_argument('--batched_prefill', action='store_true',
+                        help='bundle zero-duplication batched prefill graphs with fused Decode (Qwen4)')
     parser.add_argument('--rvti', action='store_true',
                         help='enable rvti, only for cv84x6 and bm1690e')
     parser.add_argument("--again", action='store_true',
