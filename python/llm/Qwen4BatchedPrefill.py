@@ -30,14 +30,19 @@ from llm.Qwen4AuxGraphs import resolve_chip
 DEFAULT_PREFILL_LENS = (4, 16, 64, 256, 512, 1024, 2048)
 DEFAULT_EXPERT_MLP_LENS = (16, 32, 64, 128, 256, 512, 1024)
 DEFAULT_EXPERT_MLP_2X_LENS = (16, 32, 64, 128, 256)
+DEFAULT_EXPERT_MLP_4X_LENS = (16, 32, 64, 128, 256)
+DEFAULT_PF_ROW_GATHER_LENS = (512, 1024, 2048, 4096)
+DEFAULT_QSA_KV_GATHER_ARCH_GROUPS = (2048, 4096, 8192, 16384, 32768)
+DEFAULT_QSA_KV_GATHER_COUNTS = (513, 576)
 DEFAULT_MOE_LENS = (16, 64, 256)
-DEFAULT_GDN_LENS = (4, 16, 64, 256)
+DEFAULT_GDN_LENS = (4, 16, 64, 256, 512, 1024)
 DEFAULT_FA_CONFIGS = ((4, 2112), (16, 2112), (64, 2112), (256, 2304), (512, 2560))
 DEFAULT_QSA_SCORE_CONFIGS = (
-    (4, 1024), (4, 4096), (4, 32768),
-    (16, 1024), (16, 4096), (16, 32768),
-    (64, 1024), (64, 4096), (64, 32768),
-    (256, 1024), (256, 2048), (256, 4096), (256, 8192), (256, 16384), (256, 32768),
+    (1, 1024), (1, 2048), (1, 4096), (1, 8192), (1, 12288), (1, 16384), (1, 20480), (1, 32768),
+    (4, 1024), (4, 4096), (4, 12288), (4, 32768),
+    (16, 1024), (16, 4096), (16, 12288), (16, 32768),
+    (64, 1024), (64, 4096), (64, 12288), (64, 32768),
+    (256, 1024), (256, 2048), (256, 4096), (256, 8192), (256, 12288), (256, 16384), (256, 20480), (256, 32768),
 )
 
 
@@ -321,19 +326,23 @@ def emit_moe_only_split2(m, p, mixed_op, tk_idxs, s_norm, hidden, mi, ne, top_k,
 
 
 def emit_static_chunk_gdn(m, q, k, v, g, beta, rec0, gdn_consts, L, kh=16, vh=32, d=128, C=64, prefix="gdn."):
-    """Pure static 4-core MLIR ChunkGatedDeltaRule (block-recursive triangular inversion, C=64).
+    """Pure static 4-core MLIR ChunkGatedDeltaRule with 3D [N*vh, C, ...] batching,
+    Schur-apply last step (for C>=64), fused A@[v_beta, kbg], and fused [w_c; q_exp_c]@S.
 
-    Uses exact block-recursive inversion D_{s+1} = D_s - (D_s @ L_s) @ D_s for s=0..log2(C)-1
-    instead of nilpotent power series, guaranteeing O(1) intermediate magnitudes and BF16 stability
-    even on strongly coherent keys.
+    Uses exact block-recursive inversion D_{s+1} = D_s - (D_s @ L_s) @ D_s for s=0..log2(C)-2
+    plus direct Schur-complement apply on X=[v_beta, kbg] (avoiding the final CxC doubling pair),
+    and 3D [vh, ...] recurrence loop with materialized S0 so CoreSplit splits cleanly across 4 cores.
+    Silicon-verified on CV84X6: out_cos=0.999743, S_cos=0.999767, 388.5 ms/2K (2.02x vs P0).
     """
     loc, StringAttr, top, _, _ = _mlir_env()
     T, ip = m.get_tensor_type, m.insert_point
     assert L % C == 0, f"L={L} must be divisible by C={C}"
     N = L // C
+    B = N * vh
     scale = 1.0 / math.sqrt(d)
     p = prefix
     w_tril_t, w_tril_inc, w_bm, w_eye = gdn_consts
+    schur_apply_last = (C >= 64)
 
     def l2norm(x, heads, tag, mult=1.0):
         sq = top.MulOp(T([1, L, heads, d]), [x, x], loc=loc(f"{p}{tag}_sq"), ip=ip).output
@@ -347,91 +356,121 @@ def emit_static_chunk_gdn(m, q, k, v, g, beta, rec0, gdn_consts, L, kh=16, vh=32
     qn = l2norm(q, kh, "q", scale)
     kn = l2norm(k, kh, "k", 1.0)
 
-    def rep2(x, tag):
-        r5 = top.ReshapeOp(T([L, kh, 1, d]), x, shape=[L, kh, 1, d], loc=loc(f"{p}{tag}_r5"), ip=ip).output
-        c5 = top.ConcatOp(T([L, kh, 2, d]), [r5, r5], axis=2, loc=loc(f"{p}{tag}_c5"), ip=ip).output
-        return top.ReshapeOp(T([N, C, vh, d]), c5, shape=[N, C, vh, d], loc=loc(f"{p}{tag}_rc"), ip=ip).output
+    def perm_then_rep2(x, tag):
+        xr = top.ReshapeOp(T([N, C, kh, d]), x, shape=[N, C, kh, d], loc=loc(f"{p}{tag}_r"), ip=ip).output
+        xp = top.PermuteOp(T([N, kh, C, d]), xr, order=[0, 2, 1, 3], loc=loc(f"{p}{tag}_p"), ip=ip).output
+        x5 = top.ReshapeOp(T([N, kh, 1, C * d]), xp, shape=[N, kh, 1, C * d], loc=loc(f"{p}{tag}_5"), ip=ip).output
+        xc = top.ConcatOp(T([N, kh, 2, C * d]), [x5, x5], axis=2, loc=loc(f"{p}{tag}_c"), ip=ip).output
+        return top.ReshapeOp(T([B, C, d]), xc, shape=[B, C, d], loc=loc(f"{p}{tag}c"), ip=ip).output
 
-    qc = top.PermuteOp(T([vh, N, C, d]), rep2(qn, "q"), order=[2, 0, 1, 3], loc=loc(f"{p}qc"), ip=ip).output
-    kc = top.PermuteOp(T([vh, N, C, d]), rep2(kn, "k"), order=[2, 0, 1, 3], loc=loc(f"{p}kc"), ip=ip).output
-    vc = top.PermuteOp(T([vh, N, C, d]), top.ReshapeOp(T([N, C, vh, d]), v, shape=[N, C, vh, d], loc=loc(f"{p}vr"), ip=ip).output, order=[2, 0, 1, 3], loc=loc(f"{p}vc"), ip=ip).output
-    gc = top.PermuteOp(T([vh, N, C]), top.ReshapeOp(T([N, C, vh]), g, shape=[N, C, vh], loc=loc(f"{p}gr"), ip=ip).output, order=[2, 0, 1], loc=loc(f"{p}gc"), ip=ip).output
-    bc = top.PermuteOp(T([vh, N, C]), top.ReshapeOp(T([N, C, vh]), beta, shape=[N, C, vh], loc=loc(f"{p}br"), ip=ip).output, order=[2, 0, 1], loc=loc(f"{p}bc"), ip=ip).output
+    qc = perm_then_rep2(qn, "q")
+    kc = perm_then_rep2(kn, "k")
+    vc4 = top.PermuteOp(T([N, vh, C, d]), top.ReshapeOp(T([N, C, vh, d]), v, shape=[N, C, vh, d], loc=loc(f"{p}vr"), ip=ip).output, order=[0, 2, 1, 3], loc=loc(f"{p}vc4"), ip=ip).output
+    vc = top.ReshapeOp(T([B, C, d]), vc4, shape=[B, C, d], loc=loc(f"{p}vc"), ip=ip).output
+    gc = top.PermuteOp(T([N, vh, C]), top.ReshapeOp(T([N, C, vh]), g, shape=[N, C, vh], loc=loc(f"{p}gr"), ip=ip).output, order=[0, 2, 1], loc=loc(f"{p}gc"), ip=ip).output
+    bc = top.PermuteOp(T([N, vh, C]), top.ReshapeOp(T([N, C, vh]), beta, shape=[N, C, vh], loc=loc(f"{p}br"), ip=ip).output, order=[0, 2, 1], loc=loc(f"{p}bc"), ip=ip).output
 
-    gc_2d = top.ReshapeOp(T([vh * N, C]), gc, shape=[vh * N, C], loc=loc(f"{p}gc2"), ip=ip).output
-    gcum_2d = top.MatMulOp(T([vh * N, C]), gc_2d, w_tril_t, m.none_op, loc=loc(f"{p}gcum_mm"), ip=ip).output
-    gcum = top.ReshapeOp(T([vh, N, C]), gcum_2d, shape=[vh, N, C], loc=loc(f"{p}gcum"), ip=ip).output
+    gc_2d = top.ReshapeOp(T([B, C]), gc, shape=[B, C], loc=loc(f"{p}gc2"), ip=ip).output
+    gcum_2d = top.MatMulOp(T([B, C]), gc_2d, w_tril_t, m.none_op, loc=loc(f"{p}gcum_mm"), ip=ip).output
 
-    bc4 = top.ReshapeOp(T([vh, N, C, 1]), bc, shape=[vh, N, C, 1], loc=loc(f"{p}bc4"), ip=ip).output
-    k_beta = top.MulOp(T([vh, N, C, d]), [kc, bc4], loc=loc(f"{p}kb"), ip=ip).output
-    v_beta = top.MulOp(T([vh, N, C, d]), [vc, bc4], loc=loc(f"{p}vb"), ip=ip).output
+    bc_e = top.ReshapeOp(T([B, C, 1]), bc, shape=[B, C, 1], loc=loc(f"{p}bc4"), ip=ip).output
+    k_beta = top.MulOp(T([B, C, d]), [kc, bc_e], loc=loc(f"{p}kb"), ip=ip).output
+    v_beta = top.MulOp(T([B, C, d]), [vc, bc_e], loc=loc(f"{p}vb"), ip=ip).output
 
-    gi = top.ReshapeOp(T([vh, N, C, 1]), gcum, shape=[vh, N, C, 1], loc=loc(f"{p}gi"), ip=ip).output
-    gj = top.ReshapeOp(T([vh, N, 1, C]), gcum, shape=[vh, N, 1, C], loc=loc(f"{p}gj"), ip=ip).output
-    gdiff = top.SubOp(T([vh, N, C, C]), [gi, gj], loc=loc(f"{p}gdiff"), ip=ip).output
-    gdiff_inc = top.MulOp(T([vh, N, C, C]), [gdiff, w_tril_inc], loc=loc(f"{p}gd_inc"), ip=ip).output
-    exp_inc = top.ExpOp(T([vh, N, C, C]), gdiff_inc, loc=loc(f"{p}exp_inc"), ip=ip).output
-    dec_inc = top.MulOp(T([vh, N, C, C]), [exp_inc, w_tril_inc], loc=loc(f"{p}dec_inc"), ip=ip).output
+    gi = top.ReshapeOp(T([B, C, 1]), gcum_2d, shape=[B, C, 1], loc=loc(f"{p}gi"), ip=ip).output
+    gj = top.ReshapeOp(T([B, 1, C]), gcum_2d, shape=[B, 1, C], loc=loc(f"{p}gj"), ip=ip).output
+    w_tril_inc_s = top.ReshapeOp(T([1, C, C]), w_tril_inc, shape=[1, C, C], loc=loc(f"{p}wtis"), ip=ip).output
+    w_eye_s = top.ReshapeOp(T([1, C, C]), w_eye, shape=[1, C, C], loc=loc(f"{p}weys"), ip=ip).output
 
-    kk = top.MatMulOp(T([vh, N, C, C]), k_beta, kc, m.none_op, right_transpose=True, loc=loc(f"{p}kk"), ip=ip).output
-    kk_exp = top.MulOp(T([vh, N, C, C]), [kk, exp_inc], loc=loc(f"{p}kkd"), ip=ip).output
+    gdiff = top.SubOp(T([B, C, C]), [gi, gj], loc=loc(f"{p}gdiff"), ip=ip).output
+    gdiff_inc = top.MulOp(T([B, C, C]), [gdiff, w_tril_inc_s], loc=loc(f"{p}gd_inc"), ip=ip).output
+    exp_inc = top.ExpOp(T([B, C, C]), gdiff_inc, loc=loc(f"{p}exp_inc"), ip=ip).output
+    dec_inc = top.MulOp(T([B, C, C]), [exp_inc, w_tril_inc_s], loc=loc(f"{p}dec_inc"), ip=ip).output
 
-    # Block-recursive triangular inversion of (I + strict_tril(kk_exp)) in O(log2(C)) steps:
-    # D_1 = I - L_0 (exact 2x2 block inverse), D_{s+1} = D_s - (D_s @ L_s) @ D_s for s=1..log2(C)-1.
+    kk = top.MatMulOp(T([B, C, C]), k_beta, kc, m.none_op, right_transpose=True, loc=loc(f"{p}kk"), ip=ip).output
+    kk_exp = top.MulOp(T([B, C, C]), [kk, exp_inc], loc=loc(f"{p}kkd"), ip=ip).output
+    qk = top.MatMulOp(T([B, C, C]), qc, kc, m.none_op, right_transpose=True, loc=loc(f"{p}qk"), ip=ip).output
+    attn_intra = top.MulOp(T([B, C, C]), [qk, dec_inc], loc=loc(f"{p}aint"), ip=ip).output
+
     n_steps = int(math.log2(C))
-    m0 = _sl(m, top, loc, [1, 1, C, C], w_bm, [0, 0, 0, 0], [1, 1, C, C], f"{p}bm0")
-    l0 = top.MulOp(T([vh, N, C, C]), [kk_exp, m0], loc=loc(f"{p}L0"), ip=ip).output
-    A = top.SubOp(T([vh, N, C, C]), [w_eye, l0], loc=loc(f"{p}D1"), ip=ip).output
-    for s in range(1, n_steps):
-        ms = _sl(m, top, loc, [1, 1, C, C], w_bm, [s, 0, 0, 0], [s + 1, 1, C, C], f"{p}bm{s}")
-        ls = top.MulOp(T([vh, N, C, C]), [kk_exp, ms], loc=loc(f"{p}L{s}"), ip=ip).output
-        al = top.MatMulOp(T([vh, N, C, C]), A, ls, m.none_op, loc=loc(f"{p}AL{s}"), ip=ip).output
-        ala = top.MatMulOp(T([vh, N, C, C]), al, A, m.none_op, loc=loc(f"{p}ALA{s}"), ip=ip).output
-        A = top.SubOp(T([vh, N, C, C]), [A, ala], loc=loc(f"{p}D{s+1}"), ip=ip).output
+    m0 = top.ReshapeOp(T([1, C, C]), _sl(m, top, loc, [1, 1, C, C], w_bm, [0, 0, 0, 0], [1, 1, C, C], f"{p}bm0"), shape=[1, C, C], loc=loc(f"{p}bm0r"), ip=ip).output
+    l0 = top.MulOp(T([B, C, C]), [kk_exp, m0], loc=loc(f"{p}L0"), ip=ip).output
+    A = top.SubOp(T([B, C, C]), [w_eye_s, l0], loc=loc(f"{p}D1"), ip=ip).output
+    stop_step = (n_steps - 1) if schur_apply_last else n_steps
+    for s in range(1, stop_step):
+        ms = top.ReshapeOp(T([1, C, C]), _sl(m, top, loc, [1, 1, C, C], w_bm, [s, 0, 0, 0], [s + 1, 1, C, C], f"{p}bm{s}"), shape=[1, C, C], loc=loc(f"{p}bm{s}r"), ip=ip).output
+        ls = top.MulOp(T([B, C, C]), [kk_exp, ms], loc=loc(f"{p}L{s}"), ip=ip).output
+        al = top.MatMulOp(T([B, C, C]), A, ls, m.none_op, loc=loc(f"{p}AL{s}"), ip=ip).output
+        ala = top.MatMulOp(T([B, C, C]), al, A, m.none_op, loc=loc(f"{p}ALA{s}"), ip=ip).output
+        A = top.SubOp(T([B, C, C]), [A, ala], loc=loc(f"{p}D{s+1}"), ip=ip).output
 
-    exp_g = top.ExpOp(T([vh, N, C, 1]), gi, loc=loc(f"{p}expg"), ip=ip).output
-    u = top.MatMulOp(T([vh, N, C, d]), A, v_beta, m.none_op, loc=loc(f"{p}u"), ip=ip).output
-    kbg = top.MulOp(T([vh, N, C, d]), [k_beta, exp_g], loc=loc(f"{p}kbg"), ip=ip).output
-    w = top.MatMulOp(T([vh, N, C, d]), A, kbg, m.none_op, loc=loc(f"{p}w"), ip=ip).output
+    exp_g = top.ExpOp(T([B, C, 1]), gi, loc=loc(f"{p}expg"), ip=ip).output
+    kbg = top.MulOp(T([B, C, d]), [k_beta, exp_g], loc=loc(f"{p}kbg"), ip=ip).output
+    X = top.ConcatOp(T([B, C, 2 * d]), [v_beta, kbg], axis=2, loc=loc(f"{p}X"), ip=ip).output
+    if schur_apply_last:
+        H = C // 2
+        B0 = _sl(m, top, loc, [B, H, H], A, [0, 0, 0], [B, H, H], f"{p}B0")
+        B1 = _sl(m, top, loc, [B, H, H], A, [0, H, H], [B, C, C], f"{p}B1")
+        Cb = _sl(m, top, loc, [B, H, H], kk_exp, [0, H, 0], [B, C, H], f"{p}Cb")
+        X0 = _sl(m, top, loc, [B, H, 2 * d], X, [0, 0, 0], [B, H, 2 * d], f"{p}X0")
+        X1 = _sl(m, top, loc, [B, H, 2 * d], X, [0, H, 0], [B, C, 2 * d], f"{p}X1")
+        Y0 = top.MatMulOp(T([B, H, 2 * d]), B0, X0, m.none_op, loc=loc(f"{p}Y0"), ip=ip).output
+        CY0 = top.MatMulOp(T([B, H, 2 * d]), Cb, Y0, m.none_op, loc=loc(f"{p}CY0"), ip=ip).output
+        X1m = top.SubOp(T([B, H, 2 * d]), [X1, CY0], loc=loc(f"{p}X1m"), ip=ip).output
+        Y1 = top.MatMulOp(T([B, H, 2 * d]), B1, X1m, m.none_op, loc=loc(f"{p}Y1"), ip=ip).output
+        uw = top.ConcatOp(T([B, C, 2 * d]), [Y0, Y1], axis=1, loc=loc(f"{p}uw"), ip=ip).output
+    else:
+        uw = top.MatMulOp(T([B, C, 2 * d]), A, X, m.none_op, loc=loc(f"{p}uw"), ip=ip).output
+    u = _sl(m, top, loc, [B, C, d], uw, [0, 0, 0], [B, C, d], f"{p}u")
+    w = _sl(m, top, loc, [B, C, d], uw, [0, 0, d], [B, C, 2 * d], f"{p}w")
 
-    qk = top.MatMulOp(T([vh, N, C, C]), qc, kc, m.none_op, right_transpose=True, loc=loc(f"{p}qk"), ip=ip).output
-    attn_intra = top.MulOp(T([vh, N, C, C]), [qk, dec_inc], loc=loc(f"{p}aint"), ip=ip).output
+    q_exp = top.MulOp(T([B, C, d]), [qc, exp_g], loc=loc(f"{p}qexp"), ip=ip).output
+    g_last = _sl(m, top, loc, [B, 1, 1], gi, [0, C - 1, 0], [B, C, 1], f"{p}glast")
+    g_last_exp = top.ExpOp(T([B, 1, 1]), g_last, loc=loc(f"{p}glexp"), ip=ip).output
+    k_dec_s = top.ExpOp(T([B, C, 1]), top.SubOp(T([B, C, 1]), [g_last, gi], loc=loc(f"{p}glsub"), ip=ip).output, loc=loc(f"{p}kds"), ip=ip).output
+    k_dec = top.MulOp(T([B, C, d]), [kc, k_dec_s], loc=loc(f"{p}kdec"), ip=ip).output
+    k_dec_t = top.PermuteOp(T([B, d, C]), k_dec, order=[0, 2, 1], loc=loc(f"{p}kdect"), ip=ip).output
 
-    q_exp = top.MulOp(T([vh, N, C, d]), [qc, exp_g], loc=loc(f"{p}qexp"), ip=ip).output
-    g_last = _sl(m, top, loc, [vh, N, 1, 1], gi, [0, 0, C - 1, 0], [vh, N, C, 1], f"{p}glast")
-    g_last_exp = top.ExpOp(T([vh, N, 1, 1]), g_last, loc=loc(f"{p}glexp"), ip=ip).output
-    k_dec_s = top.ExpOp(T([vh, N, C, 1]), top.SubOp(T([vh, N, C, 1]), [g_last, gi], loc=loc(f"{p}glsub"), ip=ip).output, loc=loc(f"{p}kds"), ip=ip).output
-    k_dec = top.MulOp(T([vh, N, C, d]), [kc, k_dec_s], loc=loc(f"{p}kdec"), ip=ip).output
-    k_dec_t = top.PermuteOp(T([vh, N, d, C]), k_dec, order=[0, 1, 3, 2], loc=loc(f"{p}kdect"), ip=ip).output
+    u4 = top.ReshapeOp(T([N, vh, C, d]), u, shape=[N, vh, C, d], loc=loc(f"{p}u4"), ip=ip).output
+    w4 = top.ReshapeOp(T([N, vh, C, d]), w, shape=[N, vh, C, d], loc=loc(f"{p}w4"), ip=ip).output
+    qe4 = top.ReshapeOp(T([N, vh, C, d]), q_exp, shape=[N, vh, C, d], loc=loc(f"{p}qe4"), ip=ip).output
+    ai4 = top.ReshapeOp(T([N, vh, C, C]), attn_intra, shape=[N, vh, C, C], loc=loc(f"{p}ai4"), ip=ip).output
+    kdt4 = top.ReshapeOp(T([N, vh, d, C]), k_dec_t, shape=[N, vh, d, C], loc=loc(f"{p}kdect4"), ip=ip).output
+    gl4 = top.ReshapeOp(T([N, vh, 1, 1]), g_last_exp, shape=[N, vh, 1, 1], loc=loc(f"{p}gl4"), ip=ip).output
 
-    S = top.ReshapeOp(T([vh, d, d]), rec0, shape=[vh, d, d], loc=loc(f"{p}S0"), ip=ip).output
+    # Materialize 3D S so canonicalizer cannot fold rec0 back to 4D [1, vh, d, d]
+    S = top.MulConstOp(T([vh, d, d]), top.ReshapeOp(T([vh, d, d]), rec0, shape=[vh, d, d], loc=loc(f"{p}S0"), ip=ip).output, const_val=1.0, loc=loc(f"{p}S0m"), ip=ip).output
     out_chunks = []
     for c in range(N):
-        u_c = top.ReshapeOp(T([vh, C, d]), _sl(m, top, loc, [vh, 1, C, d], u, [0, c, 0, 0], [vh, c + 1, C, d], f"{p}us{c}"), shape=[vh, C, d], loc=loc(f"{p}ur{c}"), ip=ip).output
-        w_c = top.ReshapeOp(T([vh, C, d]), _sl(m, top, loc, [vh, 1, C, d], w, [0, c, 0, 0], [vh, c + 1, C, d], f"{p}ws{c}"), shape=[vh, C, d], loc=loc(f"{p}wr{c}"), ip=ip).output
-        qe_c = top.ReshapeOp(T([vh, C, d]), _sl(m, top, loc, [vh, 1, C, d], q_exp, [0, c, 0, 0], [vh, c + 1, C, d], f"{p}qs{c}"), shape=[vh, C, d], loc=loc(f"{p}qr{c}"), ip=ip).output
-        ai_c = top.ReshapeOp(T([vh, C, C]), _sl(m, top, loc, [vh, 1, C, C], attn_intra, [0, c, 0, 0], [vh, c + 1, C, C], f"{p}as{c}"), shape=[vh, C, C], loc=loc(f"{p}ar{c}"), ip=ip).output
-        kdt_c = top.ReshapeOp(T([vh, d, C]), _sl(m, top, loc, [vh, 1, d, C], k_dec_t, [0, c, 0, 0], [vh, c + 1, d, C], f"{p}ks{c}"), shape=[vh, d, C], loc=loc(f"{p}kr{c}"), ip=ip).output
-        gl_c = top.ReshapeOp(T([vh, 1, 1]), _sl(m, top, loc, [vh, 1, 1, 1], g_last_exp, [0, c, 0, 0], [vh, c + 1, 1, 1], f"{p}gs{c}"), shape=[vh, 1, 1], loc=loc(f"{p}gr{c}"), ip=ip).output
+        u_c = top.ReshapeOp(T([vh, C, d]), _sl(m, top, loc, [1, vh, C, d], u4, [c, 0, 0, 0], [c + 1, vh, C, d], f"{p}us{c}"), shape=[vh, C, d], loc=loc(f"{p}ur{c}"), ip=ip).output
+        w_c = top.ReshapeOp(T([vh, C, d]), _sl(m, top, loc, [1, vh, C, d], w4, [c, 0, 0, 0], [c + 1, vh, C, d], f"{p}ws{c}"), shape=[vh, C, d], loc=loc(f"{p}wr{c}"), ip=ip).output
+        qe_c = top.ReshapeOp(T([vh, C, d]), _sl(m, top, loc, [1, vh, C, d], qe4, [c, 0, 0, 0], [c + 1, vh, C, d], f"{p}qs{c}"), shape=[vh, C, d], loc=loc(f"{p}qr{c}"), ip=ip).output
+        ai_c = top.ReshapeOp(T([vh, C, C]), _sl(m, top, loc, [1, vh, C, C], ai4, [c, 0, 0, 0], [c + 1, vh, C, C], f"{p}as{c}"), shape=[vh, C, C], loc=loc(f"{p}ar{c}"), ip=ip).output
+        kdt_c = top.ReshapeOp(T([vh, d, C]), _sl(m, top, loc, [1, vh, d, C], kdt4, [c, 0, 0, 0], [c + 1, vh, d, C], f"{p}ks{c}"), shape=[vh, d, C], loc=loc(f"{p}kr{c}"), ip=ip).output
+        gl_c = top.ReshapeOp(T([vh, 1, 1]), _sl(m, top, loc, [1, vh, 1, 1], gl4, [c, 0, 0, 0], [c + 1, vh, 1, 1], f"{p}gs{c}"), shape=[vh, 1, 1], loc=loc(f"{p}gr{c}"), ip=ip).output
 
-        ws = top.MatMulOp(T([vh, C, d]), w_c, S, m.none_op, loc=loc(f"{p}wS{c}"), ip=ip).output
+        wq_c = top.ConcatOp(T([vh, 2 * C, d]), [w_c, qe_c], axis=1, loc=loc(f"{p}wqc{c}"), ip=ip).output
+        wqS = top.MatMulOp(T([vh, 2 * C, d]), wq_c, S, m.none_op, loc=loc(f"{p}wqS{c}"), ip=ip).output
+        ws = _sl(m, top, loc, [vh, C, d], wqS, [0, 0, 0], [vh, C, d], f"{p}wS{c}")
+        o_inter = _sl(m, top, loc, [vh, C, d], wqS, [0, C, 0], [vh, 2 * C, d], f"{p}oi{c}")
         v_new = top.SubOp(T([vh, C, d]), [u_c, ws], loc=loc(f"{p}vn{c}"), ip=ip).output
-        o_inter = top.MatMulOp(T([vh, C, d]), qe_c, S, m.none_op, loc=loc(f"{p}oi{c}"), ip=ip).output
         o_intra = top.MatMulOp(T([vh, C, d]), ai_c, v_new, m.none_op, loc=loc(f"{p}oa{c}"), ip=ip).output
         o_c = top.AddOp(T([vh, C, d]), [o_inter, o_intra], loc=loc(f"{p}oc{c}"), ip=ip).output
-        out_chunks.append(top.ReshapeOp(T([vh, 1, C, d]), o_c, shape=[vh, 1, C, d], loc=loc(f"{p}or{c}"), ip=ip).output)
+        out_chunks.append(top.ReshapeOp(T([1, vh, C, d]), o_c, shape=[1, vh, C, d], loc=loc(f"{p}or{c}"), ip=ip).output)
 
-        S_dec = top.MulOp(T([vh, d, d]), [S, gl_c], loc=loc(f"{p}Sd{c}"), ip=ip).output
         kv_upd = top.MatMulOp(T([vh, d, d]), kdt_c, v_new, m.none_op, loc=loc(f"{p}kvu{c}"), ip=ip).output
+        S_dec = top.MulOp(T([vh, d, d]), [S, gl_c], loc=loc(f"{p}Sd{c}"), ip=ip).output
         sn_name = f"{p}Sn_last" if c == N - 1 else f"{p}Sn{c}"
         S = top.AddOp(T([vh, d, d]), [S_dec, kv_upd], loc=loc(sn_name), ip=ip).output
 
-    out_4d = out_chunks[0] if N == 1 else top.ConcatOp(T([vh, N, C, d]), out_chunks, axis=1, loc=loc(f"{p}ocat"), ip=ip).output
-    out_p = top.PermuteOp(T([N, C, vh, d]), out_4d, order=[1, 2, 0, 3], loc=loc(f"{p}op"), ip=ip).output
-    out_r = top.ReshapeOp(T([1, L, vh, d]), out_p, shape=[1, L, vh, d], loc=loc(f"{p}or_out"), ip=ip).output
-    out_final = top.MulConstOp(T([1, L, vh, d]), out_r, const_val=1.0, loc=loc(f"{p}out"), ip=ip).output
+    if N == 1:
+        out_r = top.PermuteOp(T([1, L, vh, d]), out_chunks[0], order=[0, 2, 1, 3], loc=loc(f"{p}or_out"), ip=ip).output
+    else:
+        out_4d = top.ConcatOp(T([N, vh, C, d]), out_chunks, axis=0, loc=loc(f"{p}ocat"), ip=ip).output
+        out_p = top.PermuteOp(T([N, C, vh, d]), out_4d, order=[0, 2, 1, 3], loc=loc(f"{p}op"), ip=ip).output
+        out_r = top.ReshapeOp(T([1, L, vh, d]), out_p, shape=[1, L, vh, d], loc=loc(f"{p}or_out"), ip=ip).output
     S_out = top.ReshapeOp(T([1, vh, d, d]), S, shape=[1, vh, d, d], loc=loc(f"{p}Sout"), ip=ip).output
-    return out_final, S_out
+    return out_r, S_out
 
 
 def emit_rope_explicit_L(m, tag, x, cos, sin, L, heads, rot_dim):
@@ -559,7 +598,9 @@ def emit_lin_pre_L(m, lid, in0, in_conv, cfg, L, ple_emb=None, ple_hist=None):
     a = top.MatMulOp(T([1, L, vh]), mixed, m.create_weight_op(f"{p}in_proj_a_t.weight", [vh, hidden]), m.create_weight_op(f"{p}in_proj_a.bias", [1, 1, vh]), right_transpose=True, loc=loc(f"{p}in_proj_a"), ip=ip).output
     b = top.MatMulOp(T([1, L, vh]), mixed, m.create_weight_op(f"{p}in_proj_b_t.weight", [vh, hidden]), m.none_op, right_transpose=True, loc=loc(f"{p}in_proj_b"), ip=ip).output
 
-    prev3 = _sl(m, top, loc, [1, ck - 1, cdim], in_conv, [0, 1, 0], [1, ck, cdim], f"{p}prev3")
+    # Materialize prev3 (48 KB) into neuron memory so Concat(prev3, qkv) lowers to zero-copy only_merge=true
+    # (eliminates 33.6 MB S2S copy at L=2048; -0.785 ms/layer = -23.6 ms/2K verified on 10160).
+    prev3 = top.MulConstOp(T([1, ck - 1, cdim]), _sl(m, top, loc, [1, ck - 1, cdim], in_conv, [0, 1, 0], [1, ck, cdim], f"{p}prev3"), const_val=1.0, loc=loc(f"{p}prev3_m"), ip=ip).output
     cseq = top.ConcatOp(T([1, L + ck - 1, cdim]), [prev3, qkv], axis=1, loc=loc(f"{p}cseq"), ip=ip).output
     conv_out = _sl(m, top, loc, [1, ck, cdim], cseq, [0, L - 1, 0], [1, L + ck - 1, cdim], f"{p}conv_out")
     acc = None
@@ -892,12 +933,104 @@ def _render_pf_expert_mlp_mlir(M: int, hidden: int, inter: int, lanes: int, targ
     )
 
 
+def _render_pf_expert_mlp_packed_mlir(M: int, hidden: int, inter: int, lanes: int, target: str,
+                                      net_name: str, count: int = 1) -> str:
+    """Render 4-core static IO_TAG pre-interleaved packed `tpu.A16MatMul` expert MLP MLIR (1x, 2x, or 4x).
+
+    Uses 18 IOs for count=4 (<= 26 CV84X6 IO_TAG limit):
+      inputs: x_all [count, M, hidden] bf16, plus for k=0..count-1:
+              gw_k [inter, hidden/2] ui8, uw_k [inter, hidden/2] ui8,
+              dw_k [hidden, inter/2] ui8, s_gud_k [3, 16384] bf16 (pre-interleaved (zp=8.0, scale))
+      output: y_all [count, M, hidden] bf16 (or down [1, M, hidden] bf16 for count=1)
+    Zero BModel weights (`weight_file = ""`), zero on-TPU scale permute/concat overhead.
+    """
+    gh = hidden // 128
+    gi = inter // 128
+    il = inter // lanes
+    hl = hidden // lanes
+    assert hidden % 128 == 0 and inter % 128 == 0 and inter % lanes == 0 and hidden % lanes == 0
+    s_gu_elems = lanes * il * (2 * gh)
+    s_dn_elems = lanes * hl * (2 * gi)
+    assert s_gu_elems == s_dn_elems, f"packed s_gud expects s_gu_elems ({s_gu_elems}) == s_dn_elems ({s_dn_elems})"
+
+    in_names = ["x_all"]
+    sig_args = [f"%arg0: tensor<{count}x{M}x{hidden}xbf16>"]
+    body = [
+        '    %none = "top.None"() : () -> none',
+        f'    %x_all = "top.Input"(%arg0) : (tensor<{count}x{M}x{hidden}xbf16>) -> tensor<{count}x{M}x{hidden}xbf16> loc("x_all")',
+    ]
+    y_vals = []
+    arg_i = 1
+    for k in range(count):
+        sfx = "" if count == 1 else str(k)
+        names = [f"gw{sfx}", f"uw{sfx}", f"dw{sfx}", f"s_gud{sfx}"]
+        types = [
+            f"tensor<{inter}x{hidden // 2}xui8>",
+            f"tensor<{inter}x{hidden // 2}xui8>",
+            f"tensor<{hidden}x{inter // 2}xui8>",
+            f"tensor<3x{s_gu_elems}xbf16>",
+        ]
+        in_names.extend(names)
+        for nm, tp in zip(names, types):
+            sig_args.append(f"%arg{arg_i}: {tp}")
+            body.append(f'    %{nm} = "top.Input"(%arg{arg_i}) : ({tp}) -> {tp} loc("{nm}")')
+            arg_i += 1
+        if count == 1:
+            x_k = "%x_all"
+        else:
+            body.append(f'    %x{k} = "tpu.Slice"(%x_all, %none, %none, %none, %none) {{axes = [], ends = [{k + 1}, {M}, {hidden}], hasparamConvert_axes = [], offset = [{k}, 0, 0], steps = [1, 1, 1]}} : (tensor<{count}x{M}x{hidden}xbf16>, none, none, none, none) -> tensor<1x{M}x{hidden}xbf16> loc("x{k}_sl")')
+            x_k = f"%x{k}"
+        body.append(f'    %gs_sl{k} = "tpu.Slice"(%s_gud{sfx}, %none, %none, %none, %none) {{axes = [], ends = [1, {s_gu_elems}], hasparamConvert_axes = [], offset = [0, 0], steps = [1, 1]}} : (tensor<3x{s_gu_elems}xbf16>, none, none, none, none) -> tensor<1x{s_gu_elems}xbf16> loc("gs_sl{k}")')
+        body.append(f'    %gs{k} = "tpu.Reshape"(%gs_sl{k}) {{shape = [{lanes}, {il}, {2 * gh}]}} : (tensor<1x{s_gu_elems}xbf16>) -> tensor<{lanes}x{il}x{2 * gh}xbf16> loc("gs{k}")')
+        body.append(f'    %us_sl{k} = "tpu.Slice"(%s_gud{sfx}, %none, %none, %none, %none) {{axes = [], ends = [2, {s_gu_elems}], hasparamConvert_axes = [], offset = [1, 0], steps = [1, 1]}} : (tensor<3x{s_gu_elems}xbf16>, none, none, none, none) -> tensor<1x{s_gu_elems}xbf16> loc("us_sl{k}")')
+        body.append(f'    %us{k} = "tpu.Reshape"(%us_sl{k}) {{shape = [{lanes}, {il}, {2 * gh}]}} : (tensor<1x{s_gu_elems}xbf16>) -> tensor<{lanes}x{il}x{2 * gh}xbf16> loc("us{k}")')
+        body.append(f'    %ds_sl{k} = "tpu.Slice"(%s_gud{sfx}, %none, %none, %none, %none) {{axes = [], ends = [3, {s_gu_elems}], hasparamConvert_axes = [], offset = [2, 0], steps = [1, 1]}} : (tensor<3x{s_gu_elems}xbf16>, none, none, none, none) -> tensor<1x{s_gu_elems}xbf16> loc("ds_sl{k}")')
+        body.append(f'    %ds{k} = "tpu.Reshape"(%ds_sl{k}) {{shape = [{lanes}, {hl}, {2 * gi}]}} : (tensor<1x{s_gu_elems}xbf16>) -> tensor<{lanes}x{hl}x{2 * gi}xbf16> loc("ds{k}")')
+        body.append(f'    %g{k} = "tpu.A16MatMul"({x_k}, %gw{sfx}, %gs{k}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("gate{k}")')
+        body.append(f'    %u{k} = "tpu.A16MatMul"({x_k}, %uw{sfx}, %us{k}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("up{k}")')
+        body.append(f'    %s{k} = "tpu.Active"(%g{k}) {{mode = #tpu<active_mode SILU>}} : (tensor<1x{M}x{inter}xbf16>) -> tensor<1x{M}x{inter}xbf16> loc("silu{k}")')
+        body.append(f'    %h{k} = "tpu.Mul"(%s{k}, %u{k}) {{do_relu = false, is_scalar = false, multiplier = 1 : si32, quant_mode = #tpu<rq_mode MultiplierShift>, relu_limit = -1.000000e+00 : f64, rshift = 0 : si32}} : (tensor<1x{M}x{inter}xbf16>, tensor<1x{M}x{inter}xbf16>) -> tensor<1x{M}x{inter}xbf16> loc("mul{k}")')
+        body.append(f'    %y{k} = "tpu.A16MatMul"(%h{k}, %dw{sfx}, %ds{k}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{inter}xbf16>, tensor<{hidden}x{inter // 2}xui8>, tensor<{lanes}x{hl}x{2 * gi}xbf16>, none, none) -> tensor<1x{M}x{hidden}xbf16> loc("down{k}")')
+        y_vals.append(f"%y{k}")
+
+    if count == 1:
+        ret_val, ret_ty, out_attr = "%y0", f"tensor<1x{M}x{hidden}xbf16>", '"down"'
+    else:
+        y_types = ", ".join([f"tensor<1x{M}x{hidden}xbf16>"] * count)
+        body.append(f'    %y_all = "tpu.Concat"({", ".join(y_vals)}) {{axis = 0 : si32, do_relu = false, only_merge = false, relu_limit = -1.000000e+00 : f64}} : ({y_types}) -> tensor<{count}x{M}x{hidden}xbf16> loc("y_all")')
+        ret_val, ret_ty, out_attr = "%y_all", f"tensor<{count}x{M}x{hidden}xbf16>", '"y_all"'
+    in_attr = ", ".join(f'"{n}"' for n in in_names)
+    body_str = "\n".join(body)
+    return (
+        f'#loc = loc(unknown)\n'
+        f'module @{net_name} attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
+        f'module.asymmetric = false, module.chip = "{target}", module.cores = 4 : i64, '
+        f'module.devices = 1 : i64, module.high_precision = false, '
+        f'module.inputs = [{in_attr}], module.mode = "W4BF16", '
+        f'module.outputs = [{out_attr}], module.platform = "LLM", '
+        f'module.q_group_size = 128 : i64, module.q_symmetric = true, '
+        f'module.state = "TPU_REORDERED", module.weight_file = ""}} {{\n'
+        f'  func.func @main({", ".join(sig_args)}) -> {ret_ty} {{\n'
+        f'{body_str}\n'
+        f'    return {ret_val} : {ret_ty}\n'
+        f'  }}\n'
+        f'}}\n'
+    )
+
+
 def build_pf_expert_mlp(ckpt: Path, out_dir: Path, *, count: int = 1, lens=None,
-                        chip="cv84x6", only_mlir=False):
-    """Build weight-free 4-core static IO_TAG `qwen4_pf_expert_mlp` (count=1) or `_2x` (count=2)."""
+                        packed_scales: bool = False, chip="cv84x6", only_mlir=False):
+    """Build weight-free 4-core static IO_TAG `qwen4_pf_expert_mlp` (count=1, 2, or 4)."""
+    if count == 4:
+        packed_scales = True
     net_name = "qwen4_pf_expert_mlp" if count == 1 else f"qwen4_pf_expert_mlp_{count}x"
     if lens is None:
-        lens = DEFAULT_EXPERT_MLP_LENS if count == 1 else DEFAULT_EXPERT_MLP_2X_LENS
+        if count == 1:
+            lens = DEFAULT_EXPERT_MLP_LENS
+        elif count == 2:
+            lens = DEFAULT_EXPERT_MLP_2X_LENS
+        else:
+            lens = DEFAULT_EXPERT_MLP_4X_LENS
     final_bm = out_dir / f"{net_name}.bmodel"
     if not only_mlir and final_bm.exists():
         return final_bm
@@ -914,9 +1047,12 @@ def build_pf_expert_mlp(ckpt: Path, out_dir: Path, *, count: int = 1, lens=None,
     for M in lens:
         sub = edir / f"m{M}"
         sub.mkdir(exist_ok=True)
-        np.savez(sub / "zp.npz", zp_gu=zp_gu, zp_dn=zp_dn)
         mp = sub / f"{net_name}.mlir"
-        mp.write_text(_render_pf_expert_mlp_mlir(M, hidden, inter, lanes, target, net_name, count=count))
+        if packed_scales:
+            mp.write_text(_render_pf_expert_mlp_packed_mlir(M, hidden, inter, lanes, target, net_name, count=count))
+        else:
+            np.savez(sub / "zp.npz", zp_gu=zp_gu, zp_dn=zp_dn)
+            mp.write_text(_render_pf_expert_mlp_mlir(M, hidden, inter, lanes, target, net_name, count=count))
         mlirs.append(mp)
         if not only_mlir:
             tpu_final = sub / f"{net_name}_final.mlir"
@@ -937,6 +1073,132 @@ def build_pf_expert_mlp(ckpt: Path, out_dir: Path, *, count: int = 1, lens=None,
             bmodels.append(str(bm))
             for npz in sub.glob("*.npz"):
                 npz.unlink(missing_ok=True)
+    if only_mlir:
+        return mlirs
+    subprocess.run(["model_tool", "--combine", *bmodels, "-o", str(final_bm)], check=True)
+    return final_bm
+
+
+def _compile_tpu_io_tag_bmodel(mlir_path: Path, bm_path: Path, cwd: Path, use_lg: bool = False):
+    final_mlir = cwd / f"{mlir_path.stem}_final.mlir"
+    cmd = [
+        "tpuc-opt", str(mlir_path.resolve()),
+        "--mlir-disable-threading", "--dev-parallel", "--subnet-divide=dynamic=False",
+        "--op-reorder", "--topo-sort",
+    ]
+    if use_lg:
+        cmd.append("--layer-group=opt=2 group_by_cores=auto compress_mode=none debugger=0")
+    cmd += ["--affine-opt", "--core-parallel", "--address-assign", "-o", str(final_mlir.resolve())]
+    subprocess.run(cmd, cwd=cwd, check=True)
+    subprocess.run([
+        "tpuc-opt", str(final_mlir.resolve()),
+        f"--codegen=model_file={bm_path.resolve()} embed_debug_info=False model_version=latest bmodel_only=False gdma_check=False rvti=False",
+        "-o", "/dev/null",
+    ], cwd=cwd, check=True)
+
+
+def build_pf_row_gather(ckpt: Path, out_dir: Path, lens=DEFAULT_PF_ROW_GATHER_LENS,
+                        src_rows: int = 2048, chip="cv84x6", only_mlir=False):
+    """Build weight-free 4-core static IO_TAG `qwen4_pf_row_gather.bmodel` for MoE token gather.
+
+    Gathers `R` rows (R in lens) from `src [src_rows, hidden] bf16` by `idx [R] si32` directly on TPU.
+    """
+    final_bm = out_dir / "qwen4_pf_row_gather.bmodel"
+    if not only_mlir and final_bm.exists():
+        return final_bm
+    tc = json.loads((ckpt / "config.json").read_text())["text_config"]
+    hidden = tc["hidden_size"]
+    target = resolve_chip(chip)
+    gdir = out_dir / "pf_row_gather"
+    gdir.mkdir(parents=True, exist_ok=True)
+    bmodels, mlirs = [], []
+    for R in lens:
+        sub = gdir / f"r{R}"
+        sub.mkdir(exist_ok=True)
+        mp = sub / "qwen4_pf_row_gather.mlir"
+        mp.write_text(
+            f'#loc = loc(unknown)\n'
+            f'module @qwen4_pf_row_gather attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
+            f'module.asymmetric = false, module.chip = "{target}", module.cores = 4 : i64, '
+            f'module.devices = 1 : i64, module.high_precision = false, '
+            f'module.inputs = ["src", "idx"], module.mode = "BF16", '
+            f'module.outputs = ["dst"], module.platform = "LLM", '
+            f'module.q_group_size = 0 : i64, module.q_symmetric = false, '
+            f'module.state = "TPU_REORDERED", module.weight_file = ""}} {{\n'
+            f'  func.func @main(%arg0: tensor<{src_rows}x{hidden}xbf16>, %arg1: tensor<{R}xsi32>) -> tensor<{R}x{hidden}xbf16> {{\n'
+            f'    %none = "top.None"() : () -> none\n'
+            f'    %src = "top.Input"(%arg0) : (tensor<{src_rows}x{hidden}xbf16>) -> tensor<{src_rows}x{hidden}xbf16> loc("src")\n'
+            f'    %idx = "top.Input"(%arg1) : (tensor<{R}xsi32>) -> tensor<{R}xsi32> loc("idx")\n'
+            f'    %dst = "tpu.Gather"(%src, %idx, %none) {{axis = 0 : si32, if_neg_index = false}} : '
+            f'(tensor<{src_rows}x{hidden}xbf16>, tensor<{R}xsi32>, none) -> tensor<{R}x{hidden}xbf16> loc("dst")\n'
+            f'    return %dst : tensor<{R}x{hidden}xbf16>\n'
+            f'  }}\n'
+            f'}}\n'
+        )
+        mlirs.append(mp)
+        if not only_mlir:
+            bm = sub / "qwen4_pf_row_gather.bmodel"
+            _compile_tpu_io_tag_bmodel(mp, bm, sub, use_lg=False)
+            bmodels.append(str(bm))
+    if only_mlir:
+        return mlirs
+    subprocess.run(["model_tool", "--combine", *bmodels, "-o", str(final_bm)], check=True)
+    return final_bm
+
+
+def build_qsa_kv_gather(ckpt: Path, out_dir: Path,
+                        arch_groups=DEFAULT_QSA_KV_GATHER_ARCH_GROUPS,
+                        counts=DEFAULT_QSA_KV_GATHER_COUNTS,
+                        chip="cv84x6", only_mlir=False):
+    """Build weight-free 4-core static IO_TAG `qwen4_qsa_kv_gather.bmodel` for QSA KV block gather.
+
+    Each 4-token KV block is `[4, 2, 256] bf16 = 2048 bf16` (4 KiB).
+    Multi-stage over `(G_arch, N)` (`G_arch in (2048..32768)`, `N in (513, 576)`) so lazily-grown
+    ION KV archives pass BMRuntime exact buffer-size checks at 8K/16K/32K/64K/128K without allocating
+    full 2.50 GiB upfront.
+    """
+    final_bm = out_dir / "qwen4_qsa_kv_gather.bmodel"
+    if not only_mlir and final_bm.exists():
+        return final_bm
+    tc = json.loads((ckpt / "config.json").read_text())["text_config"]
+    blk_elems = tc["indexer_compress_ratio"] * tc["num_key_value_heads"] * tc["head_dim"]
+    target = resolve_chip(chip)
+    gdir = out_dir / "qsa_kv_gather"
+    gdir.mkdir(parents=True, exist_ok=True)
+    bmodels, mlirs = [], []
+    for G in arch_groups:
+        for N in counts:
+            sub = gdir / f"g{G}_n{N}"
+            sub.mkdir(exist_ok=True)
+            mp = sub / "qwen4_qsa_kv_gather.mlir"
+            mp.write_text(
+                f'#loc = loc(unknown)\n'
+                f'module @qwen4_qsa_kv_gather attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
+                f'module.asymmetric = false, module.chip = "{target}", module.cores = 4 : i64, '
+                f'module.devices = 1 : i64, module.high_precision = false, '
+                f'module.inputs = ["k_arch", "v_arch", "idx"], module.mode = "BF16", '
+                f'module.outputs = ["k_sel", "v_sel"], module.platform = "LLM", '
+                f'module.q_group_size = 0 : i64, module.q_symmetric = false, '
+                f'module.state = "TPU_REORDERED", module.weight_file = ""}} {{\n'
+                f'  func.func @main(%arg0: tensor<{G}x{blk_elems}xbf16>, %arg1: tensor<{G}x{blk_elems}xbf16>, '
+                f'%arg2: tensor<{N}xsi32>) -> (tensor<{N}x{blk_elems}xbf16>, tensor<{N}x{blk_elems}xbf16>) {{\n'
+                f'    %none = "top.None"() : () -> none\n'
+                f'    %ka = "top.Input"(%arg0) : (tensor<{G}x{blk_elems}xbf16>) -> tensor<{G}x{blk_elems}xbf16> loc("k_arch")\n'
+                f'    %va = "top.Input"(%arg1) : (tensor<{G}x{blk_elems}xbf16>) -> tensor<{G}x{blk_elems}xbf16> loc("v_arch")\n'
+                f'    %idx = "top.Input"(%arg2) : (tensor<{N}xsi32>) -> tensor<{N}xsi32> loc("idx")\n'
+                f'    %ks = "tpu.Gather"(%ka, %idx, %none) {{axis = 0 : si32, if_neg_index = false}} : '
+                f'(tensor<{G}x{blk_elems}xbf16>, tensor<{N}xsi32>, none) -> tensor<{N}x{blk_elems}xbf16> loc("k_sel")\n'
+                f'    %vs = "tpu.Gather"(%va, %idx, %none) {{axis = 0 : si32, if_neg_index = false}} : '
+                f'(tensor<{G}x{blk_elems}xbf16>, tensor<{N}xsi32>, none) -> tensor<{N}x{blk_elems}xbf16> loc("v_sel")\n'
+                f'    return %ks, %vs : tensor<{N}x{blk_elems}xbf16>, tensor<{N}x{blk_elems}xbf16>\n'
+                f'  }}\n'
+                f'}}\n'
+            )
+            mlirs.append(mp)
+            if not only_mlir:
+                bm = sub / "qwen4_qsa_kv_gather.bmodel"
+                _compile_tpu_io_tag_bmodel(mp, bm, sub, use_lg=False)
+                bmodels.append(str(bm))
     if only_mlir:
         return mlirs
     subprocess.run(["model_tool", "--combine", *bmodels, "-o", str(final_bm)], check=True)
@@ -1030,11 +1292,11 @@ def build_pf_fa(ckpt: Path, out_dir: Path, configs=DEFAULT_FA_CONFIGS, chip="cv8
 
 
 def build_qsa_score(ckpt: Path, out_dir: Path, configs=DEFAULT_QSA_SCORE_CONFIGS,
-                    chip="cv84x6", only_mlir=False):
-    """Build weight-free 4-core static `qwen4_qsa_score.bmodel` for batched QSA block scoring.
+                    bf16_input: bool = False, chip="cv84x6", only_mlir=False):
+    """Build weight-free 4-core static `qwen4_qsa_score.bmodel` for QSA Decode (mq=1) and Prefill block scoring.
 
     For each `(mq, G_pad)`:
-      queries [mq, 4, 128] f32, keys [G_pad, 128] f32
+      queries [mq, 4, 128] (bf16 if bf16_input else f32), keys [G_pad, 128] (bf16 if bf16_input else f32)
       -> max_t sum_h relu(queries[t, h] @ keys[g]^T) * (128^-0.5) -> [G_pad] f32
     """
     final_bm = out_dir / "qwen4_qsa_score.bmodel"
@@ -1059,20 +1321,29 @@ def build_qsa_score(ckpt: Path, out_dir: Path, configs=DEFAULT_QSA_SCORE_CONFIGS
             q2 = top.ReshapeOp(T([mq * ih, idim]), q, shape=[mq * ih, idim], loc=loc("q2"), ip=ip).output
             mm = top.MatMulOp(T([mq * ih, gpad]), q2, k, m.none_op, right_transpose=True,
                               do_relu=True, loc=loc("qk_relu"), ip=ip).output
-            r3 = top.ReshapeOp(T([mq, ih, gpad]), mm, shape=[mq, ih, gpad], loc=loc("r3"), ip=ip).output
-            hsum = top.ReduceOp(T([mq, gpad]), r3, axes=[1], keepdims=False,
-                                mode=StringAttr.get("ReduceSum"), loc=loc("hsum"), ip=ip).output
-            scaled = top.MulConstOp(T([mq, gpad]), hsum, const_val=idim**-0.5, loc=loc("scaled"), ip=ip).output
-            gmax = top.ReduceOp(T([gpad]), scaled, axes=[0], keepdims=False,
-                                mode=StringAttr.get("ReduceMax"), loc=loc("gmax"), ip=ip).output
-            m.create_return_op([gmax])
+            if mq == 1:
+                hsum = top.ReduceOp(T([gpad]), mm, axes=[0], keepdims=False,
+                                    mode=StringAttr.get("ReduceSum"), loc=loc("hsum"), ip=ip).output
+                out_scores = top.MulConstOp(T([gpad]), hsum, const_val=idim**-0.5, loc=loc("gmax"), ip=ip).output
+            else:
+                r3 = top.ReshapeOp(T([mq, ih, gpad]), mm, shape=[mq, ih, gpad], loc=loc("r3"), ip=ip).output
+                hsum = top.ReduceOp(T([mq, gpad]), r3, axes=[1], keepdims=False,
+                                    mode=StringAttr.get("ReduceSum"), loc=loc("hsum"), ip=ip).output
+                scaled = top.MulConstOp(T([mq, gpad]), hsum, const_val=idim**-0.5, loc=loc("scaled"), ip=ip).output
+                out_scores = top.ReduceOp(T([gpad]), scaled, axes=[0], keepdims=False,
+                                          mode=StringAttr.get("ReduceMax"), loc=loc("gmax"), ip=ip).output
+            m.create_return_op([out_scores])
             mp = sub / "qwen4_qsa_score.mlir"
             mp.write_text(m.print_module())
             mlirs.append(mp)
         if not only_mlir:
             bm = sub / "qwen4_qsa_score.bmodel"
-            subprocess.run(["model_deploy.py", "--mlir", "qwen4_qsa_score.mlir", "--chip", target, "--num_core", "4",
-                            "--quantize", "BF16", "--model", str(bm.resolve())], cwd=sub, check=True)
+            cmd = ["model_deploy.py", "--mlir", "qwen4_qsa_score.mlir", "--chip", target, "--num_core", "4",
+                   "--quantize", "BF16"]
+            if bf16_input:
+                cmd.append("--quant_input")
+            cmd += ["--model", str(bm.resolve())]
+            subprocess.run(cmd, cwd=sub, check=True)
             bmodels.append(str(bm))
     if only_mlir:
         return mlirs
@@ -1081,7 +1352,7 @@ def build_qsa_score(ckpt: Path, out_dir: Path, configs=DEFAULT_QSA_SCORE_CONFIGS
 
 
 def build_qsa_group_batched(ckpt: Path, layer: int, out_dir: Path, batch_lens=(4, 256),
-                            chip="cv84x6", only_mlir=False):
+                            bf16_io: bool = False, chip="cv84x6", only_mlir=False):
     """Build 2-stage 4-core `qsa_group_{layer}.bmodel` (Stage 0: N=4 exact ABI, Stage 1: N=256 batched)
     with zero-duplication BF16 weight sharing across stages."""
     net_name = f"qsa_group_{layer}"
@@ -1174,8 +1445,12 @@ def build_qsa_group_batched(ckpt: Path, layer: int, out_dir: Path, batch_lens=(4
             mlirs.append(mp)
         if not only_mlir:
             bm = sub / f"{net_name}.bmodel"
-            subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
-                            "--quantize", "BF16", "--model", f"{net_name}.bmodel"], cwd=sub, check=True)
+            cmd = ["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+                   "--quantize", "BF16"]
+            if bf16_io:
+                cmd += ["--quant_input", "--quant_output"]
+            cmd += ["--model", f"{net_name}.bmodel"]
+            subprocess.run(cmd, cwd=sub, check=True)
             bmodels.append(str(bm))
     if only_mlir:
         return mlirs
@@ -1491,6 +1766,491 @@ def build_stage_batched(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 
                                    sub_mid / f"{pf_mid}.bmodel", target)
             fold_bmodel(bm)
 
+    if only_mlir:
+        return mlirs
+    acc_bm.replace(final_bm)
+    for p in sdir.rglob("*.npz"):
+        p.unlink(missing_ok=True)
+    return final_bm
+
+
+def verify_shift_stage_expert_coeff_order(stage_final_path: Path, expected_layers: list):
+    """Assert unsplit exp_s0 `tpu.Mlp.{1,2,5,6,9,10}` weights appear in exact expected layer order."""
+    txt = stage_final_path.read_text()
+    locs = dict(re.findall(r'^(#loc\d+)\s*=\s*loc\("([^"]+)"\)', txt, re.M))
+    seen = {p: [] for p in ("tpu.Mlp.1", "tpu.Mlp.2", "tpu.Mlp.5", "tpu.Mlp.6", "tpu.Mlp.9", "tpu.Mlp.10")}
+    for ln in txt.splitlines():
+        if '"top.Weight"()' not in ln:
+            continue
+        mp = re.search(r'path = "(tpu\.Mlp\.\d+)"', ln)
+        if not mp or mp.group(1) not in seen:
+            continue
+        ml = re.search(r'loc\((#loc\d+)\)', ln)
+        lname = locs.get(ml.group(1), "") if ml else ""
+        m_lid = re.match(r"L(\d+)\.exp_s0_", lname)
+        if not m_lid:
+            raise ValueError(f"Unexpected expert weight loc {lname!r} for {mp.group(1)} in {stage_final_path}")
+        seen[mp.group(1)].append(int(m_lid.group(1)))
+    exp = list(expected_layers)
+    for path, lids in seen.items():
+        if lids != exp:
+            raise ValueError(f"{stage_final_path.name}: {path} order {lids} != expected {exp}")
+
+
+def _add_shared_moe_weights(wd, r, prefix, p, ne, hidden, mi, lanes):
+    from llm.Qwen4Fused4Core import add_expert_weights
+    wd[f"{p}shared_gate_t.weight"] = np.ascontiguousarray(r.f32(prefix + "mlp.shared_expert_gate.weight"))
+    se_g, se_u = r.f32(prefix + "mlp.shared_expert.gate_proj.weight"), r.f32(prefix + "mlp.shared_expert.up_proj.weight")
+    wd[f"{p}se_gu.weight"] = np.ascontiguousarray(np.concatenate([se_g, se_u], axis=0).T)
+    wd[f"{p}se_down.weight"] = np.ascontiguousarray(r.f32(prefix + "mlp.shared_expert.down_proj.weight").T)
+    wd[f"{p}router.weight"] = np.ascontiguousarray(r.f32(prefix + "mlp.gate.weight").T)
+    wd[f"{p}topk_idx256"] = np.arange(ne, dtype=np.float32).reshape(1, 1, ne)
+    wd[f"{p}topk_neginf"] = np.array([-1e4], dtype=np.float32).reshape(1, 1, 1)
+    add_expert_weights(wd, r, prefix, p, ne, hidden, mi, lanes)
+
+
+def _add_lin_layer_batched_weights(wd, q_lines, r, lid, cfg, lanes, w8hc):
+    from llm.Qwen4Fused4Core import add_hc_weights
+    tc = cfg["text_config"]
+    hidden, hc, ne, mi = tc["hidden_size"], tc["hc_count"], tc["num_experts"], tc["moe_intermediate_size"]
+    prefix, p = f"model.language_model.layers.{lid}.", f"L{lid:02d}."
+    has_ple = (lid == 1)
+    if has_ple:
+        wd[f"{p}ple.ones"] = np.ones((hidden,), dtype=np.float32)
+        wd[f"{p}ple.key_proj.weight"] = np.ascontiguousarray(r.f32(prefix + "ple.key_proj.weight").T)
+        wd[f"{p}ple.value_proj.weight"] = np.ascontiguousarray(r.f32(prefix + "ple.value_proj.weight").T)
+        for k in ("norm_key", "norm_query", "norm_conv"):
+            wd[f"{p}ple.{k}_scale"] = (1.0 + r.f32(f"{prefix}ple.{k}.weight")).reshape(1, 1, -1)
+        pcw = r.f32(prefix + "ple.conv1d.weight").reshape(1, -1, 4)
+        for k in range(4):
+            wd[f"{p}ple.conv1d_k{k}.weight"] = np.ascontiguousarray(pcw[:, :, k].reshape(1, 1, -1))
+    add_hc_weights(wd, r, prefix + "attn_hyper_connection.", f"{p}attn_hc", hc, hidden)
+    wd[f"{p}in_proj_qkv.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.in_proj_qkv.weight").T)
+    wd[f"{p}in_proj_z.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.in_proj_z.weight").T)
+    wd[f"{p}in_proj_a_t.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.in_proj_a.weight"))
+    wd[f"{p}in_proj_a.bias"] = r.f32(prefix + "linear_attn.dt_bias").reshape(1, 1, -1)
+    wd[f"{p}in_proj_b_t.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.in_proj_b.weight"))
+    cw = r.f32(prefix + "linear_attn.conv1d.weight").reshape(1, -1, tc["linear_conv_kernel_dim"])
+    for k in range(tc["linear_conv_kernel_dim"]):
+        wd[f"{p}conv1d_k{k}.weight"] = np.ascontiguousarray(cw[:, :, k].reshape(1, 1, -1))
+    wd[f"{p}A_log.weight"] = (-np.exp(r.f32(prefix + "linear_attn.A_log"))).reshape(1, 1, -1).astype(np.float32)
+    wd[f"{p}linear_norm.weight"] = r.f32(prefix + "linear_attn.norm.weight")
+    wd[f"{p}out_proj.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.out_proj.weight").T)
+    add_hc_weights(wd, r, prefix + "mlp_hyper_connection.", f"{p}mlp_hc", hc, hidden)
+    _add_shared_moe_weights(wd, r, prefix, p, ne, hidden, mi, lanes)
+    hc_w8 = [("attn_hc.down", "W8BF16"), ("attn_hc.up", "W8BF16"), ("mlp_hc.down", "W8BF16"), ("mlp_hc.up", "W8BF16")]
+    ops = [("attn_hc.inject_mm", "BF16"), ("in_proj_a", "BF16"), ("in_proj_b", "BF16"),
+           ("mlp_hc.inject_mm", "BF16"), ("shared_gate", "BF16"), ("router", "BF16")]
+    ops += (hc_w8 if w8hc else []) + ([("ple.key_proj", "W8BF16"), ("ple.value_proj", "BF16")] if has_ple else [])
+    q_lines.extend(f"L{lid:02d}.{op} {tp}\n" for op, tp in ops)
+
+
+def _add_attn_pre_weights(wd, q_lines, r, alid, cfg, w8hc):
+    from llm.Qwen4Fused4Core import add_hc_weights
+    tc = cfg["text_config"]
+    hidden, hc = tc["hidden_size"], tc["hc_count"]
+    aprefix, ap = f"model.language_model.layers.{alid}.", f"L{alid:02d}."
+    add_hc_weights(wd, r, aprefix + "attn_hyper_connection.", f"{ap}attn_hc", hc, hidden)
+    wd[f"{ap}q_proj.weight"] = np.ascontiguousarray(r.f32(aprefix + "self_attn.q_proj.weight").T)
+    w_k, w_v = r.f32(aprefix + "self_attn.k_proj.weight"), r.f32(aprefix + "self_attn.v_proj.weight")
+    wd[f"{ap}kv_proj.weight"] = np.ascontiguousarray(np.concatenate([w_k, w_v], axis=0).T)
+    wd[f"{ap}q_norm.weight"] = (1.0 + r.f32(aprefix + "self_attn.q_norm.weight")).astype(np.float32)
+    wd[f"{ap}k_norm.weight"] = (1.0 + r.f32(aprefix + "self_attn.k_norm.weight")).astype(np.float32)
+    ops = [("attn_hc.inject_mm", "BF16"), ("kv_proj", "W8BF16")]
+    if w8hc:
+        ops += [("attn_hc.down", "W8BF16"), ("attn_hc.up", "W8BF16")]
+    q_lines.extend(f"L{alid:02d}.{op} {tp}\n" for op, tp in ops)
+
+
+def _add_attn_post_weights(wd, q_lines, r, alid, cfg, lanes, w8hc):
+    from llm.Qwen4Fused4Core import add_hc_weights
+    tc = cfg["text_config"]
+    hidden, hc, ne, mi = tc["hidden_size"], tc["hc_count"], tc["num_experts"], tc["moe_intermediate_size"]
+    aprefix, ap = f"model.language_model.layers.{alid}.", f"L{alid:02d}."
+    wd[f"{ap}o_proj.weight"] = np.ascontiguousarray(r.f32(aprefix + "self_attn.o_proj.weight").T)
+    add_hc_weights(wd, r, aprefix + "mlp_hyper_connection.", f"{ap}mlp_hc", hc, hidden)
+    _add_shared_moe_weights(wd, r, aprefix, ap, ne, hidden, mi, lanes)
+    ops = [("mlp_hc.inject_mm", "BF16"), ("shared_gate", "BF16"), ("router", "BF16")]
+    if w8hc:
+        ops += [("mlp_hc.down", "W8BF16"), ("mlp_hc.up", "W8BF16")]
+    q_lines.extend(f"L{alid:02d}.{op} {tp}\n" for op, tp in ops)
+
+
+def _fold_bmodel(acc_bm: Path, bm_path: Path, work_dir: Path):
+    if not acc_bm.exists():
+        bm_path.replace(acc_bm)
+    else:
+        tmp_acc = work_dir / "_acc_tmp.bmodel"
+        subprocess.run(["model_tool", "--combine", str(acc_bm), str(bm_path), "-o", str(tmp_acc)], check=True)
+        bm_path.unlink(missing_ok=True)
+        tmp_acc.replace(acc_bm)
+
+
+def _build_and_fold_lin_prefill(lid: int, sdir: Path, q_txt: Path, stage_final: Path, stage_npz: str,
+                                acc_bm: Path, cfg: dict, prefill_lens, target: str, only_mlir: bool, mlirs: list):
+    loc, _, top, MLIRImporter, Platform = _mlir_env()
+    has_ple = (lid == 1)
+    pf_pre, pf_mid = f"qwen4_pf_L{lid}_pre", f"qwen4_pf_L{lid}_mid"
+    for L in prefill_lens:
+        sub_pre = sdir / f"pf_L{lid}_pre_n{L}"
+        sub_pre.mkdir(exist_ok=True)
+        in_sh = [[1, L, 8192], [1, 4, 8192]] + ([[1, L, 2048], [1, 9, 8192]] if has_ple else [])
+        out_sh = ([[1, L, 16, 128], [1, L, 16, 128], [1, L, 32, 128], [1, L, 32], [1, L, 32],
+                   [1, L, 4096], [1, L, 4], [1, 4, 8192]]
+                  + ([[1, 9, 8192], [1, L, 8192]] if has_ple else []))
+        with MLIRImporter(in_sh, out_sh, pf_pre, Platform.LLM, ["F32"] * len(in_sh), weight_file="../w.npz") as m:
+            x = top.MulConstOp(m.get_tensor_type([1, L, 8192]), m.create_input_op(loc("x"), 0), const_val=1.0, loc=loc("in0_bf16"), ip=m.insert_point).output
+            c_in = m.create_input_op(loc("c"), 1)
+            ple_emb = m.create_input_op(loc("ple_embed"), 2) if has_ple else None
+            ple_hist = m.create_input_op(loc("ple_hist"), 3) if has_ple else None
+            q_o, k_o, v_o, g_o, b_o, z_o, a_o, co, pho, x_ple = emit_lin_pre_L(
+                m, lid, x, c_in, cfg, L, ple_emb=ple_emb, ple_hist=ple_hist)
+            m.create_return_op([q_o, k_o, v_o, g_o, b_o, z_o, a_o, co] + ([pho, x_ple] if has_ple else []))
+            mlir_txt = m.print_module()
+            mp = sub_pre / f"{pf_pre}.mlir"
+            mp.write_text(mlir_txt)
+            mlirs.append(mp)
+        if not only_mlir:
+            bm = _deploy_and_remap(sub_pre, mlir_txt, pf_pre, q_txt, stage_final, stage_npz,
+                                   sub_pre / f"{pf_pre}.bmodel", target)
+            _fold_bmodel(acc_bm, bm, sdir)
+
+        sub_mid = sdir / f"pf_L{lid}_mid_n{L}"
+        sub_mid.mkdir(exist_ok=True)
+        in_sh = [[1, L, 8192], [1, L, 32, 128], [1, L, 4096], [1, L, 4]]
+        out_sh = [[1, L, 8192], [1, L, 2048], [1, L, 4], [1, L, 8], [1, L, 8]]
+        with MLIRImporter(in_sh, out_sh, pf_mid, Platform.LLM, ["F32"] * 4, weight_file="../w.npz") as m:
+            res_in = top.MulConstOp(m.get_tensor_type([1, L, 8192]), m.create_input_op(loc("res_in"), 0), const_val=1.0, loc=loc("in0_bf16"), ip=m.insert_point).output
+            core_in = m.create_input_op(loc("core"), 1)
+            z_in = m.create_input_op(loc("z"), 2)
+            a_in = m.create_input_op(loc("a_inj"), 3)
+            rs, mm, minj, tidx, sw = emit_lin_mid_L(m, lid, res_in, core_in, z_in, a_in, cfg, L)
+            m.create_return_op([rs, mm, minj, tidx, sw])
+            mlir_txt = m.print_module()
+            mp = sub_mid / f"{pf_mid}.mlir"
+            mp.write_text(mlir_txt)
+            mlirs.append(mp)
+        if not only_mlir:
+            bm = _deploy_and_remap(sub_mid, mlir_txt, pf_mid, q_txt, stage_final, stage_npz,
+                                   sub_mid / f"{pf_mid}.bmodel", target)
+            _fold_bmodel(acc_bm, bm, sdir)
+
+
+def _build_and_fold_attn_pre_prefill(alid: int, sdir: Path, q_txt: Path, stage_final: Path, stage_npz: str,
+                                     acc_bm: Path, cfg: dict, prefill_lens, target: str, only_mlir: bool, mlirs: list):
+    loc, _, top, MLIRImporter, Platform = _mlir_env()
+    pf_pre = f"qwen4_pf_L{alid}_pre"
+    for L in prefill_lens:
+        sub_pre = sdir / f"pf_L{alid}_pre_n{L}"
+        sub_pre.mkdir(exist_ok=True)
+        in_sh = [[1, L, 8192], [1, L, 1, 64], [1, L, 1, 64]]
+        out_sh = [[1, L, 16, 256], [1, L, 2, 256], [1, L, 2, 256], [1, L, 4096], [1, L, 4], [1, L, 2048]]
+        with MLIRImporter(in_sh, out_sh, pf_pre, Platform.LLM, ["F32"] * 3, weight_file="../w.npz") as m:
+            x = top.MulConstOp(m.get_tensor_type([1, L, 8192]), m.create_input_op(loc("x"), 0), const_val=1.0, loc=loc("in0_bf16"), ip=m.insert_point).output
+            cos, sin = m.create_input_op(loc("cos"), 1), m.create_input_op(loc("sin"), 2)
+            q_o, k_o, v_o, g_o, a_o, mx_o = emit_attn_pre_L(m, alid, x, cos, sin, cfg, L)
+            m.create_return_op([q_o, k_o, v_o, g_o, a_o, mx_o])
+            mlir_txt = m.print_module()
+            mp = sub_pre / f"{pf_pre}.mlir"
+            mp.write_text(mlir_txt)
+            mlirs.append(mp)
+        if not only_mlir:
+            bm = _deploy_and_remap(sub_pre, mlir_txt, pf_pre, q_txt, stage_final, stage_npz,
+                                   sub_pre / f"{pf_pre}.bmodel", target)
+            _fold_bmodel(acc_bm, bm, sdir)
+
+
+def _build_and_fold_attn_mid_prefill(alid: int, sdir: Path, q_txt: Path, stage_final: Path, stage_npz: str,
+                                     acc_bm: Path, cfg: dict, prefill_lens, target: str, only_mlir: bool, mlirs: list):
+    loc, _, top, MLIRImporter, Platform = _mlir_env()
+    pf_mid = f"qwen4_pf_L{alid}_mid"
+    for L in prefill_lens:
+        sub_mid = sdir / f"pf_L{alid}_mid_n{L}"
+        sub_mid.mkdir(exist_ok=True)
+        in_sh = [[1, L, 8192], [1, L, 4096], [1, L, 4096], [1, L, 4]]
+        out_sh = [[1, L, 8192], [1, L, 2048], [1, L, 4], [1, L, 8], [1, L, 8]]
+        with MLIRImporter(in_sh, out_sh, pf_mid, Platform.LLM, ["F32"] * 4, weight_file="../w.npz") as m:
+            res_in = top.MulConstOp(m.get_tensor_type([1, L, 8192]), m.create_input_op(loc("res_in"), 0), const_val=1.0, loc=loc("in0_bf16"), ip=m.insert_point).output
+            fa_in = m.create_input_op(loc("fa"), 1)
+            g_in = top.MulConstOp(m.get_tensor_type([1, L, 4096]), m.create_input_op(loc("gate"), 2), const_val=1.0, loc=loc("g_bf16"), ip=m.insert_point).output
+            a_in = m.create_input_op(loc("a_inj"), 3)
+            rs, mm, minj, tidx, sw = emit_attn_mid_L(m, alid, res_in, fa_in, g_in, a_in, cfg, L)
+            m.create_return_op([rs, mm, minj, tidx, sw])
+            mlir_txt = m.print_module()
+            mp = sub_mid / f"{pf_mid}.mlir"
+            mp.write_text(mlir_txt)
+            mlirs.append(mp)
+        if not only_mlir:
+            bm = _deploy_and_remap(sub_mid, mlir_txt, pf_mid, q_txt, stage_final, stage_npz,
+                                   sub_mid / f"{pf_mid}.bmodel", target)
+            _fold_bmodel(acc_bm, bm, sdir)
+
+
+def build_shift_head(ckpt: Path, out_dir: Path, prefill_lens=DEFAULT_PREFILL_LENS,
+                     w8hc_stages=(0, 9), chip="cv84x6", only_mlir=False):
+    """Build O6 half-layer shifted Head (`qwen4_shift_head.bmodel`): L0..L2 linear + L3_PreFA.
+
+    Single Decode stage (no KV window, 17 IOs <= 26 IO_TAG), plus 7 zero-copy bundled Prefill nets
+    (`qwen4_pf_L{0,1,2}_{pre,mid}` + `qwen4_pf_L3_pre`). Expert coeff order: [0, 1, 2].
+    """
+    from llm.Qwen4AuxGraphs import SafetensorsReader
+    from utils.tpu_info import get_tpu_info
+    loc, _, top, MLIRImporter, Platform = _mlir_env()
+    target = resolve_chip(chip)
+    cfg = json.loads((ckpt / "config.json").read_text())
+    tc = cfg["text_config"]
+    qh, ahd = tc["num_attention_heads"], tc["head_dim"]
+    qdim = qh * ahd
+    lanes = get_tpu_info(target).npu_num
+    r = SafetensorsReader(ckpt)
+    net_name = "qwen4_shift_head"
+    sdir = out_dir / "shift_head"
+    sdir.mkdir(parents=True, exist_ok=True)
+    final_bm = out_dir / f"{net_name}.bmodel"
+    if not only_mlir and final_bm.exists():
+        return final_bm
+
+    wd, q_lines = {}, []
+    w8 = 0 in w8hc_stages
+    for lid in (0, 1, 2):
+        _add_lin_layer_batched_weights(wd, q_lines, r, lid, cfg, lanes, w8hc=w8)
+    _add_attn_pre_weights(wd, q_lines, r, 3, cfg, w8hc=w8)
+    np.savez(sdir / "w.npz", **wd)
+    q_txt = sdir / "q.txt"
+    q_txt.write_text("".join(q_lines))
+
+    mlirs = []
+    acc_bm = sdir / "_acc.bmodel"
+    acc_bm.unlink(missing_ok=True)
+    sub = sdir / "dec"
+    sub.mkdir(exist_ok=True)
+    in_sh = [[1, 1, 8192], [3, 4, 8192], [1, 32, 128, 128], [1, 32, 128, 128], [1, 32, 128, 128],
+             [1, 1, 1, 64], [1, 1, 1, 64], [1, 1, 2048], [1, 9, 8192]]
+    out_sh = [[1, 1, 8192], [3, 4, 8192], [1, 1, 2 * qdim], [1, 1, 2, 256], [1, 1, 2, 256],
+              [1, 1, 4], [1, 9, 8192], [1, 1, 2048]]
+    with MLIRImporter(in_sh, out_sh, net_name, Platform.LLM, ["F32"] * len(in_sh), weight_file="../w.npz") as m:
+        T, ip = m.get_tensor_type, m.insert_point
+        x = top.MulConstOp(T([1, 1, 8192]), m.create_input_op(loc("input_states"), 0), const_val=1.0, loc=loc("in0_bf16"), ip=ip).output
+        c_all = m.create_input_op(loc("c012"), 1)
+        r0, r1, r2 = m.create_input_op(loc("r0"), 2), m.create_input_op(loc("r1"), 3), m.create_input_op(loc("r2"), 4)
+        cos, sin = m.create_input_op(loc("cos"), 5), m.create_input_op(loc("sin"), 6)
+        ple_emb, ple_hist = m.create_input_op(loc("ple_embed"), 7), m.create_input_op(loc("ple_hist"), 8)
+        c0 = _sl(m, top, loc, [1, 4, 8192], c_all, [0, 0, 0], [1, 4, 8192], "c0_sl")
+        c1 = _sl(m, top, loc, [1, 4, 8192], c_all, [1, 0, 0], [2, 4, 8192], "c1_sl")
+        c2 = _sl(m, top, loc, [1, 4, 8192], c_all, [2, 0, 0], [3, 4, 8192], "c2_sl")
+        x, c0_o, _, _ = emit_lin_layer_unified(m, 0, x, c0, r0, cfg, lanes, 1)
+        x, c1_o, _, ple_ho = emit_lin_layer_unified(m, 1, x, c1, r1, cfg, lanes, 1, ple_emb=ple_emb, ple_hist=ple_hist)
+        x, c2_o, _, _ = emit_lin_layer_unified(m, 2, x, c2, r2, cfg, lanes, 1)
+        c_out = top.ConcatOp(T([3, 4, 8192]), [c0_o, c1_o, c2_o], axis=0, loc=loc("c012_out"), ip=ip).output
+        q3, k3, v3, g3, a3, mx3 = emit_attn_pre_L(m, 3, x, cos, sin, cfg, 1)
+        q3f = top.ReshapeOp(T([1, 1, qdim]), q3, shape=[1, 1, qdim], loc=loc("q3f"), ip=ip).output
+        qg3 = top.ConcatOp(T([1, 1, 2 * qdim]), [q3f, g3], axis=2, loc=loc("qg3"), ip=ip).output
+        m.create_return_op([x, c_out, qg3, k3, v3, a3, ple_ho, mx3])
+        mp = sub / f"{net_name}.mlir"
+        mp.write_text(m.print_module())
+        mlirs.append(mp)
+    stage_final, stage_npz = None, None
+    if not only_mlir:
+        bm = sub / f"{net_name}.bmodel"
+        subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+                        "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric", "--quantize_table",
+                        "../q.txt", "--quant_input", "--quant_output", "--model", f"{net_name}.bmodel"], cwd=sub, check=True)
+        _fold_bmodel(acc_bm, bm, sdir)
+        stage_final = sub / f"{net_name}_{target}_w4bf16_final.mlir"
+        stage_npz = str((sub / f"{net_name}_tpu_addressed_{target}_w4bf16_weight.npz").resolve())
+        verify_shift_stage_expert_coeff_order(stage_final, [0, 1, 2])
+
+    for lid in (0, 1, 2):
+        _build_and_fold_lin_prefill(lid, sdir, q_txt, stage_final, stage_npz, acc_bm, cfg, prefill_lens, target, only_mlir, mlirs)
+    _build_and_fold_attn_pre_prefill(3, sdir, q_txt, stage_final, stage_npz, acc_bm, cfg, prefill_lens, target, only_mlir, mlirs)
+    if only_mlir:
+        return mlirs
+    acc_bm.replace(final_bm)
+    for p in sdir.rglob("*.npz"):
+        p.unlink(missing_ok=True)
+    return final_bm
+
+
+def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 128, 512, 2304),
+                      prefill_lens=DEFAULT_PREFILL_LENS, w8hc_stages=(0, 9), chip="cv84x6", only_mlir=False):
+    """Build O6+O9 half-layer shifted stage `qwen4_shift_stage_{s}.bmodel` (s=0..8).
+
+    Fuses L(4s+3)_FA_Post (zero-Concat mk=win) + L(4s+4..4s+6) linear + L(4s+7)_PreFA in 19 IOs
+    (<= 26 IO_TAG), plus 8 zero-copy bundled Prefill nets (`L(4s+3)_mid`, `L(4s+4..4s+6)_{pre,mid}`,
+    `L(4s+7)_pre`). Expert coeff order: [4s+3, 4s+4, 4s+5, 4s+6].
+    """
+    from llm.Qwen4AuxGraphs import SafetensorsReader
+    from utils.tpu_info import get_tpu_info
+    loc, _, top, MLIRImporter, Platform = _mlir_env()
+    target = resolve_chip(chip)
+    cfg = json.loads((ckpt / "config.json").read_text())
+    tc = cfg["text_config"]
+    qh, kvh, ahd = tc["num_attention_heads"], tc["num_key_value_heads"], tc["head_dim"]
+    qdim = qh * ahd
+    lanes = get_tpu_info(target).npu_num
+    r = SafetensorsReader(ckpt)
+    net_name = f"qwen4_shift_stage_{stage_idx}"
+    sdir = out_dir / f"shift_stage_{stage_idx}"
+    sdir.mkdir(parents=True, exist_ok=True)
+    final_bm = out_dir / f"{net_name}.bmodel"
+    if not only_mlir and final_bm.exists():
+        return final_bm
+
+    alid = 4 * stage_idx + 3
+    next_alid = 4 * (stage_idx + 1) + 3
+    lin_lids = [alid + 1, alid + 2, alid + 3]
+
+    wd, q_lines = {}, []
+    _add_attn_post_weights(wd, q_lines, r, alid, cfg, lanes, w8hc=((alid // 4) in w8hc_stages))
+    for lid in lin_lids:
+        _add_lin_layer_batched_weights(wd, q_lines, r, lid, cfg, lanes, w8hc=((lid // 4) in w8hc_stages))
+    _add_attn_pre_weights(wd, q_lines, r, next_alid, cfg, w8hc=((next_alid // 4) in w8hc_stages))
+    np.savez(sdir / "w.npz", **wd)
+    q_txt = sdir / "q.txt"
+    q_txt.write_text("".join(q_lines))
+
+    mlirs = []
+    stage_final, stage_npz = None, None
+    acc_bm = sdir / "_acc.bmodel"
+    acc_bm.unlink(missing_ok=True)
+    for win in windows:
+        sub = sdir / f"w{win}"
+        sub.mkdir(exist_ok=True)
+        in_sh = [
+            [1, 1, 8192], [1, 1, 2 * qdim], [1, 1, 4],
+            [1, win, kvh, ahd], [1, win, kvh, ahd], [1, 1, 1, win],
+            [3, 4, 8192], [1, 32, 128, 128], [1, 32, 128, 128], [1, 32, 128, 128],
+            [1, 1, 1, 64], [1, 1, 1, 64],
+        ]
+        out_sh = [[1, 1, 8192], [3, 4, 8192], [1, 1, 2 * qdim], [1, 1, kvh, ahd], [1, 1, kvh, ahd], [1, 1, 4], [1, 1, 2048]]
+        with MLIRImporter(in_sh, out_sh, net_name, Platform.LLM, ["F32"] * len(in_sh), weight_file="../w.npz") as m:
+            T, ip = m.get_tensor_type, m.insert_point
+            res_in = top.MulConstOp(T([1, 1, 8192]), m.create_input_op(loc("res_in"), 0), const_val=1.0, loc=loc("in0_bf16"), ip=ip).output
+            qg_in = m.create_input_op(loc("qg_in"), 1)
+            ainj_in = m.create_input_op(loc("ainj_in"), 2)
+            hk, hv, mask = m.create_input_op(loc("hk"), 3), m.create_input_op(loc("hv"), 4), m.create_input_op(loc("mask"), 5)
+            c_all = m.create_input_op(loc("c012"), 6)
+            r0, r1, r2 = m.create_input_op(loc("r0"), 7), m.create_input_op(loc("r1"), 8), m.create_input_op(loc("r2"), 9)
+            cos, sin = m.create_input_op(loc("cos"), 10), m.create_input_op(loc("sin"), 11)
+
+            q_in = top.ReshapeOp(T([1, 1, qh, ahd]), _sl(m, top, loc, [1, 1, qdim], qg_in, [0, 0, 0], [1, 1, qdim], "q_in_sl"), shape=[1, 1, qh, ahd], loc=loc("q_in_r"), ip=ip).output
+            gate_in = _sl(m, top, loc, [1, 1, qdim], qg_in, [0, 0, qdim], [1, 1, 2 * qdim], "g_in_sl")
+            fa = top.FAttentionOp(T([1, 1, qdim]), q_in, hk, hv, mask, m.none_op, scale=ahd**-0.5,
+                                  batch=1, q_head=qh, kv_head=kvh, dim=ahd, mq=1, mk=win,
+                                  keep_dims=False, mask_size=0, loc=loc(f"L{alid:02d}.fa"), ip=ip).output
+            x = emit_attn_post_L(m, alid, res_in, fa, gate_in, ainj_in, cfg, lanes, 1)
+
+            c0 = _sl(m, top, loc, [1, 4, 8192], c_all, [0, 0, 0], [1, 4, 8192], "c0_sl")
+            c1 = _sl(m, top, loc, [1, 4, 8192], c_all, [1, 0, 0], [2, 4, 8192], "c1_sl")
+            c2 = _sl(m, top, loc, [1, 4, 8192], c_all, [2, 0, 0], [3, 4, 8192], "c2_sl")
+            x, c0_o, _, _ = emit_lin_layer_unified(m, lin_lids[0], x, c0, r0, cfg, lanes, 1)
+            x, c1_o, _, _ = emit_lin_layer_unified(m, lin_lids[1], x, c1, r1, cfg, lanes, 1)
+            x, c2_o, _, _ = emit_lin_layer_unified(m, lin_lids[2], x, c2, r2, cfg, lanes, 1)
+            c_out = top.ConcatOp(T([3, 4, 8192]), [c0_o, c1_o, c2_o], axis=0, loc=loc("c012_out"), ip=ip).output
+
+            qn, kn, vn, gn, an, mxn = emit_attn_pre_L(m, next_alid, x, cos, sin, cfg, 1)
+            qnf = top.ReshapeOp(T([1, 1, qdim]), qn, shape=[1, 1, qdim], loc=loc(f"q{next_alid}f"), ip=ip).output
+            qgn = top.ConcatOp(T([1, 1, 2 * qdim]), [qnf, gn], axis=2, loc=loc(f"qg{next_alid}"), ip=ip).output
+            m.create_return_op([x, c_out, qgn, kn, vn, an, mxn])
+            mp = sub / f"{net_name}.mlir"
+            mp.write_text(m.print_module())
+            mlirs.append(mp)
+        if not only_mlir:
+            bm = sub / f"{net_name}.bmodel"
+            subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+                            "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric", "--quantize_table",
+                            "../q.txt", "--quant_input", "--quant_output", "--model", f"{net_name}.bmodel"], cwd=sub, check=True)
+            _fold_bmodel(acc_bm, bm, sdir)
+            if stage_final is None:
+                stage_final = sub / f"{net_name}_{target}_w4bf16_final.mlir"
+                stage_npz = str((sub / f"{net_name}_tpu_addressed_{target}_w4bf16_weight.npz").resolve())
+                verify_shift_stage_expert_coeff_order(stage_final, [alid, *lin_lids])
+            else:
+                for npz in sub.glob("*.npz"):
+                    npz.unlink(missing_ok=True)
+
+    _build_and_fold_attn_mid_prefill(alid, sdir, q_txt, stage_final, stage_npz, acc_bm, cfg, prefill_lens, target, only_mlir, mlirs)
+    for lid in lin_lids:
+        _build_and_fold_lin_prefill(lid, sdir, q_txt, stage_final, stage_npz, acc_bm, cfg, prefill_lens, target, only_mlir, mlirs)
+    _build_and_fold_attn_pre_prefill(next_alid, sdir, q_txt, stage_final, stage_npz, acc_bm, cfg, prefill_lens, target, only_mlir, mlirs)
+    if only_mlir:
+        return mlirs
+    acc_bm.replace(final_bm)
+    for p in sdir.rglob("*.npz"):
+        p.unlink(missing_ok=True)
+    return final_bm
+
+
+def build_shift_tail(ckpt: Path, out_dir: Path, windows=(64, 128, 512, 2304),
+                     prefill_lens=DEFAULT_PREFILL_LENS, w8hc_stages=(0, 9), chip="cv84x6", only_mlir=False):
+    """Build O6+O9 half-layer shifted Tail (`qwen4_shift_tail.bmodel`): L39_FA_Post (zero-Concat mk=win).
+
+    7 IOs (<= 26 IO_TAG), plus 1 zero-copy bundled Prefill net (`qwen4_pf_L39_mid`). Expert coeff order: [39].
+    """
+    from llm.Qwen4AuxGraphs import SafetensorsReader
+    from utils.tpu_info import get_tpu_info
+    loc, _, top, MLIRImporter, Platform = _mlir_env()
+    target = resolve_chip(chip)
+    cfg = json.loads((ckpt / "config.json").read_text())
+    tc = cfg["text_config"]
+    alid = len(tc["layer_types"]) - 1
+    qh, kvh, ahd = tc["num_attention_heads"], tc["num_key_value_heads"], tc["head_dim"]
+    qdim = qh * ahd
+    lanes = get_tpu_info(target).npu_num
+    r = SafetensorsReader(ckpt)
+    net_name = "qwen4_shift_tail"
+    sdir = out_dir / "shift_tail"
+    sdir.mkdir(parents=True, exist_ok=True)
+    final_bm = out_dir / f"{net_name}.bmodel"
+    if not only_mlir and final_bm.exists():
+        return final_bm
+
+    wd, q_lines = {}, []
+    _add_attn_post_weights(wd, q_lines, r, alid, cfg, lanes, w8hc=((alid // 4) in w8hc_stages))
+    np.savez(sdir / "w.npz", **wd)
+    q_txt = sdir / "q.txt"
+    q_txt.write_text("".join(q_lines))
+
+    mlirs = []
+    stage_final, stage_npz = None, None
+    acc_bm = sdir / "_acc.bmodel"
+    acc_bm.unlink(missing_ok=True)
+    for win in windows:
+        sub = sdir / f"w{win}"
+        sub.mkdir(exist_ok=True)
+        in_sh = [[1, 1, 8192], [1, 1, 2 * qdim], [1, 1, 4], [1, win, kvh, ahd], [1, win, kvh, ahd], [1, 1, 1, win]]
+        out_sh = [[1, 1, 8192]]
+        with MLIRImporter(in_sh, out_sh, net_name, Platform.LLM, ["F32"] * len(in_sh), weight_file="../w.npz") as m:
+            T, ip = m.get_tensor_type, m.insert_point
+            res_in = top.MulConstOp(T([1, 1, 8192]), m.create_input_op(loc("res_in"), 0), const_val=1.0, loc=loc("in0_bf16"), ip=ip).output
+            qg_in = m.create_input_op(loc("qg_in"), 1)
+            ainj_in = m.create_input_op(loc("ainj_in"), 2)
+            hk, hv, mask = m.create_input_op(loc("hk"), 3), m.create_input_op(loc("hv"), 4), m.create_input_op(loc("mask"), 5)
+            q_in = top.ReshapeOp(T([1, 1, qh, ahd]), _sl(m, top, loc, [1, 1, qdim], qg_in, [0, 0, 0], [1, 1, qdim], "q_in_sl"), shape=[1, 1, qh, ahd], loc=loc("q_in_r"), ip=ip).output
+            gate_in = _sl(m, top, loc, [1, 1, qdim], qg_in, [0, 0, qdim], [1, 1, 2 * qdim], "g_in_sl")
+            fa = top.FAttentionOp(T([1, 1, qdim]), q_in, hk, hv, mask, m.none_op, scale=ahd**-0.5,
+                                  batch=1, q_head=qh, kv_head=kvh, dim=ahd, mq=1, mk=win,
+                                  keep_dims=False, mask_size=0, loc=loc(f"L{alid:02d}.fa"), ip=ip).output
+            x = emit_attn_post_L(m, alid, res_in, fa, gate_in, ainj_in, cfg, lanes, 1)
+            m.create_return_op([x])
+            mp = sub / f"{net_name}.mlir"
+            mp.write_text(m.print_module())
+            mlirs.append(mp)
+        if not only_mlir:
+            bm = sub / f"{net_name}.bmodel"
+            subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+                            "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric", "--quantize_table",
+                            "../q.txt", "--quant_input", "--quant_output", "--model", f"{net_name}.bmodel"], cwd=sub, check=True)
+            _fold_bmodel(acc_bm, bm, sdir)
+            if stage_final is None:
+                stage_final = sub / f"{net_name}_{target}_w4bf16_final.mlir"
+                stage_npz = str((sub / f"{net_name}_tpu_addressed_{target}_w4bf16_weight.npz").resolve())
+                verify_shift_stage_expert_coeff_order(stage_final, [alid])
+            else:
+                for npz in sub.glob("*.npz"):
+                    npz.unlink(missing_ok=True)
+
+    _build_and_fold_attn_mid_prefill(alid, sdir, q_txt, stage_final, stage_npz, acc_bm, cfg, prefill_lens, target, only_mlir, mlirs)
     if only_mlir:
         return mlirs
     acc_bm.replace(final_bm)

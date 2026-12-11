@@ -17,10 +17,12 @@ from llm.Qwen4AuxGraphs import (
     export_vision_positions, resolve_chip,
 )
 from llm.Qwen4BatchedPrefill import (
-    DEFAULT_EXPERT_MLP_2X_LENS, DEFAULT_EXPERT_MLP_LENS, DEFAULT_FA_CONFIGS, DEFAULT_GDN_LENS,
-    DEFAULT_PREFILL_LENS, DEFAULT_QSA_SCORE_CONFIGS,
-    build_pf_expert_mlp, build_pf_fa, build_pf_gdn, build_pf_hc_add, build_qsa_group_batched,
-    build_qsa_score, build_stage_batched,
+    DEFAULT_EXPERT_MLP_2X_LENS, DEFAULT_EXPERT_MLP_4X_LENS, DEFAULT_EXPERT_MLP_LENS,
+    DEFAULT_FA_CONFIGS, DEFAULT_GDN_LENS, DEFAULT_PF_ROW_GATHER_LENS, DEFAULT_PREFILL_LENS,
+    DEFAULT_QSA_KV_GATHER_ARCH_GROUPS, DEFAULT_QSA_KV_GATHER_COUNTS, DEFAULT_QSA_SCORE_CONFIGS,
+    build_pf_expert_mlp, build_pf_fa, build_pf_gdn, build_pf_hc_add, build_pf_row_gather,
+    build_qsa_group_batched, build_qsa_kv_gather, build_qsa_score, build_shift_head,
+    build_shift_stage, build_shift_tail, build_stage_batched,
 )
 from llm.Qwen4Vision import export_vision_stage
 
@@ -464,21 +466,34 @@ def build_decode_prep(ckpt: Path, out_dir: Path, *, capacity=2304, chip="cv84x6"
 
 
 def expected_network_names(cfg: dict, ple_layout="quad4", *, embed_layout="tpu", rope_layout="tpu",
-                           vision_prep="tpu", batched_prefill=False):
-    """Exact ordered 61-graph (quad4), 73-graph (head16), or 51-graph (cpu_ple) inventory for cv84x6-llm-server.
+                           vision_prep="tpu", batched_prefill=False, shift_stage=False):
+    """Exact ordered 61-graph (quad4), 73-graph (head16), 51-graph (cpu_ple), or P1 shifted-stage
+    inventory for cv84x6-llm-server.
 
-    When batched_prefill=True, each qwen4_stage_{s}.bmodel bundles qwen4_stage_{s} + its 12 shared-weight
-    per-layer prefill nets (qwen4_pf_L{4s+0..3}_{pre,mid,moe}) plus weight-free qwen4_pf_{gdn,hc_add,fa}
-    and qwen4_qsa_score nets.
+    When batched_prefill=True, each stage bmodel bundles its zero-copy shared-weight per-layer prefill
+    nets (`qwen4_pf_L{0..39}_{pre,mid}`) plus weight-free prefill/QSA helper nets.
+    When shift_stage=True (implies batched_prefill=True), replaces `qwen4_stage_0..9` with half-layer
+    shifted `qwen4_shift_head`, `qwen4_shift_stage_0..8`, `qwen4_shift_tail` and adds
+    `qwen4_qsa_kv_gather`, `qwen4_pf_expert_mlp_4x`, and `qwen4_pf_row_gather`.
     """
+    if shift_stage:
+        batched_prefill = True
     tc, vc = cfg["text_config"], cfg["vision_config"]
     full_layers = [i for i, k in enumerate(tc["layer_types"]) if k == "full_attention"]
     ple_heads = tc.get("heads_per_ngram", 8) * (tc.get("ngram_size", 3) - 1)
-    names = [*(f"qwen4_stage_{s}" for s in range(len(tc["layer_types"]) // 4)), "qwen4_lm_head"]
+    num_stages = len(tc["layer_types"]) // 4
+    if shift_stage:
+        names = ["qwen4_shift_head", *(f"qwen4_shift_stage_{s}" for s in range(num_stages - 1)), "qwen4_shift_tail", "qwen4_lm_head"]
+    else:
+        names = [*(f"qwen4_stage_{s}" for s in range(num_stages)), "qwen4_lm_head"]
     if batched_prefill:
         names.extend([
             "qwen4_pf_gdn", "qwen4_pf_hc_add", "qwen4_pf_fa", "qwen4_qsa_score",
             "qwen4_pf_expert_mlp", "qwen4_pf_expert_mlp_2x",
+        ])
+    if shift_stage:
+        names.extend([
+            "qwen4_qsa_kv_gather", "qwen4_pf_expert_mlp_4x", "qwen4_pf_row_gather",
         ])
     if rope_layout == "tpu":
         names.append("qwen4_decode_prep")
@@ -520,7 +535,9 @@ def _resolve_prebuilt(name: str, out_dir: Path, prebuilt_dir):
 
 def build_auxiliary_parts(ckpt: Path, out_dir: Path, *, capacity=2304, grid=DEFAULT_GRID, chip="cv84x6",
                         prebuilt_dir: Path = None, ple_bits=4, fit_ple_scale=True, embedding_bits=8,
-                        only_mlir=False, cpu_ple=False, batched_prefill=False):
+                        only_mlir=False, cpu_ple=False, batched_prefill=False, shift_stage=False):
+    if shift_stage:
+        batched_prefill = True
     cfg = json.loads((ckpt / "config.json").read_text())
     tc, vc = cfg["text_config"], cfg["vision_config"]
     full_layers = [i for i, k in enumerate(tc["layer_types"]) if k == "full_attention"]
@@ -545,7 +562,7 @@ def build_auxiliary_parts(ckpt: Path, out_dir: Path, *, capacity=2304, grid=DEFA
             run_or_reuse(f"ple_quad_{q}", lambda idx=q: export_ple_quad(ckpt, idx, out_dir, bits=ple_bits, fit_scale=fit_ple_scale, chip=chip, only_mlir=only_mlir))
     for lid in full_layers:
         if batched_prefill:
-            run_or_reuse(f"qsa_group_{lid}", lambda layer=lid: build_qsa_group_batched(ckpt, layer, out_dir, chip=chip, only_mlir=only_mlir))
+            run_or_reuse(f"qsa_group_{lid}", lambda layer=lid: build_qsa_group_batched(ckpt, layer, out_dir, bf16_io=shift_stage, chip=chip, only_mlir=only_mlir))
         else:
             run_or_reuse(f"qsa_group_{lid}", lambda layer=lid: export_qsa_group(ckpt, layer, out_dir, chip=chip, only_mlir=only_mlir))
     run_or_reuse("qsa_select", lambda: export_qsa_select(ckpt, out_dir, capacity=capacity, chip=chip, only_mlir=only_mlir))
@@ -564,7 +581,9 @@ def build_auxiliary_parts(ckpt: Path, out_dir: Path, *, capacity=2304, grid=DEFA
 
 def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
                 windows=DEFAULT_WINDOWS, prebuilt_dir=None, model_name="model.bmodel",
-                cpu_ple=False, batched_prefill=False, prefill_lens=DEFAULT_PREFILL_LENS):
+                cpu_ple=False, batched_prefill=False, shift_stage=False, prefill_lens=DEFAULT_PREFILL_LENS):
+    if shift_stage:
+        batched_prefill = True
     cfg = json.loads((ckpt / "config.json").read_text())
     ple_layout = "cpu_w4" if cpu_ple else "quad4"
     embed_layout = "cpu_w8" if cpu_ple else "tpu"
@@ -573,7 +592,7 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
     parts, missing = [], []
     for name in expected_network_names(cfg, ple_layout=ple_layout, embed_layout=embed_layout,
                                        rope_layout=rope_layout, vision_prep=vision_prep,
-                                       batched_prefill=batched_prefill):
+                                       batched_prefill=batched_prefill, shift_stage=shift_stage):
         p = _resolve_prebuilt(name, out_dir, prebuilt_dir)
         (missing.append(name) if p is None else parts.append(p))
     if missing:
@@ -603,6 +622,17 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
             "conv_layout": "1x4x8192",
             "moe_split": 1,
         })
+    if shift_stage:
+        manifest.update({
+            "shift_stage": True,
+            "expert_mlp_4x_lens": list(DEFAULT_EXPERT_MLP_4X_LENS),
+            "expert_mlp_packed_scales": True,
+            "qsa_bf16_io": True,
+            "qsa_kv_gather": True,
+            "qsa_kv_gather_arch_groups": list(DEFAULT_QSA_KV_GATHER_ARCH_GROUPS),
+            "qsa_kv_gather_counts": list(DEFAULT_QSA_KV_GATHER_COUNTS),
+            "pf_row_gather_lens": list(DEFAULT_PF_ROW_GATHER_LENS),
+        })
     if cpu_ple:
         manifest.update({
             "ple_file": "ple_w4.bin",
@@ -622,32 +652,48 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
 def build_all(ckpt: Path, out_dir: Path, *, chip="cv84x6", capacity=2304, windows=None,
               grid=DEFAULT_GRID, prebuilt_dir=None, ple_bits=4, fit_ple_scale=True,
               embedding_bits=8, only_mlir=False, model_name="model.bmodel",
-              cpu_ple=False, batched_prefill=False, prefill_lens=DEFAULT_PREFILL_LENS):
+              cpu_ple=False, batched_prefill=False, shift_stage=False, prefill_lens=DEFAULT_PREFILL_LENS):
+    if shift_stage:
+        batched_prefill = True
     out_dir.mkdir(parents=True, exist_ok=True)
     windows = stage_windows(capacity) if windows is None else windows
     cfg = json.loads((ckpt / "config.json").read_text())
-    for s in range(len(cfg["text_config"]["layer_types"]) // 4):
-        if batched_prefill:
-            build_stage_batched(s, ckpt, out_dir, windows=windows, prefill_lens=prefill_lens,
-                                chip=chip, only_mlir=only_mlir)
-        else:
-            build_stage(s, ckpt, out_dir, windows=windows, chip=chip, only_mlir=only_mlir)
+    num_stages = len(cfg["text_config"]["layer_types"]) // 4
+    if shift_stage:
+        build_shift_head(ckpt, out_dir, prefill_lens=prefill_lens, chip=chip, only_mlir=only_mlir)
+        for s in range(num_stages - 1):
+            build_shift_stage(s, ckpt, out_dir, windows=windows, prefill_lens=prefill_lens,
+                              chip=chip, only_mlir=only_mlir)
+        build_shift_tail(ckpt, out_dir, windows=windows, prefill_lens=prefill_lens,
+                         chip=chip, only_mlir=only_mlir)
+    else:
+        for s in range(num_stages):
+            if batched_prefill:
+                build_stage_batched(s, ckpt, out_dir, windows=windows, prefill_lens=prefill_lens,
+                                    chip=chip, only_mlir=only_mlir)
+            else:
+                build_stage(s, ckpt, out_dir, windows=windows, chip=chip, only_mlir=only_mlir)
     if batched_prefill:
         build_pf_gdn(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
         build_pf_hc_add(ckpt, out_dir, lens=prefill_lens, chip=chip, only_mlir=only_mlir)
         build_pf_fa(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
-        build_qsa_score(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
-        build_pf_expert_mlp(ckpt, out_dir, count=1, chip=chip, only_mlir=only_mlir)
-        build_pf_expert_mlp(ckpt, out_dir, count=2, chip=chip, only_mlir=only_mlir)
+        build_qsa_score(ckpt, out_dir, bf16_input=shift_stage, chip=chip, only_mlir=only_mlir)
+        build_pf_expert_mlp(ckpt, out_dir, count=1, packed_scales=shift_stage, chip=chip, only_mlir=only_mlir)
+        build_pf_expert_mlp(ckpt, out_dir, count=2, packed_scales=shift_stage, chip=chip, only_mlir=only_mlir)
+    if shift_stage:
+        build_qsa_kv_gather(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
+        build_pf_expert_mlp(ckpt, out_dir, count=4, packed_scales=True, chip=chip, only_mlir=only_mlir)
+        build_pf_row_gather(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
     build_lm_head(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
     if not cpu_ple:
         build_decode_prep(ckpt, out_dir, capacity=capacity, chip=chip, only_mlir=only_mlir)
     build_auxiliary_parts(ckpt, out_dir, capacity=capacity, grid=grid, chip=chip, prebuilt_dir=prebuilt_dir,
                           ple_bits=ple_bits, fit_ple_scale=fit_ple_scale, embedding_bits=embedding_bits,
-                          only_mlir=only_mlir, cpu_ple=cpu_ple, batched_prefill=batched_prefill)
+                          only_mlir=only_mlir, cpu_ple=cpu_ple, batched_prefill=batched_prefill, shift_stage=shift_stage)
     return out_dir if only_mlir else combine_all(out_dir, ckpt, capacity=capacity, grid=grid, windows=windows,
                                                  prebuilt_dir=prebuilt_dir, model_name=model_name, cpu_ple=cpu_ple,
-                                                 batched_prefill=batched_prefill, prefill_lens=prefill_lens)
+                                                 batched_prefill=batched_prefill, shift_stage=shift_stage,
+                                                 prefill_lens=prefill_lens)
 
 
 class Qwen4Fused4CoreConverter:
@@ -694,18 +740,31 @@ def main():
                     help="Export 51-net slim BModel + standalone CPU ple_w4.bin and embed_w8.bin")
     ap.add_argument("--batched-prefill", "--batched_prefill", dest="batched_prefill", action="store_true",
                     help="Bundle zero-duplication per-layer batched prefill graphs (L=4/16/64/256/512/1024/2048) with fused Decode")
+    ap.add_argument("--shift-stage", "--shift_stage", dest="shift_stage", action="store_true",
+                    help="Build P1 half-layer shifted 1-Pass QSA Decode stages + BF16 QSA + TPU Gather + 4x packed MoE")
     ap.add_argument("--prefill_lens", default=",".join(str(x) for x in DEFAULT_PREFILL_LENS),
                     help="Comma-separated batched prefill chunk lengths (multiples of 4)")
     ap.add_argument("--stage", type=int, default=None)
+    ap.add_argument("--shift_stage_idx", type=int, default=None)
     ap.add_argument("--ple_quad", type=int, default=None)
-    for flag in ("lm_head", "decode_prep", "token_embedding", "controls", "text_positions", "ple", "ple_w4_bin", "embed_w8_bin", "qsa", "qsa_select", "qsa_score", "vision", "pf_gdn", "pf_hc_add", "pf_fa", "pf_expert_mlp", "combine"):
+    for flag in ("shift_head", "shift_tail", "lm_head", "decode_prep", "token_embedding", "controls", "text_positions",
+                 "ple", "ple_w4_bin", "embed_w8_bin", "qsa", "qsa_select", "qsa_score", "qsa_kv_gather", "vision",
+                 "pf_gdn", "pf_hc_add", "pf_fa", "pf_expert_mlp", "pf_row_gather", "combine"):
         ap.add_argument(f"--{flag}", action="store_true")
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     windows = stage_windows(args.capacity)
     prefill_lens = tuple(int(x) for x in args.prefill_lens.split(",") if x.strip())
-    if args.stage is not None:
+    if args.shift_head:
+        build_shift_head(args.model_path, args.out_dir, prefill_lens=prefill_lens, chip=args.chip, only_mlir=args.only_mlir)
+    elif args.shift_stage_idx is not None:
+        build_shift_stage(args.shift_stage_idx, args.model_path, args.out_dir, windows=windows,
+                          prefill_lens=prefill_lens, chip=args.chip, only_mlir=args.only_mlir)
+    elif args.shift_tail:
+        build_shift_tail(args.model_path, args.out_dir, windows=windows, prefill_lens=prefill_lens,
+                         chip=args.chip, only_mlir=args.only_mlir)
+    elif args.stage is not None:
         if args.batched_prefill:
             build_stage_batched(args.stage, args.model_path, args.out_dir, windows=windows,
                                 prefill_lens=prefill_lens, chip=args.chip, only_mlir=args.only_mlir)
@@ -718,10 +777,16 @@ def main():
     elif args.pf_fa:
         build_pf_fa(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.pf_expert_mlp:
-        build_pf_expert_mlp(args.model_path, args.out_dir, count=1, chip=args.chip, only_mlir=args.only_mlir)
-        build_pf_expert_mlp(args.model_path, args.out_dir, count=2, chip=args.chip, only_mlir=args.only_mlir)
+        build_pf_expert_mlp(args.model_path, args.out_dir, count=1, packed_scales=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
+        build_pf_expert_mlp(args.model_path, args.out_dir, count=2, packed_scales=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
+        if args.shift_stage:
+            build_pf_expert_mlp(args.model_path, args.out_dir, count=4, packed_scales=True, chip=args.chip, only_mlir=args.only_mlir)
+    elif args.pf_row_gather:
+        build_pf_row_gather(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+    elif args.qsa_kv_gather:
+        build_qsa_kv_gather(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.qsa_score:
-        build_qsa_score(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+        build_qsa_score(args.model_path, args.out_dir, bf16_input=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
     elif args.ple_quad is not None:
         export_ple_quad(args.model_path, args.ple_quad, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.ple_w4_bin:
@@ -750,12 +815,14 @@ def main():
         cfg = json.loads((args.model_path / "config.json").read_text())
         for lid, kind in enumerate(cfg["text_config"]["layer_types"]):
             if kind == "full_attention":
-                if args.batched_prefill:
-                    build_qsa_group_batched(args.model_path, lid, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+                if args.batched_prefill or args.shift_stage:
+                    build_qsa_group_batched(args.model_path, lid, args.out_dir, bf16_io=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
                 else:
                     export_qsa_group(args.model_path, lid, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
-        if args.batched_prefill:
-            build_qsa_score(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+        if args.batched_prefill or args.shift_stage:
+            build_qsa_score(args.model_path, args.out_dir, bf16_input=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
+        if args.shift_stage:
+            build_qsa_kv_gather(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
         export_qsa_select(args.model_path, args.out_dir, capacity=args.capacity, chip=args.chip, only_mlir=args.only_mlir)
     elif args.vision:
         vc = SimpleNamespace(**json.loads((args.model_path / "config.json").read_text())["vision_config"])
@@ -765,12 +832,12 @@ def main():
     elif args.combine:
         combine_all(args.out_dir, args.model_path, capacity=args.capacity, windows=windows,
                     prebuilt_dir=args.prebuilt_dir, model_name=args.model_name, cpu_ple=args.cpu_ple,
-                    batched_prefill=args.batched_prefill, prefill_lens=prefill_lens)
+                    batched_prefill=args.batched_prefill, shift_stage=args.shift_stage, prefill_lens=prefill_lens)
     else:
         build_all(args.model_path, args.out_dir, chip=args.chip, capacity=args.capacity,
                   windows=windows, prebuilt_dir=args.prebuilt_dir, only_mlir=args.only_mlir,
                   model_name=args.model_name, cpu_ple=args.cpu_ple,
-                  batched_prefill=args.batched_prefill, prefill_lens=prefill_lens)
+                  batched_prefill=args.batched_prefill, shift_stage=args.shift_stage, prefill_lens=prefill_lens)
 
 
 if __name__ == "__main__":
