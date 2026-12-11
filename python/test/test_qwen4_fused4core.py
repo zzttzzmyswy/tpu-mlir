@@ -40,9 +40,9 @@ from llm.Qwen4BatchedPrefill import (
     DEFAULT_EXPERT_MLP_2X_LENS, DEFAULT_EXPERT_MLP_4X_LENS, DEFAULT_EXPERT_MLP_LENS,
     DEFAULT_FA_CONFIGS, DEFAULT_GDN_LENS, DEFAULT_PF_ROW_GATHER_LENS, DEFAULT_PREFILL_LENS,
     DEFAULT_QSA_KV_GATHER_ARCH_GROUPS, DEFAULT_QSA_KV_GATHER_COUNTS, DEFAULT_QSA_SCORE_CONFIGS,
-    _render_pf_expert_mlp_mlir, _render_pf_expert_mlp_packed_mlir, add_expert_weights_split2,
-    build_pf_row_gather, build_qsa_kv_gather, parse_final_mlir_weights,
-    remap_final_mlir_to_stage, verify_shift_stage_expert_coeff_order,
+    _render_pf_expert_mlp_mlir, _render_pf_expert_mlp_packed_mlir, _render_qsa_score_bf16_mlir,
+    add_expert_weights_split2, build_pf_row_gather, build_qsa_group_batched, build_qsa_kv_gather,
+    parse_final_mlir_weights, remap_final_mlir_to_stage, verify_shift_stage_expert_coeff_order,
     verify_stage_expert_coeff_order,
 )
 from llm.Qwen4Fused4Core import (
@@ -817,6 +817,110 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
         Y1 = B1 @ (X[H:] - Cb @ Y0)
         got = np.concatenate([Y0, Y1], axis=0)
         np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
+
+    def test_tier2_qsa_score_4core_split_bf16_out_and_anti_jump_ladder(self):
+        # 1) Anti-power-of-2-jump mq=1 G_pad ladder (multiples of 256 up to 32768)
+        mq1_gs = [g for mq, g in DEFAULT_QSA_SCORE_CONFIGS if mq == 1]
+        self.assertEqual(mq1_gs, sorted(set(mq1_gs)))
+        self.assertTrue(all(g % 256 == 0 for g in mq1_gs))
+        for req_g in (1024, 1536, 2048, 3072, 4096, 4608, 6144, 8192, 8704, 10752, 12288, 16384, 16896, 20480, 24576, 32768):
+            self.assertIn(req_g, mq1_gs)
+
+        # 2) mq=1 & mq=16 use q4 @ k4^T with 4-batch G_pad split and optional BF16 output
+        m1_bf16 = _render_qsa_score_bf16_mlir(1, 20480, 4, 128, "bm1684x2", bf16_output=True)
+        self.assertIn('module.addr_mode = "io_tag"', m1_bf16)
+        self.assertIn('module.cores = 4 : i64', m1_bf16)
+        self.assertIn('module.outputs = ["gmax"]', m1_bf16)
+        self.assertIn("shape = [4, 5120, 128]", m1_bf16)
+        self.assertIn("(tensor<4x4x128xbf16>, tensor<4x5120x128xbf16>", m1_bf16)
+        self.assertIn("-> tensor<20480xbf16>", m1_bf16)
+        self.assertNotIn('"tpu.Cast"', m1_bf16)
+
+        m1_f32 = _render_qsa_score_bf16_mlir(1, 20480, 4, 128, "bm1684x2", bf16_output=False)
+        self.assertIn('module.outputs = ["gmax_f32"]', m1_f32)
+        self.assertIn('"tpu.Cast"', m1_f32)
+        self.assertIn("-> tensor<20480xf32>", m1_f32)
+
+        m16 = _render_qsa_score_bf16_mlir(16, 8192, 4, 128, "bm1684x2", bf16_output=True)
+        self.assertIn("(tensor<4x64x128xbf16>, tensor<4x2048x128xbf16>", m16)
+
+        # 3) mq>=64 uses k4 @ q4^T for high TIU utilization during prefill
+        m256 = _render_qsa_score_bf16_mlir(256, 20480, 4, 128, "bm1684x2", bf16_output=True)
+        self.assertIn("(tensor<4x5120x128xbf16>, tensor<4x1024x128xbf16>", m256)
+        self.assertIn("axes = [3]", m256)
+        self.assertIn("axes = [2]", m256)
+
+        # 4) Exact mathematical equivalence of both 4-batch factorizations vs reference flat matmul
+        gen = torch.Generator().manual_seed(3447)
+        for mq, gpad in ((1, 1024), (16, 1024), (64, 1024)):
+            q = torch.randn(mq, 4, 128, generator=gen)
+            k = torch.randn(gpad, 128, generator=gen)
+            scale = 128 ** -0.5
+            ref = torch.matmul(q.reshape(mq * 4, 128), k.T).relu().reshape(mq, 4, gpad).sum(1).mul(scale).amax(0)
+            k4 = k.reshape(4, gpad // 4, 128)
+            q4 = q.reshape(1, mq * 4, 128).expand(4, mq * 4, 128)
+            if mq < 64:
+                got = torch.matmul(q4, k4.transpose(1, 2)).relu().reshape(4, mq, 4, gpad // 4).sum(2).mul(scale).amax(1).reshape(gpad)
+            else:
+                got = torch.matmul(k4, q4.transpose(1, 2)).relu().reshape(4, gpad // 4, mq, 4).sum(3).mul(scale).amax(2).reshape(gpad)
+            torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
+
+    def test_tier2_qsa_kv_gather_small_n_and_qsa_group_q1_stage(self):
+        self.assertEqual(DEFAULT_QSA_KV_GATHER_COUNTS, (4, 8, 16, 32, 64, 513, 576))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt, out_dir = root / "ckpt", root / "out"
+            ckpt.mkdir()
+            out_dir.mkdir()
+            cfg = {
+                "text_config": {
+                    "hidden_size": 256, "indexer_n_heads": 4, "indexer_head_dim": 64,
+                    "indexer_compress_ratio": 4, "rms_norm_eps": 1e-6, "head_dim": 256,
+                    "rope_parameters": {"partial_rotary_factor": 0.25},
+                    "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)],
+                    "vocab_size": 248320, "heads_per_ngram": 8, "ngram_size": 3,
+                },
+                "vision_config": {"depth": 27},
+            }
+            (ckpt / "config.json").write_text(json.dumps(cfg))
+            prefix = "model.language_model.layers.3.self_attn.indexer."
+            save_file({
+                prefix + "index_qk_proj.weight": torch.randn((4 + 1) * 64, 256),
+                prefix + "q_layernorm.weight": torch.zeros(64),
+                prefix + "k_layernorm.weight": torch.zeros(64),
+            }, str(ckpt / "model.safetensors"))
+
+            # Verify MLIRImporter-based emit_q1 emits 3 MLIR stages when tpu_mlir is present
+            try:
+                import tpu_mlir  # noqa: F401
+                has_tpu_mlir = True
+            except ModuleNotFoundError:
+                has_tpu_mlir = False
+            if has_tpu_mlir:
+                mlirs = build_qsa_group_batched(ckpt, 3, out_dir, bf16_io=True, emit_q1=True, chip="bm1684x2", only_mlir=True)
+                self.assertEqual(len(mlirs), 3)
+                q1_txt = mlirs[2].read_text()
+                self.assertIn("tensor<1x256xf32>", q1_txt)
+                self.assertIn("tensor<1x4x64xf32>", q1_txt)
+                self.assertNotIn("k_weight", q1_txt)
+                self.assertNotIn("k_proj", q1_txt)
+
+            # Verify manifest includes Tier-2 QSA flags and keeps 141-net inventory
+            cache = root / "cache"
+            cache.mkdir()
+            for name in expected_network_names(cfg, ple_layout="cpu_w4", embed_layout="cpu_w8",
+                                               rope_layout="cpu", vision_prep="cpu", shift_stage=True):
+                (cache / f"{name}.bmodel").write_bytes(b"stub")
+            with mock.patch("llm.Qwen4Fused4Core.subprocess.run"), \
+                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output", return_value="info"):
+                combine_all(out_dir, ckpt, capacity=131072, windows=stage_windows(131072),
+                            prebuilt_dir=[cache], model_name="tier2_qsa.bmodel",
+                            cpu_ple=True, shift_stage=True)
+            manifest = json.loads((out_dir / "model-manifest.json").read_text())
+            self.assertEqual(manifest["network_count"], 141)
+            self.assertTrue(manifest["qsa_score_bf16_out"])
+            self.assertTrue(manifest["qsa_group_q1_stage"])
+            self.assertEqual(manifest["qsa_kv_gather_counts"], [4, 8, 16, 32, 64, 513, 576])
 
 
 if __name__ == "__main__":
