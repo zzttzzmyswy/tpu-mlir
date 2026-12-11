@@ -37,10 +37,13 @@ from llm.Qwen4AuxGraphs import (
     unpack_rows,
 )
 from llm.Qwen4BatchedPrefill import (
-    DEFAULT_EXPERT_MLP_2X_LENS, DEFAULT_EXPERT_MLP_LENS, DEFAULT_FA_CONFIGS, DEFAULT_GDN_LENS,
-    DEFAULT_PREFILL_LENS, DEFAULT_QSA_SCORE_CONFIGS,
-    _render_pf_expert_mlp_mlir, add_expert_weights_split2, parse_final_mlir_weights,
-    remap_final_mlir_to_stage, verify_stage_expert_coeff_order,
+    DEFAULT_EXPERT_MLP_2X_LENS, DEFAULT_EXPERT_MLP_4X_LENS, DEFAULT_EXPERT_MLP_LENS,
+    DEFAULT_FA_CONFIGS, DEFAULT_GDN_LENS, DEFAULT_PF_ROW_GATHER_LENS, DEFAULT_PREFILL_LENS,
+    DEFAULT_QSA_KV_GATHER_ARCH_GROUPS, DEFAULT_QSA_KV_GATHER_COUNTS, DEFAULT_QSA_SCORE_CONFIGS,
+    _render_pf_expert_mlp_mlir, _render_pf_expert_mlp_packed_mlir, add_expert_weights_split2,
+    build_pf_row_gather, build_qsa_kv_gather, parse_final_mlir_weights,
+    remap_final_mlir_to_stage, verify_shift_stage_expert_coeff_order,
+    verify_stage_expert_coeff_order,
 )
 from llm.Qwen4Fused4Core import (
     DEFAULT_WINDOWS, Qwen4Fused4CoreConverter, _resolve_prebuilt,
@@ -527,7 +530,7 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
                     "qwen4_pf_expert_mlp", "qwen4_pf_expert_mlp_2x"):
             self.assertIn(req, names)
         self.assertEqual(DEFAULT_PREFILL_LENS, (4, 16, 64, 256, 512, 1024, 2048))
-        self.assertEqual(DEFAULT_GDN_LENS, (4, 16, 64, 256))
+        self.assertEqual(DEFAULT_GDN_LENS, (4, 16, 64, 256, 512, 1024))
         self.assertEqual(DEFAULT_EXPERT_MLP_LENS, (16, 32, 64, 128, 256, 512, 1024))
         self.assertEqual(DEFAULT_EXPERT_MLP_2X_LENS, (16, 32, 64, 128, 256))
         self.assertEqual(DEFAULT_FA_CONFIGS, ((4, 2112), (16, 2112), (64, 2112), (256, 2304), (512, 2560)))
@@ -709,6 +712,111 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
         got = A.float().numpy()
         cos = float(np.dot(ref.ravel(), got.ravel()) / (np.linalg.norm(ref) * np.linalg.norm(got)))
         self.assertGreater(cos, 0.9999)
+
+    def test_p1_shift_stage_inventory_and_manifest(self):
+        layer_types = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)]
+        cfg = {"text_config": {"layer_types": layer_types, "vocab_size": 248320, "heads_per_ngram": 8, "ngram_size": 3},
+               "vision_config": {"depth": 27}}
+        names = expected_network_names(cfg, ple_layout="cpu_w4", embed_layout="cpu_w8",
+                                       rope_layout="cpu", vision_prep="cpu", shift_stage=True)
+        # 11 shift stages + 1 lm_head + 9 weight-free prefill/QSA nets + 10 qsa_group + 1 qsa_select + 29 vision = 61 parts
+        # + 80 bundled per-layer prefill nets (7 in head + 9*8 in shift_stage + 1 in tail) = 141 total nets
+        self.assertEqual((len(names), len(set(names))), (61, 61))
+        self.assertIn("qwen4_shift_head", names)
+        self.assertIn("qwen4_shift_tail", names)
+        for s in range(9):
+            self.assertIn(f"qwen4_shift_stage_{s}", names)
+        self.assertNotIn("qwen4_stage_0", names)
+        for p1_net in ("qwen4_qsa_kv_gather", "qwen4_pf_expert_mlp_4x", "qwen4_pf_row_gather"):
+            self.assertIn(p1_net, names)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt, out_dir, cache = root / "ckpt", root / "out", root / "cache"
+            for d in (ckpt, out_dir, cache):
+                d.mkdir()
+            (ckpt / "config.json").write_text(json.dumps(cfg))
+            for name in names:
+                (cache / f"{name}.bmodel").write_bytes(b"stub")
+            with mock.patch("llm.Qwen4Fused4Core.subprocess.run") as run_mock, \
+                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output", return_value="info"):
+                combine_all(out_dir, ckpt, capacity=131072, windows=stage_windows(131072),
+                            prebuilt_dir=[cache], model_name="p1_shift.bmodel",
+                            cpu_ple=True, shift_stage=True)
+                self.assertEqual(run_mock.call_args.args[0][:2], ["model_tool", "--combine"])
+            manifest = json.loads((out_dir / "model-manifest.json").read_text())
+            self.assertEqual(manifest["network_count"], 141)
+            self.assertTrue(manifest["shift_stage"])
+            self.assertTrue(manifest["expert_mlp_packed_scales"])
+            self.assertTrue(manifest["qsa_bf16_io"])
+            self.assertTrue(manifest["qsa_kv_gather"])
+            self.assertEqual(manifest["expert_mlp_4x_lens"], list(DEFAULT_EXPERT_MLP_4X_LENS))
+            self.assertEqual(manifest["pf_row_gather_lens"], list(DEFAULT_PF_ROW_GATHER_LENS))
+            self.assertEqual(manifest["gdn_lens"], list(DEFAULT_GDN_LENS))
+            self.assertIn(1024, DEFAULT_GDN_LENS)
+            self.assertIn((1, 12288), DEFAULT_QSA_SCORE_CONFIGS)
+            self.assertIn((256, 12288), DEFAULT_QSA_SCORE_CONFIGS)
+
+    def test_packed_4x_expert_mlp_mlir_18_io_and_gather_emitters(self):
+        mlir4 = _render_pf_expert_mlp_packed_mlir(64, 2048, 512, 16, "bm1684x2", "qwen4_pf_expert_mlp_4x", count=4)
+        self.assertIn('module.addr_mode = "io_tag"', mlir4)
+        self.assertIn('module.weight_file = ""', mlir4)
+        self.assertIn("tensor<4x64x2048xbf16>", mlir4)
+        self.assertIn("tensor<3x16384xbf16>", mlir4)
+        # 1 x_all + 4 * (gw, uw, dw, s_gud) = 17 inputs + 1 output = 18 IOs (<= 26 CV84X6 IO_TAG limit)
+        self.assertEqual(mlir4.count('"top.Input"'), 17)
+        self.assertEqual(mlir4.count('"tpu.A16MatMul"'), 12)
+        self.assertNotIn("zp_gu", mlir4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt, out_dir = root / "ckpt", root / "out"
+            ckpt.mkdir()
+            out_dir.mkdir()
+            cfg = {"text_config": {"hidden_size": 2048, "indexer_compress_ratio": 4,
+                                   "num_key_value_heads": 2, "head_dim": 256}}
+            (ckpt / "config.json").write_text(json.dumps(cfg))
+            rg_mlirs = build_pf_row_gather(ckpt, out_dir, chip="bm1684x2", only_mlir=True)
+            self.assertEqual(len(rg_mlirs), len(DEFAULT_PF_ROW_GATHER_LENS))
+            self.assertIn('"tpu.Gather"', rg_mlirs[0].read_text())
+            kv_mlirs = build_qsa_kv_gather(ckpt, out_dir, chip="bm1684x2", only_mlir=True)
+            self.assertEqual(len(kv_mlirs), len(DEFAULT_QSA_KV_GATHER_ARCH_GROUPS) * len(DEFAULT_QSA_KV_GATHER_COUNTS))
+            kv_txt = kv_mlirs[0].read_text()
+            self.assertIn('module.addr_mode = "io_tag"', kv_txt)
+            self.assertEqual(kv_txt.count('"tpu.Gather"'), 2)
+
+    def test_verify_shift_stage_expert_coeff_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "shift_head_final.mlir"
+            lines = []
+            locs = []
+            lid_i = 1
+            for lid in (0, 1, 2):
+                for path in ("tpu.Mlp.1", "tpu.Mlp.2", "tpu.Mlp.5", "tpu.Mlp.6", "tpu.Mlp.9", "tpu.Mlp.10"):
+                    lines.append(f'  %{lid_i} = "top.Weight"() {{path = "{path}"}} : () -> tensor<1xui8> loc(#loc{lid_i})')
+                    locs.append(f'#loc{lid_i} = loc("L{lid:02d}.exp_s0_gate.qweight")')
+                    lid_i += 1
+            p.write_text("\n".join(lines + locs) + "\n")
+            verify_shift_stage_expert_coeff_order(p, [0, 1, 2])
+            with self.assertRaises(ValueError):
+                verify_shift_stage_expert_coeff_order(p, [0, 2, 1])
+
+    def test_schur_apply_gdn_inverse_parity(self):
+        C = 64
+        H = C // 2
+        rng = np.random.default_rng(99)
+        k = rng.normal(0.0, 0.25, size=(C, 32)).astype(np.float32)
+        k = k / (np.linalg.norm(k, axis=-1, keepdims=True) + 1e-6)
+        L = np.tril(k @ k.T * 0.5, k=-1).astype(np.float32)
+        X = rng.normal(0.0, 0.5, size=(C, 16)).astype(np.float32)
+        ref = np.linalg.solve(np.eye(C, dtype=np.float32) + L, X)
+        # Invert only up to 32x32 diagonal blocks B0, B1, then Schur-apply on X
+        B0 = np.linalg.inv(np.eye(H, dtype=np.float32) + L[:H, :H])
+        B1 = np.linalg.inv(np.eye(H, dtype=np.float32) + L[H:, H:])
+        Cb = L[H:, :H]
+        Y0 = B0 @ X[:H]
+        Y1 = B1 @ (X[H:] - Cb @ Y0)
+        got = np.concatenate([Y0, Y1], axis=0)
+        np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
