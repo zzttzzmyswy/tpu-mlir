@@ -424,6 +424,15 @@ if __name__ == '__main__':
             and (module_name, class_name) == ("llm.Qwen3_5Converter", "Qwen3_5Converter")):
         module_name, class_name = "llm.Qwen3_5TPConverter", "Qwen3_5TPConverter"
 
+    # MiniCPM-V-4.7 MoE 4-core static fused (CV84X6 / BM1684X2)
+    text_cfg = getattr(config, "text_config", None)
+    if (model_type == "minicpmv4_7" and args.chip in ("cv84x6", "bm1684x2")
+            and args.num_device == 1 and args.batch == 1 and not args.dynamic
+            and getattr(text_cfg, "num_experts", 0) > 0
+            and (module_name, class_name) == ("llm.MiniCPMV4_6Converter", "MiniCPMV4_6Converter")):
+        module_name, class_name = "llm.MiniCPMV4_7Fused4Core", "MiniCPMV4_7Fused4CoreConverter"
+        opts = {"default_max_shape": (448, 448), "pixel_multiple": 56}
+
     if args.max_pixels is None:
         default_shape = opts.get("default_max_shape", (768, 768))
         args.max_shape = [int(default_shape[0]), int(default_shape[1])]
