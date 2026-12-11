@@ -33,12 +33,14 @@ DEFAULT_EXPERT_MLP_2X_LENS = (16, 32, 64, 128, 256)
 DEFAULT_EXPERT_MLP_4X_LENS = (16, 32, 64, 128, 256)
 DEFAULT_PF_ROW_GATHER_LENS = (512, 1024, 2048, 4096)
 DEFAULT_QSA_KV_GATHER_ARCH_GROUPS = (2048, 4096, 8192, 16384, 32768)
-DEFAULT_QSA_KV_GATHER_COUNTS = (513, 576)
+DEFAULT_QSA_KV_GATHER_COUNTS = (4, 8, 16, 32, 64, 513, 576)
 DEFAULT_MOE_LENS = (16, 64, 256)
 DEFAULT_GDN_LENS = (4, 16, 64, 256, 512, 1024)
 DEFAULT_FA_CONFIGS = ((4, 2112), (16, 2112), (64, 2112), (256, 2304), (512, 2560))
 DEFAULT_QSA_SCORE_CONFIGS = (
-    (1, 1024), (1, 2048), (1, 4096), (1, 8192), (1, 12288), (1, 16384), (1, 20480), (1, 32768),
+    (1, 1024), (1, 1536), (1, 2048), (1, 3072), (1, 4096), (1, 4608), (1, 6144),
+    (1, 8192), (1, 8704), (1, 10752), (1, 12288), (1, 16384), (1, 16896),
+    (1, 20480), (1, 24576), (1, 32768),
     (4, 1024), (4, 4096), (4, 12288), (4, 32768),
     (16, 1024), (16, 4096), (16, 12288), (16, 32768),
     (64, 1024), (64, 4096), (64, 12288), (64, 32768),
@@ -1291,24 +1293,147 @@ def build_pf_fa(ckpt: Path, out_dir: Path, configs=DEFAULT_FA_CONFIGS, chip="cv8
     return final_bm
 
 
+def _render_qsa_score_bf16_mlir(mq: int, gpad: int, ih: int, idim: int, target: str,
+                                bf16_output: bool = True) -> str:
+    """Render weight-free 4-core static IO_TAG MLIR for `qwen4_qsa_score` with 4-batch G_pad split.
+
+    Splits keys `[G_pad, idim]` along the G_pad axis as `[4, G_pad/4, idim]` so each core reads
+    only its 1/4 slice of keys (`sum_S2L / keys ~= 1.04x` vs 4.05x broadcast):
+    - `mq < 64` (Decode `mq=1` & small prefill tails): `q4 [4, mq*ih, idim] @ k4 [4, G/4, idim]^T`
+      keeps output rows contiguous along `G/4` (eliminates strided L2S and single-core ReduceSum,
+      ~3.7-3.9x faster at 64K-128K).
+    - `mq >= 64` (batched prefill `mq=64, 256`): `k4 [4, G/4, idim] @ q4 [4, mq*ih, idim]^T`
+      maximizes TIU utilization (~5.9x faster at `mq=256, G=20480`).
+    """
+    assert gpad % 4 == 0, f"gpad {gpad} must be divisible by 4 for 4-core split"
+    g4 = gpad // 4
+    scale = idim ** -0.5
+    out_ty = "bf16" if bf16_output else "f32"
+    out_name = "gmax" if bf16_output else "gmax_f32"
+    lines = [
+        "#loc = loc(unknown)",
+        f'module @qwen4_qsa_score attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
+        f'module.asymmetric = false, module.chip = "{target}", module.cores = 4 : i64, '
+        f'module.devices = 1 : i64, module.high_precision = false, '
+        f'module.inputs = ["queries", "keys"], module.mode = "BF16", '
+        f'module.outputs = ["{out_name}"], module.platform = "LLM", '
+        f'module.q_group_size = 0 : i64, module.q_symmetric = false, '
+        f'module.state = "TPU_REORDERED", module.weight_file = ""}} {{',
+        f'  func.func @main(%arg0: tensor<{mq}x{ih}x{idim}xbf16>, %arg1: tensor<{gpad}x{idim}xbf16>) -> tensor<{gpad}x{out_ty}> {{',
+        '    %none = "top.None"() : () -> none',
+        f'    %q = "top.Input"(%arg0) : (tensor<{mq}x{ih}x{idim}xbf16>) -> tensor<{mq}x{ih}x{idim}xbf16> loc("queries")',
+        f'    %k = "top.Input"(%arg1) : (tensor<{gpad}x{idim}xbf16>) -> tensor<{gpad}x{idim}xbf16> loc("keys")',
+        f'    %k4 = "tpu.Reshape"(%k) {{flatten_start_dim = -1 : i64, shape = [4, {g4}, {idim}]}} : '
+        f'(tensor<{gpad}x{idim}xbf16>) -> tensor<4x{g4}x{idim}xbf16> loc("k4")',
+    ]
+    mm_attrs = (
+        '{do_relu = true, dq_type = "NONE", fuse_rq = false, hdim_is_batch = false, '
+        'input_zp = 0 : i64, is_lora = false, keep_dims = true, left_reuse = 0 : i64, '
+        'left_transpose = false, multipliers = [1], output_transpose = false, '
+        'q_group_size = 0 : i64, quant_mode = #tpu<rq_mode MultiplierShift>, '
+        'relu_limit = -1.000000e+00 : f64, right_transpose = true, right_zp = 0 : i64, '
+        'round_mode = #tpu<round_mode HalfAwayFromZero>, rshifts = [0]}'
+    )
+    if mq == 1:
+        lines += [
+            f'    %q4 = "tpu.Tile"(%q, %none) {{tile = [4, 1, 1]}} : (tensor<1x{ih}x{idim}xbf16>, none) -> tensor<4x{ih}x{idim}xbf16> loc("q4")',
+            f'    %mm = "tpu.MatMul"(%q4, %k4, %none, %none, %none) {mm_attrs} : '
+            f'(tensor<4x{ih}x{idim}xbf16>, tensor<4x{g4}x{idim}xbf16>, none, none, none) -> tensor<4x{ih}x{g4}xbf16> loc("qk_relu")',
+            f'    %hsum = "tpu.Reduce"(%mm, %none, %none) {{axes = [1], is_scalar = false, keepdims = false, mode = "ReduceSum"}} : '
+            f'(tensor<4x{ih}x{g4}xbf16>, none, none) -> tensor<4x{g4}xbf16> loc("hsum")',
+            f'    %sc = "tpu.MulConst"(%hsum) {{const_val = {scale!r} : f64, do_relu = false, is_scalar = false, '
+            f'multiplier = 1 : si32, relu_limit = -1.000000e+00 : f64, rshift = 0 : si32}} : '
+            f'(tensor<4x{g4}xbf16>) -> tensor<4x{g4}xbf16> loc("scaled")',
+            f'    %out_bf16 = "tpu.Reshape"(%sc) {{flatten_start_dim = -1 : i64, shape = [{gpad}]}} : '
+            f'(tensor<4x{g4}xbf16>) -> tensor<{gpad}xbf16> loc("gmax")',
+        ]
+    elif mq < 64:
+        mq_ih = mq * ih
+        lines += [
+            f'    %q3 = "tpu.Reshape"(%q) {{flatten_start_dim = -1 : i64, shape = [1, {mq_ih}, {idim}]}} : '
+            f'(tensor<{mq}x{ih}x{idim}xbf16>) -> tensor<1x{mq_ih}x{idim}xbf16> loc("q3")',
+            f'    %q4 = "tpu.Tile"(%q3, %none) {{tile = [4, 1, 1]}} : (tensor<1x{mq_ih}x{idim}xbf16>, none) -> tensor<4x{mq_ih}x{idim}xbf16> loc("q4")',
+            f'    %mm = "tpu.MatMul"(%q4, %k4, %none, %none, %none) {mm_attrs} : '
+            f'(tensor<4x{mq_ih}x{idim}xbf16>, tensor<4x{g4}x{idim}xbf16>, none, none, none) -> tensor<4x{mq_ih}x{g4}xbf16> loc("qk_relu")',
+            f'    %r4 = "tpu.Reshape"(%mm) {{flatten_start_dim = -1 : i64, shape = [4, {mq}, {ih}, {g4}]}} : '
+            f'(tensor<4x{mq_ih}x{g4}xbf16>) -> tensor<4x{mq}x{ih}x{g4}xbf16> loc("r4")',
+            f'    %hsum = "tpu.Reduce"(%r4, %none, %none) {{axes = [2], is_scalar = false, keepdims = false, mode = "ReduceSum"}} : '
+            f'(tensor<4x{mq}x{ih}x{g4}xbf16>, none, none) -> tensor<4x{mq}x{g4}xbf16> loc("hsum")',
+            f'    %sc = "tpu.MulConst"(%hsum) {{const_val = {scale!r} : f64, do_relu = false, is_scalar = false, '
+            f'multiplier = 1 : si32, relu_limit = -1.000000e+00 : f64, rshift = 0 : si32}} : '
+            f'(tensor<4x{mq}x{g4}xbf16>) -> tensor<4x{mq}x{g4}xbf16> loc("scaled")',
+            f'    %gm = "tpu.Reduce"(%sc, %none, %none) {{axes = [1], is_scalar = false, keepdims = false, mode = "ReduceMax"}} : '
+            f'(tensor<4x{mq}x{g4}xbf16>, none, none) -> tensor<4x{g4}xbf16> loc("gmax4")',
+            f'    %out_bf16 = "tpu.Reshape"(%gm) {{flatten_start_dim = -1 : i64, shape = [{gpad}]}} : '
+            f'(tensor<4x{g4}xbf16>) -> tensor<{gpad}xbf16> loc("gmax")',
+        ]
+    else:
+        mq_ih = mq * ih
+        lines += [
+            f'    %q3 = "tpu.Reshape"(%q) {{flatten_start_dim = -1 : i64, shape = [1, {mq_ih}, {idim}]}} : '
+            f'(tensor<{mq}x{ih}x{idim}xbf16>) -> tensor<1x{mq_ih}x{idim}xbf16> loc("q3")',
+            f'    %q4 = "tpu.Tile"(%q3, %none) {{tile = [4, 1, 1]}} : (tensor<1x{mq_ih}x{idim}xbf16>, none) -> tensor<4x{mq_ih}x{idim}xbf16> loc("q4")',
+            f'    %mm = "tpu.MatMul"(%k4, %q4, %none, %none, %none) {mm_attrs} : '
+            f'(tensor<4x{g4}x{idim}xbf16>, tensor<4x{mq_ih}x{idim}xbf16>, none, none, none) -> tensor<4x{g4}x{mq_ih}xbf16> loc("qk_relu")',
+            f'    %r4 = "tpu.Reshape"(%mm) {{flatten_start_dim = -1 : i64, shape = [4, {g4}, {mq}, {ih}]}} : '
+            f'(tensor<4x{g4}x{mq_ih}xbf16>) -> tensor<4x{g4}x{mq}x{ih}xbf16> loc("r4")',
+            f'    %hsum = "tpu.Reduce"(%r4, %none, %none) {{axes = [3], is_scalar = false, keepdims = false, mode = "ReduceSum"}} : '
+            f'(tensor<4x{g4}x{mq}x{ih}xbf16>, none, none) -> tensor<4x{g4}x{mq}xbf16> loc("hsum")',
+            f'    %sc = "tpu.MulConst"(%hsum) {{const_val = {scale!r} : f64, do_relu = false, is_scalar = false, '
+            f'multiplier = 1 : si32, relu_limit = -1.000000e+00 : f64, rshift = 0 : si32}} : '
+            f'(tensor<4x{g4}x{mq}xbf16>) -> tensor<4x{g4}x{mq}xbf16> loc("scaled")',
+            f'    %gm = "tpu.Reduce"(%sc, %none, %none) {{axes = [2], is_scalar = false, keepdims = false, mode = "ReduceMax"}} : '
+            f'(tensor<4x{g4}x{mq}xbf16>, none, none) -> tensor<4x{g4}xbf16> loc("gmax4")',
+            f'    %out_bf16 = "tpu.Reshape"(%gm) {{flatten_start_dim = -1 : i64, shape = [{gpad}]}} : '
+            f'(tensor<4x{g4}xbf16>) -> tensor<{gpad}xbf16> loc("gmax")',
+        ]
+    if not bf16_output:
+        lines.append(
+            f'    %out_f32 = "tpu.Cast"(%out_bf16) {{round_mode = #tpu<round_mode HalfAwayFromZero>, '
+            f'with_scale = false}} : (tensor<{gpad}xbf16>) -> tensor<{gpad}xf32> loc("gmax_f32")'
+        )
+        lines.append(f'    return %out_f32 : tensor<{gpad}xf32>')
+    else:
+        lines.append(f'    return %out_bf16 : tensor<{gpad}xbf16>')
+    lines += ['  }', '}']
+    return "\n".join(lines) + "\n"
+
+
 def build_qsa_score(ckpt: Path, out_dir: Path, configs=DEFAULT_QSA_SCORE_CONFIGS,
-                    bf16_input: bool = False, chip="cv84x6", only_mlir=False):
+                    bf16_input: bool = False, bf16_output: bool = False,
+                    chip="cv84x6", only_mlir=False):
     """Build weight-free 4-core static `qwen4_qsa_score.bmodel` for QSA Decode (mq=1) and Prefill block scoring.
 
     For each `(mq, G_pad)`:
       queries [mq, 4, 128] (bf16 if bf16_input else f32), keys [G_pad, 128] (bf16 if bf16_input else f32)
-      -> max_t sum_h relu(queries[t, h] @ keys[g]^T) * (128^-0.5) -> [G_pad] f32
+      -> max_t sum_h relu(queries[t, h] @ keys[g]^T) * (128^-0.5) -> [G_pad] (bf16 if bf16_output else f32)
     """
     final_bm = out_dir / "qwen4_qsa_score.bmodel"
     if not only_mlir and final_bm.is_file():
         return final_bm
-    loc, StringAttr, top, MLIRImporter, Platform = _mlir_env()
     tc = json.loads((ckpt / "config.json").read_text())["text_config"]
     ih, idim = tc["indexer_n_heads"], tc["indexer_head_dim"]
     target = resolve_chip(chip)
     sdir = out_dir / "qsa_score"
     sdir.mkdir(parents=True, exist_ok=True)
     bmodels, mlirs = [], []
+    if bf16_input:
+        for mq, gpad in configs:
+            sub = sdir / f"q{mq}_g{gpad}"
+            sub.mkdir(exist_ok=True)
+            mp = sub / "qwen4_qsa_score.mlir"
+            mp.write_text(_render_qsa_score_bf16_mlir(mq, gpad, ih, idim, target, bf16_output=bf16_output))
+            mlirs.append(mp)
+            if not only_mlir:
+                bm = sub / "qwen4_qsa_score.bmodel"
+                _compile_tpu_io_tag_bmodel(mp, bm, sub, use_lg=True)
+                bmodels.append(str(bm))
+        if only_mlir:
+            return mlirs
+        subprocess.run(["model_tool", "--combine", *bmodels, "-o", str(final_bm)], check=True)
+        return final_bm
+
+    loc, StringAttr, top, MLIRImporter, Platform = _mlir_env()
     for mq, gpad in configs:
         sub = sdir / f"q{mq}_g{gpad}"
         sub.mkdir(exist_ok=True)
@@ -1340,8 +1465,8 @@ def build_qsa_score(ckpt: Path, out_dir: Path, configs=DEFAULT_QSA_SCORE_CONFIGS
             bm = sub / "qwen4_qsa_score.bmodel"
             cmd = ["model_deploy.py", "--mlir", "qwen4_qsa_score.mlir", "--chip", target, "--num_core", "4",
                    "--quantize", "BF16"]
-            if bf16_input:
-                cmd.append("--quant_input")
+            if bf16_output:
+                cmd.append("--quant_output")
             cmd += ["--model", str(bm.resolve())]
             subprocess.run(cmd, cwd=sub, check=True)
             bmodels.append(str(bm))
@@ -1352,9 +1477,11 @@ def build_qsa_score(ckpt: Path, out_dir: Path, configs=DEFAULT_QSA_SCORE_CONFIGS
 
 
 def build_qsa_group_batched(ckpt: Path, layer: int, out_dir: Path, batch_lens=(4, 256),
-                            bf16_io: bool = False, chip="cv84x6", only_mlir=False):
-    """Build 2-stage 4-core `qsa_group_{layer}.bmodel` (Stage 0: N=4 exact ABI, Stage 1: N=256 batched)
-    with zero-duplication BF16 weight sharing across stages."""
+                            bf16_io: bool = False, emit_q1: bool = False,
+                            chip="cv84x6", only_mlir=False):
+    """Build multi-stage 4-core `qsa_group_{layer}.bmodel` (Stage 0: N=4 exact ABI, Stage 1: N=256 batched,
+    optional Stage 2: N=1 lightweight Q-only decode stage for grp_row in {0,1,2}) with zero-duplication
+    BF16 weight sharing across all stages."""
     net_name = f"qsa_group_{layer}"
     final_bm = out_dir / f"{net_name}.bmodel"
     if not only_mlir and final_bm.is_file():
@@ -1452,6 +1579,68 @@ def build_qsa_group_batched(ckpt: Path, layer: int, out_dir: Path, batch_lens=(4
             cmd += ["--model", f"{net_name}.bmodel"]
             subprocess.run(cmd, cwd=sub, check=True)
             bmodels.append(str(bm))
+            if anchor_final is None:
+                anchor_final = sub / f"{net_name}_{target}_bf16_final.mlir"
+                anchor_npz = str((sub / f"{net_name}_tpu_addressed_{target}_bf16_weight.npz").resolve())
+
+    if emit_q1:
+        sub1 = gdir / "n1_q"
+        sub1.mkdir(exist_ok=True)
+        in_sh = [[1, hidden], [1, rotary], [1, rotary]]
+        out_sh = [[1, ih, idim], [1, idim]]
+        with MLIRImporter(in_sh, out_sh, net_name, Platform.LLM, ["F32", "F32", "F32"], weight_file="../w.npz") as m:
+            T, ip = m.get_tensor_type, m.insert_point
+            h = m.create_input_op(loc("hidden"), 0)
+            cos = m.create_input_op(loc("cos"), 1)
+            sin = m.create_input_op(loc("sin"), 2)
+            # Lightweight Q-only branch for grp_row in {0, 1, 2}: skips 3 extra rows and k_proj/k_norm/k_rope
+            q_sl = top.MatMulOp(T([1, ih * idim]), h,
+                                m.create_weight_op("q_weight", [hidden, ih * idim]),
+                                m.none_op, loc=loc("q_proj"), ip=ip).output
+            q3 = top.ReshapeOp(T([1, ih, idim]), q_sl, shape=[1, ih, idim], loc=loc("q3"), ip=ip).output
+            qn = top.RMSNormOp(T([1, ih, idim]), q3, m.create_weight_op("q_scale", [idim]),
+                               eps=eps, loc=loc("q_norm"), ip=ip).output
+            qr = _sl(m, top, loc, [1, ih, rotary], qn, [0, 0, 0], [1, ih, rotary], "q_rot")
+            qp = _sl(m, top, loc, [1, ih, idim - rotary], qn, [0, 0, rotary], [1, ih, idim], "q_pass")
+            qa = _sl(m, top, loc, [1, ih, half], qr, [0, 0, 0], [1, ih, half], "q_a")
+            qb = _sl(m, top, loc, [1, ih, half], qr, [0, 0, half], [1, ih, rotary], "q_b")
+            qnb = top.MulConstOp(T([1, ih, half]), qb, const_val=-1.0, loc=loc("q_nb"), ip=ip).output
+            qrh = top.ConcatOp(T([1, ih, rotary]), [qnb, qa], axis=2, loc=loc("q_rh"), ip=ip).output
+            c3 = top.ReshapeOp(T([1, 1, rotary]), cos, shape=[1, 1, rotary], loc=loc("c3"), ip=ip).output
+            s3 = top.ReshapeOp(T([1, 1, rotary]), sin, shape=[1, 1, rotary], loc=loc("s3"), ip=ip).output
+            q_rope = top.AddOp(T([1, ih, rotary]), [
+                top.MulOp(T([1, ih, rotary]), [qr, c3], loc=loc("q_mc"), ip=ip).output,
+                top.MulOp(T([1, ih, rotary]), [qrh, s3], loc=loc("q_ms"), ip=ip).output,
+            ], loc=loc("q_rope"), ip=ip).output
+            q_out = top.ConcatOp(T([1, ih, idim]), [q_rope, qp], axis=2, loc=loc("queries_Concat"), ip=ip).output
+            # Zero-cost placeholder 2nd output preserves exact 2-output ABI with Stage 0/1 (runtime ignores it)
+            kd = _sl(m, top, loc, [1, 1, idim], q_out, [0, 0, 0], [1, 1, idim], "k_dummy_sl")
+            k_out = top.ReshapeOp(T([1, idim]), kd, shape=[1, idim], loc=loc("compressed_key_Concat"), ip=ip).output
+            m.create_return_op([q_out, k_out])
+            mp1 = sub1 / f"{net_name}.mlir"
+            mp1.write_text(m.print_module())
+            mlirs.append(mp1)
+        if not only_mlir:
+            bm1_raw = sub1 / f"{net_name}_raw.bmodel"
+            cmd = ["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+                   "--quantize", "BF16"]
+            if bf16_io:
+                # Match Stage 0/1 exact input ABI: hidden=bf16, cos/sin=f32
+                cmd += ["--quant_input", "--quant_input_list", "1", "--quant_output"]
+            cmd += ["--model", str(bm1_raw.name)]
+            subprocess.run(cmd, cwd=sub1, check=True)
+            f1 = sub1 / f"{net_name}_{target}_bf16_final.mlir"
+            f1_remap = sub1 / f"{net_name}_remapped_final.mlir"
+            remap_final_mlir_to_stage(f1, anchor_final, anchor_npz, f1_remap)
+            bm1 = sub1 / f"{net_name}.bmodel"
+            subprocess.run([
+                "tpuc-opt", str(f1_remap.resolve()),
+                f"--codegen=model_file={bm1.resolve()} embed_debug_info=False model_version=latest "
+                "bmodel_only=False gdma_check=False rvti=False",
+                "-o", "/dev/null",
+            ], cwd=sub1, check=True)
+            bmodels.append(str(bm1))
+
     if only_mlir:
         return mlirs
     subprocess.run(["model_tool", "--combine", *bmodels, "-o", str(final_bm)], check=True)

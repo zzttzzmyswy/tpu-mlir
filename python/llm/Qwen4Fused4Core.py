@@ -562,7 +562,7 @@ def build_auxiliary_parts(ckpt: Path, out_dir: Path, *, capacity=2304, grid=DEFA
             run_or_reuse(f"ple_quad_{q}", lambda idx=q: export_ple_quad(ckpt, idx, out_dir, bits=ple_bits, fit_scale=fit_ple_scale, chip=chip, only_mlir=only_mlir))
     for lid in full_layers:
         if batched_prefill:
-            run_or_reuse(f"qsa_group_{lid}", lambda layer=lid: build_qsa_group_batched(ckpt, layer, out_dir, bf16_io=shift_stage, chip=chip, only_mlir=only_mlir))
+            run_or_reuse(f"qsa_group_{lid}", lambda layer=lid: build_qsa_group_batched(ckpt, layer, out_dir, bf16_io=shift_stage, emit_q1=shift_stage, chip=chip, only_mlir=only_mlir))
         else:
             run_or_reuse(f"qsa_group_{lid}", lambda layer=lid: export_qsa_group(ckpt, layer, out_dir, chip=chip, only_mlir=only_mlir))
     run_or_reuse("qsa_select", lambda: export_qsa_select(ckpt, out_dir, capacity=capacity, chip=chip, only_mlir=only_mlir))
@@ -628,6 +628,8 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
             "expert_mlp_4x_lens": list(DEFAULT_EXPERT_MLP_4X_LENS),
             "expert_mlp_packed_scales": True,
             "qsa_bf16_io": True,
+            "qsa_score_bf16_out": True,
+            "qsa_group_q1_stage": True,
             "qsa_kv_gather": True,
             "qsa_kv_gather_arch_groups": list(DEFAULT_QSA_KV_GATHER_ARCH_GROUPS),
             "qsa_kv_gather_counts": list(DEFAULT_QSA_KV_GATHER_COUNTS),
@@ -677,7 +679,7 @@ def build_all(ckpt: Path, out_dir: Path, *, chip="cv84x6", capacity=2304, window
         build_pf_gdn(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
         build_pf_hc_add(ckpt, out_dir, lens=prefill_lens, chip=chip, only_mlir=only_mlir)
         build_pf_fa(ckpt, out_dir, chip=chip, only_mlir=only_mlir)
-        build_qsa_score(ckpt, out_dir, bf16_input=shift_stage, chip=chip, only_mlir=only_mlir)
+        build_qsa_score(ckpt, out_dir, bf16_input=shift_stage, bf16_output=shift_stage, chip=chip, only_mlir=only_mlir)
         build_pf_expert_mlp(ckpt, out_dir, count=1, packed_scales=shift_stage, chip=chip, only_mlir=only_mlir)
         build_pf_expert_mlp(ckpt, out_dir, count=2, packed_scales=shift_stage, chip=chip, only_mlir=only_mlir)
     if shift_stage:
@@ -786,7 +788,7 @@ def main():
     elif args.qsa_kv_gather:
         build_qsa_kv_gather(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.qsa_score:
-        build_qsa_score(args.model_path, args.out_dir, bf16_input=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
+        build_qsa_score(args.model_path, args.out_dir, bf16_input=args.shift_stage, bf16_output=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
     elif args.ple_quad is not None:
         export_ple_quad(args.model_path, args.ple_quad, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.ple_w4_bin:
@@ -816,11 +818,11 @@ def main():
         for lid, kind in enumerate(cfg["text_config"]["layer_types"]):
             if kind == "full_attention":
                 if args.batched_prefill or args.shift_stage:
-                    build_qsa_group_batched(args.model_path, lid, args.out_dir, bf16_io=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
+                    build_qsa_group_batched(args.model_path, lid, args.out_dir, bf16_io=args.shift_stage, emit_q1=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
                 else:
                     export_qsa_group(args.model_path, lid, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
         if args.batched_prefill or args.shift_stage:
-            build_qsa_score(args.model_path, args.out_dir, bf16_input=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
+            build_qsa_score(args.model_path, args.out_dir, bf16_input=args.shift_stage, bf16_output=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
         if args.shift_stage:
             build_qsa_kv_gather(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
         export_qsa_select(args.model_path, args.out_dir, capacity=args.capacity, chip=args.chip, only_mlir=args.only_mlir)
