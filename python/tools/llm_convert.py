@@ -250,7 +250,9 @@ if __name__ == '__main__':
                         'bmodel against an mlir-inferred reference')
     parser.add_argument('--only_mlir', action='store_true', help='only export mlir file, do not convert to bmodel')
     parser.add_argument('--batched_prefill', action='store_true',
-                        help='bundle zero-duplication batched prefill graphs with fused Decode (Qwen4)')
+                        help='bundle zero-duplication batched prefill graphs with fused Decode (Qwen4 / Qwen3.5)')
+    parser.add_argument('--fused4', action='store_true',
+                        help='enable 4-core static fused compilation for Qwen3.5 dense models on cv84x6')
     parser.add_argument('--rvti', action='store_true',
                         help='enable rvti, only for cv84x6 and bm1690e')
     parser.add_argument("--again", action='store_true',
@@ -423,6 +425,13 @@ if __name__ == '__main__':
             and args.num_device > 1 and args.chip == "cv84x6"
             and (module_name, class_name) == ("llm.Qwen3_5Converter", "Qwen3_5Converter")):
         module_name, class_name = "llm.Qwen3_5TPConverter", "Qwen3_5TPConverter"
+
+    # Qwen3.5 Dense 4-core static fusion (opt-in via --fused4 or --batched_prefill)
+    if (model_type == "qwen3_5"
+            and (getattr(args, "fused4", False) or getattr(args, "batched_prefill", False))
+            and args.num_device == 1 and args.chip == "cv84x6" and not args.dynamic
+            and (module_name, class_name) == ("llm.Qwen3_5Converter", "Qwen3_5Converter")):
+        module_name, class_name = "llm.Qwen3_5Fused4Core", "Qwen3_5Fused4CoreConverter"
 
     if args.max_pixels is None:
         default_shape = opts.get("default_max_shape", (768, 768))
