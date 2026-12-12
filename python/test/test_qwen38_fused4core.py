@@ -69,6 +69,7 @@ class ExportTest(unittest.TestCase):
         for lm in ("W4BF16", "W8BF16"):
             m = self.q.manifest(self.cfg, lm)
             self.assertEqual(m["network_count"], 153)
+            self.assertEqual(m["mtp_seed_norm"], "mtp_norm.bin")
             self.assertTrue(m["has_vit"])
             self.assertTrue(all(mq >= 256 for mq, _ in m["fa_causal_configs"]))
             self.assertEqual(m["indexer"], "qwen38-dense-fused4")

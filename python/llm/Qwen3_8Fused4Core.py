@@ -199,7 +199,7 @@ def manifest(cfg, lm):
     m = dense.build_manifest(cfg, name, WINDOWS[-1], WINDOWS, PREFILL, GDN,
                              fa_causal_configs=CAUSAL, fa_configs=configs, lm_head_quantize=lm)
     m.update(indexer='qwen38-dense-fused4', schema='qwen38-dense-fused4-v1',
-             mtp_layers=1, verify_rows=[2, 3, 4], verify_projection_bucket=4,
+             mtp_layers=1, mtp_seed_norm='mtp_norm.bin', verify_rows=[2, 3, 4], verify_projection_bucket=4,
              network_count=m['network_count'] + 3)
     return m
 
@@ -248,6 +248,11 @@ def combine(ckpt, folder, parts, lm):
     if set(names) != required or len(names) != meta['network_count']:
         raise ValueError(f'Invalid network inventory: {set(names) ^ required}')
     validate_layout(info)
+    # shift_tail emits the residual before final RMSNorm. The MTP head
+    # consumes the normalized target state, including its per-channel gain.
+    reader = dense.SafetensorsReader(ckpt)
+    gain = 1 + reader.f32('model.language_model.norm.weight')
+    gain.astype('<f4').tofile(folder / meta['mtp_seed_norm'])
     dense.copy_config_files(ckpt, folder)
     processor = ckpt / 'processor_config.json'
     if processor.is_file():
