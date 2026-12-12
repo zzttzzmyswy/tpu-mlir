@@ -53,7 +53,12 @@ from llm.Qwen4BatchedPrefill import (
 from llm.Qwen4Fused4Core import pack_expert_w4
 
 DEFAULT_CAPACITY = 131072
-DEFAULT_WINDOWS = (64, 256, 1024, 4096, 8192, 16384, 32768, 65536, 131072)
+DEFAULT_WINDOWS = (
+    64, 256, 1024, 2304, 4352, 8448, 12544, 16640,
+    24832, 33024, 49408, 65792, 98560, 131072,
+)
+SPLITK_FA_MIN_WINDOW = 2304
+SPLITK_FA_MAX_CHUNK_K = 2112
 DEFAULT_VIT_BUCKETS = (256, 512, 768, 1024, 1280)
 DEFAULT_FA_CONFIGS = (
     (4, 256), (4, 1024), (4, 4096), (4, 16384),
@@ -79,6 +84,104 @@ CONFIG_FILES = (
 def stage_windows(capacity: int, base=DEFAULT_WINDOWS):
     cap = min(int(capacity), base[-1])
     return tuple(w for w in base if w < cap) + (cap,)
+
+
+def splitk_fa_chunks(
+    win: int,
+    *,
+    min_window: int = SPLITK_FA_MIN_WINDOW,
+    max_chunk_k: int = SPLITK_FA_MAX_CHUNK_K,
+) -> int:
+    """Return 4-core Split-K chunk count S (power of 2 >= 4) for Decode FA, or 0 for native FAttentionOp."""
+    w = int(win)
+    if w < min_window:
+        return 0
+    for s in (4, 8, 16, 32, 64, 128, 256):
+        if w % s == 0 and (w // s) <= max_chunk_k:
+            return s
+    return 0
+
+
+def splitk_fa_qtable_lines(alid: int) -> list[str]:
+    """Return FP32 quantize-table overrides for Split-K Decode FA softmax & cross-chunk reduction."""
+    return [
+        f"L{alid:02d}.fa_{op} F32\n"
+        for op in ("sm_exp", "sm_lc", "sm_lg", "pv_sum", "pv_div")
+    ]
+
+
+def emit_decode_fa(m, alid: int, q_in, hk, hv, mask, qh: int, kvh: int, ahd: int, win: int):
+    """Emit static Decode FA for window `win`.
+
+    For short windows (`win < SPLITK_FA_MIN_WINDOW`) or non-2-KV-head configs, emits native
+    `top.FAttentionOp`. For `win >= SPLITK_FA_MIN_WINDOW` with `kvh == 2`, emits a weight-free
+    2-pass 4-core Split-K block-diagonal MatMul + FP32 softmax reduction so all 4 TPU cores read
+    KV in parallel (`S` chunks along sequence axis, zero KV layout or mask changes).
+    """
+    loc, StringAttr, top, _, _ = _mlir_env()
+    T, ip = m.get_tensor_type, m.insert_point
+    qdim = qh * ahd
+    s = splitk_fa_chunks(win)
+    if s <= 0 or kvh != 2 or qh % kvh != 0:
+        return top.FAttentionOp(
+            T([1, 1, qdim]), q_in, hk, hv, mask, m.none_op, scale=ahd**-0.5,
+            batch=1, q_head=qh, kv_head=kvh, dim=ahd, mq=1, mk=win,
+            keep_dims=False, mask_size=0, loc=loc(f"L{alid:02d}.fa"), ip=ip,
+        ).output
+
+    p = f"L{alid:02d}.fa_"
+    gqa = qh // kvh
+    kvdim = kvh * ahd
+    ws = win // s
+
+    q_sc = top.MulConstOp(T([1, 1, qh, ahd]), q_in, const_val=float(ahd**-0.5), loc=loc(f"{p}q_sc"), ip=ip).output
+    q2d = top.ReshapeOp(T([qh, ahd]), q_sc, shape=[qh, ahd], loc=loc(f"{p}q2d"), ip=ip).output
+    q0 = _sl(m, top, loc, [gqa, ahd], q2d, [0, 0], [gqa, ahd], f"{p}q0")
+    q1 = _sl(m, top, loc, [gqa, ahd], q2d, [gqa, 0], [qh, ahd], f"{p}q1")
+    z0 = top.MulConstOp(T([gqa, ahd]), q0, const_val=0.0, loc=loc(f"{p}z0"), ip=ip).output
+    r0 = top.ConcatOp(T([gqa, kvdim]), [q0, z0], axis=1, loc=loc(f"{p}qr0"), ip=ip).output
+    r1 = top.ConcatOp(T([gqa, kvdim]), [z0, q1], axis=1, loc=loc(f"{p}qr1"), ip=ip).output
+    qb = top.ConcatOp(T([qh, kvdim]), [r0, r1], axis=0, loc=loc(f"{p}qb"), ip=ip).output
+    qb3 = top.ReshapeOp(T([1, qh, kvdim]), qb, shape=[1, qh, kvdim], loc=loc(f"{p}qb3"), ip=ip).output
+
+    kS = top.ReshapeOp(T([s, ws, kvdim]), hk, shape=[s, ws, kvdim], loc=loc(f"{p}kS"), ip=ip).output
+    vS = top.ReshapeOp(T([s, ws, kvdim]), hv, shape=[s, ws, kvdim], loc=loc(f"{p}vS"), ip=ip).output
+    mS = top.ReshapeOp(T([s, 1, ws]), mask, shape=[s, 1, ws], loc=loc(f"{p}mS"), ip=ip).output
+
+    scores = top.MatMulOp(
+        T([s, qh, ws]), qb3, kS, m.none_op, right_transpose=True, loc=loc(f"{p}qk_mm"), ip=ip,
+    ).output
+    scores_m = top.AddOp(T([s, qh, ws]), [scores, mS], loc=loc(f"{p}sm_add"), ip=ip).output
+    mc = top.ReduceOp(
+        T([s, qh, 1]), scores_m, axes=[2], keepdims=True,
+        mode=StringAttr.get("ReduceMax"), loc=loc(f"{p}sm_mc"), ip=ip,
+    ).output
+    mg = top.ReduceOp(
+        T([1, qh, 1]), mc, axes=[0], keepdims=True,
+        mode=StringAttr.get("ReduceMax"), loc=loc(f"{p}sm_mg"), ip=ip,
+    ).output
+    diff = top.SubOp(T([s, qh, ws]), [scores_m, mg], loc=loc(f"{p}sm_diff"), ip=ip).output
+    ex = top.ExpOp(T([s, qh, ws]), diff, loc=loc(f"{p}sm_exp"), ip=ip).output
+    lc = top.ReduceOp(
+        T([s, qh, 1]), ex, axes=[2], keepdims=True,
+        mode=StringAttr.get("ReduceSum"), loc=loc(f"{p}sm_lc"), ip=ip,
+    ).output
+    lg = top.ReduceOp(
+        T([qh, 1]), lc, axes=[0], keepdims=False,
+        mode=StringAttr.get("ReduceSum"), loc=loc(f"{p}sm_lg"), ip=ip,
+    ).output
+    oc = top.MatMulOp(T([s, qh, kvdim]), ex, vS, m.none_op, loc=loc(f"{p}pv_mm"), ip=ip).output
+    og = top.ReduceOp(
+        T([qh, kvdim]), oc, axes=[0], keepdims=False,
+        mode=StringAttr.get("ReduceSum"), loc=loc(f"{p}pv_sum"), ip=ip,
+    ).output
+    onorm = top.DivOp(T([qh, kvdim]), [og, lg], loc=loc(f"{p}pv_div"), ip=ip).output
+
+    o0 = _sl(m, top, loc, [gqa, ahd], onorm, [0, 0], [gqa, ahd], f"{p}o0")
+    o1 = _sl(m, top, loc, [gqa, ahd], onorm, [gqa, ahd], [qh, kvdim], f"{p}o1")
+    o_cat = top.ConcatOp(T([qh, ahd]), [o0, o1], axis=0, loc=loc(f"{p}o_cat"), ip=ip).output
+    o_bf16 = top.MulConstOp(T([qh, ahd]), o_cat, const_val=1.0, loc=loc(f"{p}o_bf16"), ip=ip).output
+    return top.ReshapeOp(T([1, 1, qdim]), o_bf16, shape=[1, 1, qdim], loc=loc(f"L{alid:02d}.fa"), ip=ip).output
 
 
 def fa_configs_for_capacity(capacity: int, base=DEFAULT_FA_CONFIGS):
@@ -265,6 +368,7 @@ def _add_attn_post_weights(wd: dict, q_lines: list, r: SafetensorsReader, alid: 
     _add_shared_moe_weights(wd, r, aprefix, ap, ne, hidden, mi, lanes)
     for op, tp in (("shared_gate", "BF16"), ("router", "BF16")):
         q_lines.append(f"L{alid:02d}.{op} {tp}\n")
+    q_lines.extend(splitk_fa_qtable_lines(alid))
 
 
 # ---------------------------------------------------------------------------
@@ -904,11 +1008,7 @@ def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=DEFAULT
 
             q_in = top.ReshapeOp(T([1, 1, qh, ahd]), _sl(m, top, loc, [1, 1, qdim], qg_in, [0, 0, 0], [1, 1, qdim], "q_in_sl"), shape=[1, 1, qh, ahd], loc=loc("q_in_r"), ip=ip).output
             gate_in = _sl(m, top, loc, [1, 1, qdim], qg_in, [0, 0, qdim], [1, 1, 2 * qdim], "g_in_sl")
-            fa = top.FAttentionOp(
-                T([1, 1, qdim]), q_in, hk, hv, mask, m.none_op, scale=ahd**-0.5,
-                batch=1, q_head=qh, kv_head=kvh, dim=ahd, mq=1, mk=win,
-                keep_dims=False, mask_size=0, loc=loc(f"L{alid:02d}.fa"), ip=ip,
-            ).output
+            fa = emit_decode_fa(m, alid, q_in, hk, hv, mask, qh, kvh, ahd, win)
             x = emit_attn_post_decode(m, alid, res_in, fa, gate_in, cfg, lanes)
 
             c0 = _sl(m, top, loc, [1, ck, cdim], c_all, [0, 0, 0], [1, ck, cdim], "c0_sl")
@@ -997,11 +1097,7 @@ def build_shift_tail(ckpt: Path, out_dir: Path, windows=DEFAULT_WINDOWS,
             hk, hv, mask = m.create_input_op(loc("hk"), 2), m.create_input_op(loc("hv"), 3), m.create_input_op(loc("mask"), 4)
             q_in = top.ReshapeOp(T([1, 1, qh, ahd]), _sl(m, top, loc, [1, 1, qdim], qg_in, [0, 0, 0], [1, 1, qdim], "q_in_sl"), shape=[1, 1, qh, ahd], loc=loc("q_in_r"), ip=ip).output
             gate_in = _sl(m, top, loc, [1, 1, qdim], qg_in, [0, 0, qdim], [1, 1, 2 * qdim], "g_in_sl")
-            fa = top.FAttentionOp(
-                T([1, 1, qdim]), q_in, hk, hv, mask, m.none_op, scale=ahd**-0.5,
-                batch=1, q_head=qh, kv_head=kvh, dim=ahd, mq=1, mk=win,
-                keep_dims=False, mask_size=0, loc=loc(f"L{alid:02d}.fa"), ip=ip,
-            ).output
+            fa = emit_decode_fa(m, alid, q_in, hk, hv, mask, qh, kvh, ahd, win)
             x = emit_attn_post_decode(m, alid, res_in, fa, gate_in, cfg, lanes)
             m.create_return_op([x])
             mp = sub / f"{net_name}.mlir"
@@ -1713,6 +1809,8 @@ def combine_all(
         "logits_slab": int(chunk),
         "stages": len(tc["layer_types"]) // 4,
         "windows": list(windows),
+        "fa_splitk_min_window": SPLITK_FA_MIN_WINDOW,
+        "fa_splitk_mode": "block_diag_matmul_f32sm",
         "network_count": len(nets),
         "shift_stage": True,
         "batched_prefill": True,

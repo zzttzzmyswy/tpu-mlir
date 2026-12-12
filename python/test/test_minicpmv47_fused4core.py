@@ -247,8 +247,31 @@ class MiniCPMV4_7Fused4CoreTest(unittest.TestCase):
         self.assertEqual(chunk, 62080)
         self.assertEqual(chunk % 64, 0)
         self.assertEqual(chunk % 128, 0)
+        self.assertEqual(len(mc47.DEFAULT_WINDOWS), 14)
+        self.assertEqual(
+            mc47.DEFAULT_WINDOWS,
+            (64, 256, 1024, 2304, 4352, 8448, 12544, 16640, 24832, 33024, 49408, 65792, 98560, 131072),
+        )
         self.assertEqual(mc47.stage_windows(131072), mc47.DEFAULT_WINDOWS)
-        self.assertEqual(mc47.stage_windows(32768), (64, 256, 1024, 4096, 8192, 16384, 32768))
+        self.assertEqual(
+            mc47.stage_windows(32768),
+            (64, 256, 1024, 2304, 4352, 8448, 12544, 16640, 24832, 32768),
+        )
+        # Every standard context length 2K..96K has >= 256 decode-token headroom without crossing window
+        for ctx in (2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304):
+            win = next(w for w in mc47.DEFAULT_WINDOWS if w >= ctx + 1)
+            self.assertEqual(win, ctx + 256, f"expected +256 headroom for ctx={ctx}")
+        # Split-K chunking schedule: native FA for <= 1024, 4-core balanced Split-K for >= 2304
+        for w in (64, 256, 1024):
+            self.assertEqual(mc47.splitk_fa_chunks(w), 0)
+        for w in mc47.DEFAULT_WINDOWS[3:]:
+            s = mc47.splitk_fa_chunks(w)
+            self.assertGreaterEqual(s, 4)
+            self.assertEqual(s % 4, 0)
+            self.assertEqual(w % s, 0)
+            self.assertLessEqual(w // s, mc47.SPLITK_FA_MAX_CHUNK_K)
+        self.assertEqual(mc47.splitk_fa_chunks(65792), 32)
+        self.assertEqual(mc47.splitk_fa_chunks(131072), 64)
 
         cfg = _make_mini_config(num_layers=40)
         nets = mc47.expected_network_names(cfg)
@@ -273,11 +296,30 @@ class MiniCPMV4_7Fused4CoreTest(unittest.TestCase):
             self.assertNotIn("L00.zsig", head_txt)
             self.assertNotIn("attn_hc", head_txt)
 
-            stage_mlirs = mc47.build_shift_stage(0, ckpt, out, windows=(64, 256), prefill_lens=(4,), only_mlir=True)
-            self.assertEqual(len(stage_mlirs), 2 + 8)
+            stage_mlirs = mc47.build_shift_stage(0, ckpt, out, windows=(64, 2304, 65792), prefill_lens=(4,), only_mlir=True)
+            self.assertEqual(len(stage_mlirs), 3 + 8)
+            w64_txt = stage_mlirs[0].read_text()
+            self.assertIn("top.FAttention", w64_txt)
+            self.assertNotIn("L03.fa_qk_mm", w64_txt)
+            w2304_txt = stage_mlirs[1].read_text()
+            self.assertNotIn("top.FAttention", w2304_txt)
+            self.assertIn("L03.fa_qk_mm", w2304_txt)
+            self.assertIn("L03.fa_sm_exp", w2304_txt)
+            self.assertIn("L03.fa_pv_mm", w2304_txt)
+            self.assertIn("L03.fa_pv_div", w2304_txt)
+            self.assertIn("L03.fa_o_bf16", w2304_txt)
+            self.assertIn("4x576x128", w2304_txt)
+            w65792_txt = stage_mlirs[2].read_text()
+            self.assertIn("32x2056x128", w65792_txt)
+            q_txt = (out / "shift_stage_0" / "q.txt").read_text()
+            for op in ("fa_sm_exp", "fa_sm_lc", "fa_sm_lg", "fa_pv_sum", "fa_pv_div"):
+                self.assertIn(f"L03.{op} F32", q_txt)
 
-            tail_mlirs = mc47.build_shift_tail(ckpt, out, windows=(64,), prefill_lens=(4,), only_mlir=True)
-            self.assertEqual(len(tail_mlirs), 1 + 1)
+            tail_mlirs = mc47.build_shift_tail(ckpt, out, windows=(64, 2304), prefill_lens=(4,), only_mlir=True)
+            self.assertEqual(len(tail_mlirs), 2 + 1)
+            self.assertIn("top.FAttention", tail_mlirs[0].read_text())
+            self.assertIn("L07.fa_qk_mm", tail_mlirs[1].read_text())
+            self.assertNotIn("top.FAttention", tail_mlirs[1].read_text())
 
             lm_mlir = mc47.build_lm_head(ckpt, out, only_mlir=True)
             lm_txt = lm_mlir.read_text()
@@ -340,6 +382,9 @@ class MiniCPMV4_7Fused4CoreTest(unittest.TestCase):
             self.assertEqual(manifest["network_count"], 101)
             self.assertEqual(manifest["capacity"], 131072)
             self.assertEqual(manifest["embed_file"], "embed_w8.bin")
+            self.assertEqual(manifest["windows"], list(mc47.DEFAULT_WINDOWS))
+            self.assertEqual(manifest["fa_splitk_min_window"], mc47.SPLITK_FA_MIN_WINDOW)
+            self.assertEqual(manifest["fa_splitk_mode"], "block_diag_matmul_f32sm")
             self.assertEqual(manifest["vit_buckets"], list(mc47.DEFAULT_VIT_BUCKETS))
             self.assertEqual(manifest["padded_vocab_size"], 248320)
 
