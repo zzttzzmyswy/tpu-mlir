@@ -250,14 +250,14 @@ def emit(reader, name, shapes, build, path, types=None):
         np.savez(path / 'w.npz', **g.weights)
 
 
-def deploy(path, name, quant, quant_input=True):
+def deploy(path, name, quant, quant_input=True, group_size=128):
     cmd = ['model_deploy.py', '--mlir', name + '.mlir', '--chip', 'bm1684x2',
            '--num_core', '4', '--addr_mode', 'io_tag', '--quantize', quant,
            '--quant_output', '--model', name + '.bmodel']
     if quant_input:
         cmd.append('--quant_input')
     if quant.startswith('W'):
-        cmd += ['--q_group_size', '128', '--q_symmetric']
+        cmd += ['--q_group_size', str(group_size), '--q_symmetric']
     with (path / 'build.log').open('w') as log:
         subprocess.run(cmd, cwd=path, stdout=log, stderr=subprocess.STDOUT, check=True)
     return path / (name + '.bmodel')
@@ -354,6 +354,8 @@ def parse_args(argv=None):
     parser.add_argument('--profiles', type=Path, help='optional directory for per-stage profiles')
     parser.add_argument('--encoder', choices=['BF16', 'W8BF16'], default='BF16')
     parser.add_argument('--decoder', choices=['W8BF16', 'W4BF16'], default='W8BF16')
+    parser.add_argument('--group-size', type=int, choices=(32, 64, 128), default=128,
+                        help='weights per scale for the quantized projections')
     parser.add_argument('--workers', type=int, default=2, choices=range(1, 5))
     return parser.parse_args(argv)
 
@@ -373,7 +375,7 @@ def export(args):
             path = Path(scratch)
             build_component(reader, config, part, size, path)
             try:
-                model = deploy(path, name, quant, part not in ('conv', 'embed'))
+                model = deploy(path, name, quant, part not in ('conv', 'embed'), args.group_size)
             except subprocess.CalledProcessError as exc:
                 with (path / 'build.log').open('rb') as log:
                     log.seek(max(0, log.seek(0, 2) - 4096))

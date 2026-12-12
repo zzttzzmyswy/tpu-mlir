@@ -89,8 +89,13 @@ class TestAsr(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.asr.vocab_weights(matrix[:7])
 
+    def test_quantization_group_size(self):
+        args = ['--checkpoint=x', '--output=asr.bmodel']
+        self.assertEqual(self.asr.parse_args(args).group_size, 128)
+        self.assertEqual(self.asr.parse_args(args + ['--group-size=32']).group_size, 32)
+
     def test_cli_rejects_unsafe_build_options(self):
-        for option in ('--workers=0', '--workers=5', '--encoder=W4BF16', '--decoder=INT8'):
+        for option in ('--group-size=7', '--workers=0', '--workers=5', '--encoder=W4BF16', '--decoder=INT8'):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.asr.parse_args(['--checkpoint=x', '--output=asr.bmodel', option])
 
