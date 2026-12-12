@@ -433,6 +433,13 @@ if __name__ == '__main__':
             and (module_name, class_name) == ("llm.Qwen3_5Converter", "Qwen3_5Converter")):
         module_name, class_name = "llm.Qwen3_5Fused4Core", "Qwen3_5Fused4CoreConverter"
 
+    # Qwen3.6 / Qwen3.5 MoE 4-core static fusion with Split-K FA (opt-in via --fused4 or --batched_prefill)
+    if (model_type == "qwen3_5_moe"
+            and (getattr(args, "fused4", False) or getattr(args, "batched_prefill", False))
+            and args.num_device == 1 and args.chip in ("cv84x6", "bm1684x2") and not args.dynamic
+            and (module_name, class_name) == ("llm.Qwen3_5Converter", "Qwen3_5Converter")):
+        module_name, class_name = "llm.Qwen3_6MoeFused4Core", "Qwen3_6MoeFused4CoreConverter"
+
     # MiniCPM-V-4.7 MoE 4-core static fused (CV84X6 / BM1684X2)
     text_cfg = getattr(config, "text_config", None)
     if (model_type == "minicpmv4_7" and args.chip in ("cv84x6", "bm1684x2")
