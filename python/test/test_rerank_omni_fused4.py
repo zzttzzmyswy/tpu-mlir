@@ -89,3 +89,42 @@ class RetrievalExport(unittest.TestCase):
                          ["BF16", "W8BF16", "W8BF16", "BF16"])
         for q in ("BF16", "W8BF16"):
             self.assertEqual([rank.precision(q, i) for i in starts], [q]*4)
+
+    def test_vision_and_text_share_the_same_activation_format(self):
+        from unittest.mock import patch
+        omni = self.module("WeMMOmniFused4Core")
+        for mode in ("BF16", "W8BF16", "W4BF16", "F16"):
+            with patch.object(omni, "deploy") as deploy:
+                omni.deploy_vision(Path("test"), mode, 12)
+                deploy.assert_called_once_with(Path("test"), omni.vision_table(12), quant_input=False,
+                                               bf16_output=mode != "F16")
+
+    def test_scaled_values_preserve_gdn_normalization(self):
+        omni = self.module("WeMMOmniFused4Core")
+        # With zero recurrent state the GDN is linear in V. The epsilon
+        # of *only* the first downstream RMSNorm must follow the square.
+        x = np.array([0.0, -3e-5, 1e-4, 2e-3], dtype=np.float32)
+        def norm(v, eps):
+            return v / np.sqrt(np.mean(v*v) + eps)
+        for mode in ("BF16", "W8BF16", "W4BF16", "F16"):
+            scale, eps = omni.gdn_precision(mode, 1e-6)
+            self.assertEqual(scale, 128 if mode == "F16" else 1)
+            np.testing.assert_allclose(norm(x*scale, eps), norm(x, 1e-6))
+
+    def test_f16_keeps_l2_epsilon_after_padding(self):
+        omni = self.module("WeMMOmniFused4Core")
+        ops = set(omni.l2_table(4).splitlines())
+        self.assertIn("gdn4.q_eps F32", ops)
+        self.assertIn("gdn6.k_rsq F32", ops)
+        self.assertNotIn("gdn7.k_sq F32", ops)
+        self.assertNotIn("gdn3.q_n F32", ops)
+
+    def test_vision_norms_and_residuals_stay_in_f32(self):
+        omni = self.module("WeMMOmniFused4Core")
+        for depth in (12, 24):
+            table = set(omni.vision_table(depth).splitlines())
+            self.assertIn("model.visual.merger.norm F32", table)
+            for i in range(depth):
+                self.assertIn(f"model.visual.blocks.{i}.norm2 F32", table)
+                self.assertIn(f"model.visual.blocks.{i}.attn.proj.add F32", table)
+            self.assertEqual(len(table), 4*depth+1)

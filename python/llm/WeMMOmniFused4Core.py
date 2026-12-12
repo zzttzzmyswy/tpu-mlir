@@ -1,6 +1,6 @@
 """Static CV84X6 WeMM-Embedding-Omni text and image encoder (0.9B / 3B).
 
-python WeMMOmniFused4Core.py CHECKPOINT NEW_OUTPUT --quantize BF16 --workers 4
+python WeMMOmniFused4Core.py CHECKPOINT NEW_OUTPUT --quantize F16 --workers 4
 
 Each four-layer stage starts from zero state and applies three chunked
 delta-rule blocks followed by causal grouped attention. The input table
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 
 import numpy as np
 
@@ -58,7 +59,38 @@ def validate(cfg):
     return width
 
 
-def group(reader, cfg, directory, start, length, count=4):
+def gdn_precision(quant, eps):
+    # On this NPU, tiny F16 V updates are flushed to zero before the
+    # recurrent state is accumulated. The recurrence with zero initial
+    # state is linear in V. Compensate exactly at the per-head RMSNorm.
+    scale = 128 if quant == "F16" else 1
+    return scale, eps * scale**2
+
+
+def l2_table(start):
+    # rsqrt(0 + 1e-6) on padded rows needs an F32 epsilon on BM1684X2.
+    return "".join(f"gdn{i}.{side}_{op} F32\n"
+                   for i in range(start, start + 3) for side in ("q", "k")
+                   for op in ("sq", "sm", "eps", "rsq", "sc", "n") if side == "q" or op != "sc")
+
+
+def linear_post(m, i, x, core, z, meta, cfg, n, eps):
+    """Keep the ordinary post-attention layer norm at the original epsilon."""
+    loc, _, top, _, _ = dense._mlir_env()
+    p, t, ip = f"L{i:02d}.", m.get_tensor_type, m.insert_point
+    gain = m.create_weight_op(p + "linear_norm.weight", [128])
+    core = top.RMSNormOp(t([1, n, 16, 128]), core, gain, eps=eps,
+                         loc=loc(p + "gdn_norm"), ip=ip).output
+    flat = [1, n, 2048]
+    core = top.ReshapeOp(t(flat), core, shape=flat, loc=loc(p + "gdn_flat"), ip=ip).output
+    gate = top.MulOp(t(flat), [core, z], loc=loc(p + "ggate"), ip=ip).output
+    shape = [1, n, cfg["text_config"]["hidden_size"]]
+    out = dense.emit_linear(m, p + "out_proj", gate, shape, meta)
+    res = top.AddOp(t(shape), [x, out], loc=loc(p + "attn_add"), ip=ip).output
+    return dense.emit_dense_mlp_L(m, p, res, meta, cfg, n)
+
+
+def group(reader, cfg, directory, start, length, count=4, quant="BF16"):
     loc, _, top, importer, platform = dense._mlir_env()
     name = f"omni_group_{start // 4}"
     weights = {}
@@ -89,9 +121,13 @@ def group(reader, cfg, directory, start, length, count=4):
         for i in range(start, start + count):
             if i % 4 != 3:
                 q, k, v, g, beta, z, _ = dense.emit_lin_pre_L(m, i, x, conv, meta, cfg, length)
+                scale, eps = gdn_precision(quant, cfg["text_config"]["rms_norm_eps"])
+                if scale != 1:
+                    v = top.MulConstOp(m.get_tensor_type([1, length, 16, 128]), v, const_val=float(scale),
+                                       loc=loc(f"gdn{i}.scale_v"), ip=m.insert_point).output
                 core, _ = dense.emit_static_chunk_gdn(m, q, k, v, g, beta, rec, constants,
                                                       length, kh=16, vh=16, prefix=f"gdn{i}.")
-                x = dense.emit_lin_post_L(m, i, x, core, z, meta, cfg, length)
+                x = linear_post(m, i, x, core, z, meta, cfg, length, eps)
             else:
                 cos, sin, mask = attn
                 q, k, v, gate = dense.emit_attn_pre_L(m, i, x, cos, sin, meta, cfg, length)
@@ -156,15 +192,46 @@ def mask_vision_ir(text, n, depth):
     return text
 
 
+def vision_table(depth):
+    # Low-variance patches amplify F16 error in LayerNorm. Keep the
+    # residual stream and its normalizations in F32 across all blocks.
+    ops = ("norm1", "norm2", "attn.proj.add", "mlp.linear_fc2.add")
+    return ("".join(f"model.visual.blocks.{i}.{op} F32\n" for i in range(depth) for op in ops)
+            + "model.visual.merger.norm F32\n")
+
+
+def deploy(folder, table, *, quant_input=True, bf16_output=False):
+    (folder / "qtable").write_text(table)
+    args = ["model_deploy.py", "--mlir", "model.mlir", "--chip", "bm1684x2",
+            "--num_core", "4", "--addr_mode", "io_tag", "--quantize", "F16",
+            "--quant_output_bf16" if bf16_output else "--quant_output",
+            "--model", "part.bmodel", "--quantize_table", "qtable"]
+    if quant_input:
+        args.append("--quant_input")
+    with (folder / "deploy.log").open("w") as log:
+        subprocess.run(args, cwd=folder, stdout=log, stderr=subprocess.STDOUT, check=True)
+    for npz in folder.rglob("*.npz"):
+        npz.unlink()
+
+
+def deploy_vision(folder, quant, depth):
+    # Match the text activation type for direct device-to-device copies.
+    deploy(folder, vision_table(depth), quant_input=False, bf16_output=quant != "F16")
+
+
 def build_part(root, folder, job, quant):
     cfg = json.loads((root / "config.json").read_text())
     validate(cfg)
     if isinstance(job, int):
-        vision(root, folder, job, cfg["vision_config"]["depth"])
-        aux.deploy(folder, "F16", quant_input=False, bf16_output=True)
+        depth = cfg["vision_config"]["depth"]
+        vision(root, folder, job, depth)
+        deploy_vision(folder, quant, depth)
     else:
-        group(dense.SafetensorsReader(root), cfg, folder, *job)
-        aux.deploy(folder, quant)
+        group(dense.SafetensorsReader(root), cfg, folder, *job, quant=quant)
+        if quant == "F16":
+            deploy(folder, l2_table(job[0]))
+        else:
+            aux.deploy(folder, quant)
 
 
 def runtime_config(width):
@@ -187,4 +254,4 @@ def build(args):
 
 
 if __name__ == "__main__":
-    build(aux.options(("BF16", "W8BF16", "W4BF16")))
+    build(aux.options(("F16", "BF16", "W8BF16", "W4BF16")))
