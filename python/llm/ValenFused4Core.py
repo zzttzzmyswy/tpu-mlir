@@ -1,0 +1,186 @@
+"""Static Valen-Decision-1.5-0.8B on BM1684X2.
+
+python ValenFused4Core.py CHECKPOINT OUTPUT [--quantize MIXED]
+Each block spans three linear-attention layers and one full-attention
+layer. All blocks consume a real bbox_blocks mask and M-RoPE. No KV,
+decode graph or linear state survives a decision request. The vision tower
+uses FP16 math with an on-device BF16 cast. MIXED keeps the first and
+last text groups in BF16 and quantizes the four inner groups to W8BF16.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+
+import numpy as np
+
+if __package__:
+    from . import Qwen3EmbedFused4Core as aux
+else:
+    import Qwen3EmbedFused4Core as aux
+
+dense = aux.dense
+LENGTHS = (64, 128, 256, 512, 1024, 2048)
+VISION = (256, 512, 1024, 1536, 2304)
+
+
+def validate(cfg):
+    aux.require(cfg, dict(valen_full_attention_mask="bbox_blocks", model_type="valen_qwen"))
+    aux.require(cfg["text_config"], dict(hidden_size=1024, num_hidden_layers=24, vocab_size=248320,
+                                        head_dim=256, num_attention_heads=8, num_key_value_heads=2,
+                                        intermediate_size=3584, rms_norm_eps=1e-6, hidden_act="silu",
+                                        linear_num_value_heads=16, linear_num_key_heads=16,
+                                        linear_key_head_dim=128, linear_value_head_dim=128,
+                                        linear_conv_kernel_dim=4,
+                                        layer_types=(["linear_attention"]*3 + ["full_attention"])*6))
+    aux.require(cfg["text_config"]["rope_parameters"],
+                dict(rope_theta=10000000, mrope_interleaved=True, mrope_section=[11, 11, 10],
+                     partial_rotary_factor=0.25))
+    aux.require(cfg["vision_config"], dict(depth=12, hidden_size=768, num_heads=12,
+                                          patch_size=16, spatial_merge_size=2,
+                                          in_channels=3, temporal_patch_size=2, out_hidden_size=1024,
+                                          num_position_embeddings=2304))
+
+
+def masks(c):
+    """Lower-triangular chunk solve. The final Schur step is in the graph."""
+    r, k = np.indices((c, c))
+    blocks = []
+    for step in range(c.bit_length() - 2):
+        i, j = r >> step, k >> step
+        blocks.append(((i % 2 == 1) & (j == i - 1)).astype(np.float32))
+    return (np.tri(c, dtype=np.float32).T.copy(), np.tri(c, dtype=np.float32)[None, None],
+            np.stack(blocks)[:, None], np.eye(c, dtype=np.float32)[None, None])
+
+
+def group(reader, cfg, directory, start, length, count=4):
+    loc, _, top, importer, platform = dense._mlir_env()
+    name = f"valen_group_{start // 4}"
+    weights = {}
+    meta = {}
+    for i in range(start, start + count):
+        if i % 4 != 3:
+            dense.add_lin_layer_weights(weights, meta, reader, i, cfg)
+        else:
+            dense.add_attn_pre_weights(weights, meta, reader, i, cfg)
+            dense.add_attn_post_weights(weights, meta, reader, i, cfg)
+    last = start + count == 24
+    if last:
+        weights["final_norm.weight"] = reader.f32("model.language_model.norm.weight") + 1
+    np.savez(directory / "weights.npz", **weights)
+    hidden = [1, length, 1024]
+    rope = [1, length, 1, 64]
+    shapes = [hidden, [1, 4, 6144], [1, 16, 128, 128], rope, rope, [1, 1, length, length]]
+    if count == 1:
+        shapes = shapes[:3]
+    shapes += [list(a.shape) for a in masks(32)]
+    with importer(shapes, [hidden], name, platform.LLM, ["F32"]*len(shapes),
+                  weight_file="weights.npz") as m:
+        keys = ("x", "conv0", "rec0", "cos", "sin", "mask")
+        x, conv, rec, *attn = [m.create_input_op(loc(key), j) for j, key in enumerate(keys[:len(shapes)-4])]
+        constants = tuple(m.create_input_op(loc(key), len(shapes)-4+j)
+                          for j, key in enumerate(("tri_t", "lower", "schur", "eye")))
+        for i in range(start, start + count):
+            if i % 4 != 3:
+                q, k, v, g, beta, z, _ = dense.emit_lin_pre_L(m, i, x, conv, meta, cfg, length)
+                core, _ = dense.emit_static_chunk_gdn(m, q, k, v, g, beta, rec, constants,
+                                                      length, kh=16, vh=16, prefix=f"gdn{i}.")
+                x = dense.emit_lin_post_L(m, i, x, core, z, meta, cfg, length)
+            else:
+                cos, sin, mask = attn
+                q, k, v, gate = dense.emit_attn_pre_L(m, i, x, cos, sin, meta, cfg, length)
+                # Duplicate each KV head next to itself. FA partitions KV heads
+                # across cores; the two distinct heads alone leave two cores idle.
+                def duplicate(kv, tag):
+                    shape = [1, length * 2, 1, 256]
+                    flat = top.ReshapeOp(m.get_tensor_type(shape), kv, shape=shape,
+                                         loc=loc(f"{i}.{tag}_flat"), ip=m.insert_point).output
+                    tiled = top.ConcatOp(m.get_tensor_type([1, length * 2, 2, 256]),
+                                         [flat, flat], axis=2, loc=loc(f"{i}.{tag}_pairs"),
+                                         ip=m.insert_point).output
+                    shape = [1, length, 4, 256]
+                    return top.ReshapeOp(m.get_tensor_type(shape), tiled, shape=shape,
+                                         loc=loc(f"{i}.{tag}_4"), ip=m.insert_point).output
+
+                k, v = duplicate(k, "k"), duplicate(v, "v")
+                fa = top.FAttentionOp(m.get_tensor_type([1, length, 2048]), q, k, v, mask, m.none_op,
+                                      scale=256**-0.5, batch=1, q_head=8, kv_head=4, dim=256,
+                                      mq=length, mk=length, keep_dims=False, mask_size=0,
+                                      loc=loc(f"L{i}.fa"), ip=m.insert_point).output
+                x = dense.emit_attn_post_L(m, i, x, fa, gate, meta, cfg, length)
+        if last:
+            x = top.RMSNormOp(m.get_tensor_type(hidden), x, m.create_weight_op("final_norm.weight", [1024]),
+                              eps=1e-6, loc=loc("final_norm"), ip=m.insert_point).output
+        m.create_return_op([x])
+        (directory / "model.mlir").write_text(m.print_module())
+
+
+def vision(root, folder, n):
+    """Specialize the stock ViT, adding a real padding mask to all 12 FA ops."""
+    graph = dense.build_vit(root, folder, max_pixels=n * 256, only_mlir=True)
+    text = graph.read_text().replace("vit_top_weights.npz", "vit/vit_top_weights.npz")
+    # model_tool shares identical coefficient regions. Keep the two small
+    # rotary tables at the same extent even for a shorter patch sequence.
+    path = graph.with_name("vit_top_weights.npz")
+    with np.load(path) as src:
+        weights = dict(src)
+    cos, sin = dense._vision_rotary_cos_sin(32, max(VISION))
+    weights["model.visual.rotary.cos.weight"] = cos
+    weights["model.visual.rotary.sin.weight"] = sin
+    np.savez(path, **weights)
+    (folder / "model.mlir").write_text(mask_vision_ir(text, n))
+
+
+def mask_vision_ir(text, n):
+    """Check the upstream IR layout before installing the extra input."""
+    table = f"tensor<{n}x16xf32>"
+    if text.count(table) != 4:
+        raise ValueError("unexpected ViT rotary table layout")
+    text = text.replace(table, f"tensor<{max(VISION)}x16xf32>")
+    typ = f"tensor<1x1x{n}x{n}xf32>"
+    text, signatures = re.subn(r"(%arg3: [^\n]+? loc\(unknown\))\) ->",
+                               rf"\1, %arg4: {typ} loc(unknown)) ->", text)
+    input_op = (f'    %pad = "top.Input"(%arg4) {{do_preprocess = false}} : '
+                f'({typ}) -> {typ} loc("padding_mask")\n')
+    text = text.replace('    %5 = "top.Weight"', input_op + '    %5 = "top.Weight"', 1)
+    text, replaced = re.subn(r'("top.FAttention"\([^\n]+?), %0, %0\)([^\n]+?), none, none\)',
+                             rf'\1, %pad, %0)\2, {typ}, none)', text)
+    if signatures != 1 or replaced != 12 or text.count("%pad =") != 1:
+        raise ValueError("unexpected vision IR, refusing unmasked padding")
+    return text
+
+
+def options():
+    return aux.options(("BF16", "W8BF16", "MIXED"))
+
+
+def text_precision(quant, start):
+    if quant == "MIXED":
+        return "BF16" if start in (0, 20) else "W8BF16"
+    return quant
+
+
+def build_part(root, folder, job, quant):
+    cfg = json.loads((root / "config.json").read_text())
+    validate(cfg)
+    reader = dense.SafetensorsReader(root)
+    if job is None:
+        aux.embedding(reader, "model.language_model.embed_tokens.weight", folder, "valen_tokens")
+        aux.deploy(folder, "BF16", quant_input=False)
+    elif isinstance(job, int):
+        vision(root, folder, job)
+        # BF16 vision rounding can flip close decisions on multi-image prompts.
+        # Keep the extra mantissa bits through the merger and cast only once
+        # at the device-to-device handoff to the language model.
+        aux.deploy(folder, "F16", quant_input=False, bf16_output=True)
+    else:
+        group(reader, cfg, folder, *job)
+        aux.deploy(folder, text_precision(quant, job[0]))
+
+
+if __name__ == "__main__":
+    jobs = [("lookup", None)]
+    jobs.extend((f"vit{n}", n) for n in VISION)
+    jobs.extend((f"g{i}_s{s}", (i, s)) for i in range(0, 24, 4) for s in LENGTHS)
+    aux.run(jobs, build_part, options(), "valen-decision-1.5-0.8b-fused4")
