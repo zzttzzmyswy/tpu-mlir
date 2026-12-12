@@ -137,10 +137,10 @@ def group(reader, cfg, directory, start, count, b, s):
         (directory / "model.mlir").write_text(m.print_module())
 
 
-def deploy(folder, quant, *, quant_input=True):
+def deploy(folder, quant, *, quant_input=True, bf16_output=False):
     args = ["model_deploy.py", "--mlir", "model.mlir", "--chip", "bm1684x2",
             "--num_core", "4", "--addr_mode", "io_tag", "--quantize", quant,
-            "--quant_output", "--model", "part.bmodel"]
+            "--quant_output_bf16" if bf16_output else "--quant_output", "--model", "part.bmodel"]
     if quant_input:
         args.append("--quant_input")
     with (folder / "deploy.log").open("w") as log:

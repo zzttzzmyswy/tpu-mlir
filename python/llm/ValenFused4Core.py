@@ -3,7 +3,8 @@
 python ValenFused4Core.py CHECKPOINT OUTPUT [--quantize W8BF16]
 Each block spans three linear-attention layers and one full-attention
 layer. All blocks consume a real bbox_blocks mask and M-RoPE. No KV,
-decode graph or linear state survives a decision request.
+decode graph or linear state survives a decision request. The vision tower
+uses FP16 math with an on-device BF16 cast for both text precisions.
 """
 from __future__ import annotations
 
@@ -158,7 +159,10 @@ def build_part(root, folder, job, quant):
         aux.deploy(folder, "BF16", quant_input=False)
     elif isinstance(job, int):
         vision(root, folder, job)
-        aux.deploy(folder, "BF16", quant_input=False)
+        # BF16 vision rounding can flip close decisions on multi-image prompts.
+        # Keep the extra mantissa bits through the merger and cast only once
+        # at the device-to-device handoff to the language model.
+        aux.deploy(folder, "F16", quant_input=False, bf16_output=True)
     else:
         group(reader, cfg, folder, *job)
         aux.deploy(folder, quant)

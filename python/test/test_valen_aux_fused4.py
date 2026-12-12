@@ -45,3 +45,20 @@ class ValenGraphs(unittest.TestCase):
             v.mask_vision_ir(graph + op * 11, 256)
         with self.assertRaisesRegex(ValueError, "rotary"):
             v.mask_vision_ir(graph + op * 12, 512)
+
+    def test_vision_preserves_bf16_abi_with_fp16_compute(self):
+        import tempfile
+        from unittest import mock
+        import ValenFused4Core as v
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").write_text("{}")
+            with mock.patch.object(v, "validate"), mock.patch.object(v, "vision"), \
+                    mock.patch.object(v.dense, "SafetensorsReader"), \
+                    mock.patch.object(v.aux.subprocess, "run") as run:
+                v.build_part(root, root, 256, "W8BF16")
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--quantize") + 1], "F16")
+            self.assertIn("--quant_output_bf16", cmd)
+            self.assertNotIn("--quant_output", cmd)
+            self.assertNotIn("--quant_input", cmd)
