@@ -178,11 +178,11 @@ def run(jobs, worker, args, stem):
     subprocess.run(["model_tool", "--combine", *parts, "-o", out / (stem + ".bmodel")], check=True)
 
 
-def options():
+def options(quantizations=("W8BF16", "BF16")):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--quantize", choices=("W8BF16", "BF16"), default="BF16")
+    parser.add_argument("--quantize", choices=quantizations, default="BF16")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
     return parser.parse_args()
 

@@ -1,10 +1,11 @@
 """Static Valen-Decision-1.5-0.8B on BM1684X2.
 
-python ValenFused4Core.py CHECKPOINT OUTPUT [--quantize W8BF16]
+python ValenFused4Core.py CHECKPOINT OUTPUT [--quantize MIXED]
 Each block spans three linear-attention layers and one full-attention
 layer. All blocks consume a real bbox_blocks mask and M-RoPE. No KV,
 decode graph or linear state survives a decision request. The vision tower
-uses FP16 math with an on-device BF16 cast for both text precisions.
+uses FP16 math with an on-device BF16 cast. MIXED keeps the first and
+last text groups in BF16 and quantizes the four inner groups to W8BF16.
 """
 from __future__ import annotations
 
@@ -150,6 +151,16 @@ def mask_vision_ir(text, n):
     return text
 
 
+def options():
+    return aux.options(("BF16", "W8BF16", "MIXED"))
+
+
+def text_precision(quant, start):
+    if quant == "MIXED":
+        return "BF16" if start in (0, 20) else "W8BF16"
+    return quant
+
+
 def build_part(root, folder, job, quant):
     cfg = json.loads((root / "config.json").read_text())
     validate(cfg)
@@ -165,11 +176,11 @@ def build_part(root, folder, job, quant):
         aux.deploy(folder, "F16", quant_input=False, bf16_output=True)
     else:
         group(reader, cfg, folder, *job)
-        aux.deploy(folder, quant)
+        aux.deploy(folder, text_precision(quant, job[0]))
 
 
 if __name__ == "__main__":
     jobs = [("lookup", None)]
     jobs.extend((f"vit{n}", n) for n in VISION)
     jobs.extend((f"g{i}_s{s}", (i, s)) for i in range(0, 24, 4) for s in LENGTHS)
-    aux.run(jobs, build_part, aux.options(), "valen-decision-1.5-0.8b-fused4")
+    aux.run(jobs, build_part, options(), "valen-decision-1.5-0.8b-fused4")
