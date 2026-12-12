@@ -133,7 +133,7 @@ class RetrievalExport(unittest.TestCase):
         omni = self.module("WeMMOmniFused4Core")
         args = omni.options(["checkpoint", "out"])
         self.assertEqual(omni.precision(args.quantize, 1024), "F16")
-        self.assertEqual(omni.precision(args.quantize, 2048), "BF16")
+        self.assertEqual(omni.precision(args.quantize, 2048), "W8BF16")
         for q in ("BF16", "W8BF16", "W4BF16", "F16"):
             args = omni.options(["checkpoint", "out", "--quantize", q])
             self.assertEqual(omni.precision(args.quantize, 1024), q)

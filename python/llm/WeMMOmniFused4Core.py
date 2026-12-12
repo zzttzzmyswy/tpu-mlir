@@ -251,14 +251,14 @@ def options(argv=None):
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
     parser.add_argument("--quantize", choices=("F16", "BF16", "W8BF16", "W4BF16"),
-                        help="override the defaults of F16 for 0.9B and BF16 for 3B")
+                        help="override the defaults of F16 for 0.9B and W8BF16 for 3B")
     return parser.parse_args(argv)
 
 
 def precision(quant, width):
-    # A single precision for both sizes fails long-text regression on
-    # 10152, even with identical token IDs and matching short prompts.
-    return quant or ("F16" if width == 1024 else "BF16")
+    # W8BF16 saves 1.21 GiB on 3B while meeting the 0.999 gate. The
+    # smaller model needs F16 to pass the same long-text corpus.
+    return quant or ("F16" if width == 1024 else "W8BF16")
 
 
 def build(args):
