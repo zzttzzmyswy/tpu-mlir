@@ -1,6 +1,9 @@
 """Static CV84X6 WeMM-Embedding-Omni text and image encoder (0.9B / 3B).
 
-python WeMMOmniFused4Core.py CHECKPOINT NEW_OUTPUT --quantize F16 --workers 4
+python WeMMOmniFused4Core.py CHECKPOINT NEW_OUTPUT --workers 4
+
+Use the tested precision for each size by default. Explicit overrides
+are for comparisons and need an independent cosine check before deployment.
 
 Each four-layer stage starts from zero state and applies three chunked
 delta-rule blocks followed by causal grouped attention. The input table
@@ -9,9 +12,11 @@ emitted; the service input contract accepts text and still images.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import subprocess
+from pathlib import Path
 
 import numpy as np
 
@@ -240,9 +245,26 @@ def runtime_config(width):
                 mrl_dimensions=mrl(width))
 
 
+def options(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
+    parser.add_argument("--quantize", choices=("F16", "BF16", "W8BF16", "W4BF16"),
+                        help="override the defaults of F16 for 0.9B and BF16 for 3B")
+    return parser.parse_args(argv)
+
+
+def precision(quant, width):
+    # A single precision for both sizes fails long-text regression on
+    # 10152, even with identical token IDs and matching short prompts.
+    return quant or ("F16" if width == 1024 else "BF16")
+
+
 def build(args):
     root = args.checkpoint
     width = validate(json.loads((root / "config.json").read_text()))
+    args.quantize = precision(args.quantize, width)
     args.output.mkdir(parents=True, exist_ok=True)
     table = dense.SafetensorsReader(root).pt("model.language_model.embed_tokens.weight")
     rank.export_tokens(table, args.output / "tokens.bf16", 248078, width)
@@ -254,4 +276,4 @@ def build(args):
 
 
 if __name__ == "__main__":
-    build(aux.options(("F16", "BF16", "W8BF16", "W4BF16")))
+    build(options())

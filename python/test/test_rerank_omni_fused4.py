@@ -128,3 +128,13 @@ class RetrievalExport(unittest.TestCase):
                 self.assertIn(f"model.visual.blocks.{i}.norm2 F32", table)
                 self.assertIn(f"model.visual.blocks.{i}.attn.proj.add F32", table)
             self.assertEqual(len(table), 4*depth+1)
+
+    def test_omni_precision_defaults_match_the_validated_widths(self):
+        omni = self.module("WeMMOmniFused4Core")
+        args = omni.options(["checkpoint", "out"])
+        self.assertEqual(omni.precision(args.quantize, 1024), "F16")
+        self.assertEqual(omni.precision(args.quantize, 2048), "BF16")
+        for q in ("BF16", "W8BF16", "W4BF16", "F16"):
+            args = omni.options(["checkpoint", "out", "--quantize", q])
+            self.assertEqual(omni.precision(args.quantize, 1024), q)
+            self.assertEqual(omni.precision(args.quantize, 2048), q)
