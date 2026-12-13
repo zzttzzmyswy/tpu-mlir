@@ -1,7 +1,7 @@
 """Qwen3.8-27B CV84X6 dense export with a shared LM head and one MTP layer.
 
 The transformer ABI (qwen35_* networks) is shared with Qwen3.5 dense.
-The manifest, MTP and verification graphs are local to this experimental model.
+The manifest, MTP and verification graphs are local to Qwen3.8.
 """
 from __future__ import annotations
 
@@ -412,6 +412,103 @@ def build(ckpt, work, folder, lm, reuse_stage_layout=False):
     return model
 
 
+def batch_manifest(cfg, base):
+    if base != manifest(cfg, "W4BF16"):
+        raise ValueError("Expected the matching single-row 153-network W4 volume")
+    # Head, 15 middle stages, tail and LM per width, plus one shared FA.
+    return dict(base, decode_batches=[2, 4], network_count=base["network_count"] + 37)
+
+
+def _rename_batch_graph(path):
+    """Keep the dense lowering ABI. Change only Net.name, never command or weight data."""
+    from flatbuffers.table import Table
+
+    with path.open("r+b") as f:
+        magic, header, size = struct.unpack("<III", f.read(12))
+        if (magic, header) != (0xff55aaee, 64) or size > 64 << 20:
+            raise ValueError("Invalid BModel header")
+        f.seek(header)
+        buf = f.read(size)
+        root = Table(buf, struct.unpack_from("<I", buf)[0])
+        nets = root.Offset(12)
+        if root.VectorLen(nets) != 1 or not path.stem.startswith("qwen35_cb_"):
+            raise ValueError("Expected one incremental graph")
+        net = Table(buf, root.Indirect(root.Vector(nets)))
+        ptr = net.Pos + net.Offset(4)
+        if net.String(ptr) != path.stem.encode():
+            raise ValueError("Unexpected graph name")
+        f.seek(header + net.Indirect(ptr) + 4)
+        f.write(b"qwen38")
+    return path
+
+
+def extend_decode(ckpt, work, folder, base, shift_build, workers=4):
+    """Reuse addressed W64 maps from either the archived or full build."""
+    from concurrent.futures import ProcessPoolExecutor
+
+    cfg = json.loads((ckpt / "config.json").read_text())
+    meta = batch_manifest(cfg, json.loads((base.parent / "model-manifest.json").read_text()))
+    if base.name != meta["model"] or work.resolve().is_relative_to(folder.resolve()):
+        raise ValueError("Check base model and scratch directory")
+    for directory in (work, folder):
+        directory.mkdir(exist_ok=True, parents=True)
+        if any(directory.iterdir()):
+            raise ValueError(f"Expected an empty directory: {directory}")
+    # The archive retained w64 but omitted the head's dec MLIR. Rebuild
+    # just this single decode graph if needed, without prefill buckets.
+    head = shift_build / "head" / "shift_head" / "dec"
+    if list(head.glob("*_final.mlir")):
+        shutil.copytree(head, work / "shift_head" / "dec", ignore=shutil.ignore_patterns("*.npz"))
+    else:
+        dense.build_shift_head(ckpt, work, prefill_lens=())
+    for i in range(16):
+        owner = "shift_tail" if i == 15 else f"shift_stage_{i}"
+        parent = shift_build / ("tail" if i == 15 else f"s{i}")
+        if not parent.exists():
+            parent = shift_build / f"stage_{i}"
+        # Dense remapping only reads the coefficient layout, independent of KV length.
+        target = work / owner / "w256"
+        target.mkdir(parents=True)
+        mlir = next((parent / owner / "w64").glob("*_final.mlir"))
+        shutil.copyfile(mlir, target / mlir.name)
+
+    with ProcessPoolExecutor(workers) as pool:
+        jobs = [pool.submit(dense.build_batch_stage, ckpt, work, i, b, work)
+                for i in range(17) for b in meta["decode_batches"]]
+        jobs.extend(pool.submit(dense.build_lm_head, ckpt, work, quantize="W4BF16", batch=b)
+                    for b in meta["decode_batches"])
+        jobs.append(pool.submit(dense.build_pf_fa, ckpt, work,
+                                configs=[(1, w) for w in WINDOWS], decode=True))
+        graphs = [_rename_batch_graph(job.result()) for job in jobs]
+    # model_tool opens inputs for update.
+    tmp = work / "base.bmodel"
+    shutil.copyfile(base, tmp)
+    model = folder / base.name
+    try:
+        subprocess.run(["model_tool", "--combine", str(tmp), *map(str, graphs),
+                        "-o", str(model)], check=True)
+    finally:
+        tmp.unlink(missing_ok=True)
+    info = subprocess.check_output(["model_tool", "--info", str(model)], text=True)
+    (work / "model.log").write_text(info)
+    validate_layout(info)
+    validate_aux_info(info)
+    names = re.findall(r"^net \d+: \[([^]]+)\]", info, re.M)
+    expected = set(dense.expected_network_names(cfg)) | {
+        "qwen38_verify_rec", "qwen38_mtp_pre", "qwen38_mtp_post"}
+    expected.update(p.stem.replace("qwen35_", "qwen38_") for p in graphs)
+    if (len(names) != meta["network_count"] or set(names) != expected
+            or model.stat().st_size > base.stat().st_size + (128 << 20)
+            or re.search(r"input: gate, .*float32", info)):
+        raise ValueError("Unexpected graph inventory, coefficient duplication or invalid gate type")
+    shutil.copytree(base.parent / "config", folder / "config")
+    for name in (meta["embed_file"], meta["mtp_seed_norm"]):
+        shutil.copyfile(base.parent / name, folder / name)
+    (folder / "model-manifest.json").write_text(json.dumps(meta, indent=2) + "\n")
+    checksums(folder)
+    return model
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model-path', type=Path, required=True)
@@ -420,6 +517,14 @@ if __name__ == '__main__':
     parser.add_argument('--lm-head', choices=('W4BF16', 'W8BF16'), default='W4BF16')
     parser.add_argument('--reuse-stage-layout', action='store_true',
                         help='Use a fresh scratch directory and verified 1.30.2 middle-stage reuse')
+    parser.add_argument('--extend_decode', type=Path, help='Original W4 153-network BModel')
+    parser.add_argument('--shift_build', type=Path, help='Original shift build directory')
+    parser.add_argument('-j', type=int, default=4)
     args = parser.parse_args()
-    print(build(args.model_path.resolve(), args.work_dir.resolve(), args.out_dir.resolve(),
-                args.lm_head, args.reuse_stage_layout))
+    paths = (args.model_path.resolve(), args.work_dir.resolve(), args.out_dir.resolve())
+    if args.extend_decode:
+        if not args.shift_build or args.lm_head != "W4BF16":
+            parser.error("--extend_decode requires --shift_build and a W4BF16 LM head")
+        print(extend_decode(*paths, args.extend_decode.resolve(), args.shift_build.resolve(), args.j))
+    else:
+        print(build(*paths, args.lm_head, args.reuse_stage_layout))

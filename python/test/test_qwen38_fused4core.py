@@ -113,3 +113,16 @@ class ExportTest(unittest.TestCase):
             path.write_bytes(b'invalid' * 100)
             with self.assertRaisesRegex(ValueError, 'header'):
                 self.q.bind_stage(path, path, 1, Path(tmp) / 'out.bmodel')
+
+    def test_batch_inventory_preserves_single_row_graphs(self):
+        self.cfg["vision_config"] = {}
+        base = self.q.manifest(self.cfg, "W4BF16")
+        extended = self.q.batch_manifest(self.cfg, base)
+        self.assertEqual(extended["network_count"], 190)
+        self.assertEqual(extended["decode_batches"], [2, 4])
+        self.assertEqual(base["network_count"], 153)
+        for key in ("windows", "verify_rows", "mtp_seed_norm", "lm_head_quantize"):
+            self.assertEqual(extended[key], base[key])
+        for bad in (extended, dict(base, hidden_size=4096), dict(base, network_count=152)):
+            with self.assertRaises(ValueError):
+                self.q.batch_manifest(self.cfg, bad)
