@@ -75,6 +75,68 @@ def _load_llm_convert():
 
 
 class Qwen4Fused4CoreTest(unittest.TestCase):
+    def test_static_decode_inventory_requires_io_tags(self):
+        from llm.Qwen4Fused4Core import validate_decode_inventory
+
+        base = [f"net {n}: [base{n}]  static\naddr mode: 2" for n in range(141)]
+        names = [f"qwen4_cb_{n}" for n in range(28)]
+        info = "\n".join(base + [
+            f"net {n}: [{name}]  static\naddr mode: 2\nstage 0, core num: 4"
+            for n, name in enumerate(names, 141)]) + "\nhost mem size: 0 (weight: 0, runtime: 0)"
+        validate_decode_inventory(info, names)
+        for bad in (info.replace("addr mode: 2", "addr mode: 1"),
+                    info.replace("core num: 4", "core num: 1"),
+                    info.replace("static", "dynamic"),
+                    info.replace("host mem size: 0", "host mem size: 1"),
+                    info.replace("qwen4_cb_27", "qwen4_cb_26")):
+            with self.assertRaises(ValueError):
+                validate_decode_inventory(bad, names)
+
+
+    def test_decode_fa_uses_original_window(self):
+        from llm.Qwen4BatchedPrefill import render_decode_fa, render_shift_batch
+        for win in (64, 128, 512, 2304):
+            text = render_decode_fa(win, "bm1684x2")
+            self.assertIn(f"@qwen4_cb_fa_{win}", text)
+            self.assertIn(f"mk = {win} : i64", text)
+            self.assertIn("mq = 1 : i64", text)
+            self.assertIn(f"1x1x1x{win}xbf16", text)
+            self.assertNotIn("top.Weight", text)
+        with self.assertRaises(ValueError):
+            render_decode_fa(256, "bm1684x2")
+        with self.assertRaises(ValueError):
+            render_shift_batch("dynamic", 4)
+        with self.assertRaises(ValueError):
+            render_shift_batch("TPU_STATIC", 3)
+
+    def test_batched_lm_head_keeps_lane_axis_and_reuses_weights(self):
+        from llm.Qwen4Fused4Core import build_lm_head
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = dict(hidden_size=64, hc_count=4, hc_lowrank=8, rms_norm_eps=1e-6,
+                       vocab_size=512)
+            (root / "config.json").write_text(json.dumps({"text_config": cfg}))
+            p = "model.language_model.hyper_connection_mixer."
+            save_file({p + "hc_norm.weight": torch.zeros(256),
+                       p + "input_mix_weight_down.weight": torch.ones(8, 256),
+                       p + "input_mix_weight_up.weight": torch.ones(256, 8),
+                       "lm_head.weight": torch.arange(512 * 64).reshape(512, 64).float()},
+                      root / "model.safetensors")
+            single = build_lm_head(root, root, only_mlir=True)
+            for b in (2, 4):
+                graph = build_lm_head(root, root, only_mlir=True, batch=b)
+                self.assertNotEqual(single, graph)
+                ir = graph.read_text()
+                self.assertIn(f"tensor<1x{b}x256xf32>", ir)
+                self.assertIn(f"tensor<{b}x128xf32>", ir)
+                self.assertIn(f"tensor<{b}x4x128xf32>", ir)
+                with np.load(single.parent / "w.npz") as one, np.load(graph.parent / "w.npz") as many:
+                    self.assertEqual(one.files, many.files)
+                    for key in one.files:
+                        np.testing.assert_array_equal(one[key], many[key])
+            with self.assertRaises(ValueError):
+                build_lm_head(root, root, only_mlir=True, batch=3)
 
     def test_pack_expert_w4_roundtrip_accuracy(self):
         rng = np.random.default_rng(7)

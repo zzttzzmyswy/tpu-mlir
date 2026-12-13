@@ -22,7 +22,7 @@ from llm.Qwen4BatchedPrefill import (
     DEFAULT_QSA_KV_GATHER_ARCH_GROUPS, DEFAULT_QSA_KV_GATHER_COUNTS, DEFAULT_QSA_SCORE_CONFIGS,
     build_pf_expert_mlp, build_pf_fa, build_pf_gdn, build_pf_hc_add, build_pf_row_gather,
     build_qsa_group_batched, build_qsa_kv_gather, build_qsa_score, build_shift_head,
-    build_shift_stage, build_shift_tail, build_stage_batched,
+    build_shift_stage, build_shift_tail, build_stage_batched, emit_group_norm_L,
 )
 from llm.Qwen4Vision import export_vision_stage
 
@@ -410,17 +410,31 @@ def build_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=DEFAULT_WINDO
     return final_bm
 
 
-def build_lm_head(ckpt: Path, out_dir: Path, chip="cv84x6", only_mlir=False):
+def build_lm_head(ckpt: Path, out_dir: Path, chip="cv84x6", only_mlir=False, *, batch=1):
+    """Share the four vocab slabs while keeping one ArgMax per lane and slab."""
+    if batch not in (1, 2, 4):
+        raise ValueError("Qwen4 decode uses static widths 1, 2 and 4")
+    name = "qwen4_lm_head" if batch == 1 else f"qwen4_cb_lm_head_b{batch}"
     loc, StringAttr, top, MLIRImporter, Platform = _mlir_env()
-    final_bm = out_dir / "qwen4_lm_head.bmodel"
+    final_bm = out_dir / f"{name}.bmodel"
     if not only_mlir and final_bm.exists():
         return final_bm
     tc = json.loads((ckpt / "config.json").read_text())["text_config"]
-    hidden, hc, hc_lr, eps, vocab = tc["hidden_size"], tc["hc_count"], tc["hc_lowrank"], tc["rms_norm_eps"], tc["vocab_size"]
+    hidden, hc, hc_lr, eps, vocab = (
+        tc["hidden_size"],
+        tc["hc_count"],
+        tc["hc_lowrank"],
+        tc["rms_norm_eps"],
+        tc["vocab_size"],
+    )
     chunk = vocab // 4
     if chunk * 4 != vocab:
         raise ValueError(f"vocab {vocab} must be divisible by 4")
-    r, ldir, p_mix = SafetensorsReader(ckpt), out_dir / "lm_head", "model.language_model.hyper_connection_mixer."
+    r, ldir, p_mix = (
+        SafetensorsReader(ckpt),
+        out_dir / name.removeprefix("qwen4_"),
+        "model.language_model.hyper_connection_mixer.",
+    )
     ldir.mkdir(parents=True, exist_ok=True)
     wd = {
         "out_hc.ones": np.ones((hidden,), dtype=np.float32),
@@ -430,28 +444,135 @@ def build_lm_head(ckpt: Path, out_dir: Path, chip="cv84x6", only_mlir=False):
     }
     lm_w = r.f32("lm_head.weight").T
     for i in range(4):
-        wd[f"lm_w_{i}"] = np.ascontiguousarray(lm_w[:, i * chunk:(i + 1) * chunk])
+        wd[f"lm_w_{i}"] = np.ascontiguousarray(lm_w[:, i * chunk : (i + 1) * chunk])
     np.savez(ldir / "w.npz", **wd)
     (ldir / "q.txt").write_text("out_hc.down BF16\nout_hc.up BF16\n")
-    with MLIRImporter([[1, 1, hc * hidden]], [[1, chunk]] * 4 + [[1, 4], [1, 4]], "qwen4_lm_head", Platform.LLM, ["F32"], weight_file="w.npz") as m:
+    with MLIRImporter(
+        [[1, batch, hc * hidden]],
+        [[batch, chunk]] * 4 + [[batch, 4], [batch, 4]],
+        name,
+        Platform.LLM,
+        ["F32"],
+        weight_file="w.npz",
+    ) as m:
         T, ip = m.get_tensor_type, m.insert_point
-        x = emit_group_norm(m, "out_hc", m.create_input_op(loc("residual"), 0), "out_hc.ones", "out_hc.hc_norm_scale", hc, hidden, eps)
-        d = top.SiLUOp(T([1, 1, hc_lr]), top.MatMulOp(T([1, 1, hc_lr]), x, m.create_weight_op("out_hc.down.weight", [hc * hidden, hc_lr]), m.none_op, loc=loc("out_hc.down"), ip=ip).output, loc=loc("out_hc.silu"), ip=ip).output
-        up4 = top.ReshapeOp(T([1, hc, hidden]), top.MatMulOp(T([1, 1, hc * hidden]), d, m.create_weight_op("out_hc.up.weight", [hc_lr, hc * hidden]), m.none_op, loc=loc("out_hc.up"), ip=ip).output, shape=[1, hc, hidden], loc=loc("out_hc.up4"), ip=ip).output
-        g4 = top.SigmoidOp(T([1, hc, hidden]), up4, loc=loc("out_hc.sig"), ip=ip).output
-        x4 = top.ReshapeOp(T([1, hc, hidden]), x, shape=[1, hc, hidden], loc=loc("out_hc.x4"), ip=ip).output
-        mixed = top.ReduceOp(T([1, hidden]), top.MulOp(T([1, hc, hidden]), [x4, g4], loc=loc("out_hc.gated"), ip=ip).output, axes=[1], keepdims=False, mode=StringAttr.get("ReduceMean"), loc=loc("out_hc.mixed"), ip=ip).output
-        outs = [top.MatMulOp(T([1, chunk]), mixed, m.create_weight_op(f"lm_w_{i}", [hidden, chunk]), m.none_op, loc=loc(f"lm_p{i}"), ip=ip).output for i in range(4)]
-        cat = top.ConcatOp(T([1, 4, chunk]), [top.ReshapeOp(T([1, 1, chunk]), o, shape=[1, 1, chunk], loc=loc(f"lm_r{i}"), ip=ip).output for i, o in enumerate(outs)], axis=1, loc=loc("lm_cat"), ip=ip).output
-        am = top.ArgOp(T([1, 4]), T([1, 4]), cat, axis=2, keepdims=False, mode=StringAttr.get("ArgMax"), select_last_index=False, loc=loc("lm_am"), ip=ip)
+        args = (
+            m,
+            "out_hc",
+            m.create_input_op(loc("residual"), 0),
+            "out_hc.ones",
+            "out_hc.hc_norm_scale",
+            hc,
+            hidden,
+            eps,
+        )
+        if batch == 1:
+            x = emit_group_norm(*args)
+        else:
+            x = emit_group_norm_L(*args, batch)
+        d = top.SiLUOp(
+            T([1, batch, hc_lr]),
+            top.MatMulOp(
+                T([1, batch, hc_lr]),
+                x,
+                m.create_weight_op("out_hc.down.weight", [hc * hidden, hc_lr]),
+                m.none_op,
+                loc=loc("out_hc.down"),
+                ip=ip,
+            ).output,
+            loc=loc("out_hc.silu"),
+            ip=ip,
+        ).output
+        up4 = top.ReshapeOp(
+            T([batch, hc, hidden]),
+            top.MatMulOp(
+                T([1, batch, hc * hidden]),
+                d,
+                m.create_weight_op("out_hc.up.weight", [hc_lr, hc * hidden]),
+                m.none_op,
+                loc=loc("out_hc.up"),
+                ip=ip,
+            ).output,
+            shape=[batch, hc, hidden],
+            loc=loc("out_hc.up4"),
+            ip=ip,
+        ).output
+        g4 = top.SigmoidOp(T([batch, hc, hidden]), up4, loc=loc("out_hc.sig"), ip=ip).output
+        x4 = top.ReshapeOp(
+            T([batch, hc, hidden]), x, shape=[batch, hc, hidden], loc=loc("out_hc.x4"), ip=ip
+        ).output
+        mixed = top.ReduceOp(
+            T([batch, hidden]),
+            top.MulOp(T([batch, hc, hidden]), [x4, g4], loc=loc("out_hc.gated"), ip=ip).output,
+            axes=[1],
+            keepdims=False,
+            mode=StringAttr.get("ReduceMean"),
+            loc=loc("out_hc.mixed"),
+            ip=ip,
+        ).output
+        outs = [
+            top.MatMulOp(
+                T([batch, chunk]),
+                mixed,
+                m.create_weight_op(f"lm_w_{i}", [hidden, chunk]),
+                m.none_op,
+                loc=loc(f"lm_p{i}"),
+                ip=ip,
+            ).output
+            for i in range(4)
+        ]
+        cat = top.ConcatOp(
+            T([batch, 4, chunk]),
+            [
+                top.ReshapeOp(
+                    T([batch, 1, chunk]), o, shape=[batch, 1, chunk], loc=loc(f"lm_r{i}"), ip=ip
+                ).output
+                for i, o in enumerate(outs)
+            ],
+            axis=1,
+            loc=loc("lm_cat"),
+            ip=ip,
+        ).output
+        am = top.ArgOp(
+            T([batch, 4]),
+            T([batch, 4]),
+            cat,
+            axis=2,
+            keepdims=False,
+            mode=StringAttr.get("ArgMax"),
+            select_last_index=False,
+            loc=loc("lm_am"),
+            ip=ip,
+        )
         m.create_return_op(outs + [am.values, am.indices])
         mlir_path = ldir / "lm_head.mlir"
         mlir_path.write_text(m.print_module())
     if only_mlir:
         return mlir_path
-    subprocess.run(["model_deploy.py", "--mlir", "lm_head.mlir", "--chip", resolve_chip(chip), "--num_core", "4",
-                    "--quantize", "W4BF16", "--q_group_size", "64", "--q_symmetric", "--quantize_table", "q.txt",
-                    "--quant_input", "--quant_output", "--model", str(final_bm.resolve())], cwd=ldir, check=True)
+    subprocess.run(
+        [
+            "model_deploy.py",
+            "--mlir",
+            "lm_head.mlir",
+            "--chip",
+            resolve_chip(chip),
+            "--num_core",
+            "4",
+            "--quantize",
+            "W4BF16",
+            "--q_group_size",
+            "64",
+            "--q_symmetric",
+            "--quantize_table",
+            "q.txt",
+            "--quant_input",
+            "--quant_output",
+            "--model",
+            str(final_bm.resolve()),
+        ],
+        cwd=ldir,
+        check=True,
+    )
     for p in ldir.rglob("*.npz"):
         p.unlink(missing_ok=True)
     return final_bm
@@ -729,10 +850,103 @@ class Qwen4Fused4CoreConverter:
                          batched_prefill=bool(getattr(args, "batched_prefill", False)))
 
 
+def validate_decode_inventory(info: str, names):
+    """Reject changes in the static IO contract even with matching weight bytes."""
+    import re
+
+    nets = re.findall(r"^net \d+: \[([^\]]+)\] +([a-z]+)(.*?)(?=^net |\Z)", info, re.M | re.S)
+    if (
+        "host mem size: 0 " not in info
+        or len(nets) != 169
+        or len({name for name, _, _ in nets}) != 169
+        or any(mode != "static" for _, mode, _ in nets)
+    ):
+        raise ValueError("unexpected batch model inventory or host memory")
+    additions = {name: body for name, _, body in nets if name.startswith("qwen4_cb_")}
+    if set(additions) != set(names) or len(additions) != 28:
+        raise ValueError("incomplete Qwen4 batch graphs")
+    for name, body in additions.items():
+        if "\naddr mode: 2\n" not in body or re.findall(r"^stage \d+, core num: (\d+)", body, re.M) != ["4"]:
+            raise ValueError(f"expected one 4-core IO_TAG stage for {name}")
+
+
+def build_decode_batches(
+    ckpt: Path, out_dir: Path, volume: Path, addressed_dir: Path, model_name: str, chip: str
+):
+    """Incrementally extend a matching Tier-2 CPU-PLE volume using retained P1 graphs."""
+    from llm.Qwen4BatchedPrefill import (
+        _compile_tpu_io_tag_bmodel,
+        build_batch_stage,
+        decode_coefficients,
+        render_decode_fa,
+    )
+
+    manifest = json.loads((volume.parent / "model-manifest.json").read_text())
+    if (
+        manifest.get("model") != volume.name
+        or manifest.get("network_count") != 141
+        or manifest.get("windows") != list(DEFAULT_WINDOWS)
+        or not manifest.get("shift_stage")
+        or manifest.get("ple_layout") != "cpu_w4"
+    ):
+        raise ValueError("expected the 141-network shifted CPU-PLE model")
+    if out_dir.resolve() == volume.parent.resolve() or Path(model_name).name != model_name:
+        raise ValueError("use a separate output directory and a model filename")
+    coeffs = decode_coefficients(volume)
+    work = out_dir / "decode_batches"
+    work.mkdir(parents=True, exist_ok=True)
+    parts = []
+    for stage in ["shift_head", *(f"shift_stage_{i}" for i in range(9)), "shift_tail"]:
+        sub = addressed_dir / stage / ("dec" if stage == "shift_head" else "w64")
+        (final,) = sub.glob("*final.mlir")
+        parts.extend(build_batch_stage(volume, coeffs["qwen4_" + stage], final, work / stage))
+    for b in (2, 4):
+        parts.append(build_lm_head(ckpt, work, batch=b, chip=chip))
+    for win in DEFAULT_WINDOWS:
+        name = f"qwen4_cb_fa_{win}"
+        sub = work / name
+        sub.mkdir(exist_ok=True)
+        mlir, bm = sub / (name + ".mlir"), sub / (name + ".bmodel")
+        mlir.write_text(render_decode_fa(win, resolve_chip(chip)))
+        _compile_tpu_io_tag_bmodel(mlir, bm, sub, True)
+        parts.append(bm)
+    combined = out_dir / model_name
+    # Some model_tool versions open even input files read/write.
+    import os
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        source = volume
+        if not os.access(source, os.W_OK):
+            source = Path(tmp) / volume.name
+            shutil.copyfile(volume, source)
+        subprocess.run(
+            ["model_tool", "--combine", str(source), *map(str, parts), "-o", str(combined)], check=True
+        )
+    actual = decode_coefficients(combined)
+    for path in parts[:24]:
+        alias = path.stem.replace("qwen4_cb_", "qwen4_").rsplit("_b", 1)[0]
+        if actual[path.stem] != actual[alias]:
+            raise ValueError(f"coefficient duplication in {path.stem}")
+    info = subprocess.check_output(["model_tool", "--info", str(combined)], text=True)
+    validate_decode_inventory(info, [part.stem for part in parts])
+    (out_dir / "model.info").write_text(info)
+    shutil.copytree(volume.parent / "config", out_dir / "config", dirs_exist_ok=True)
+    for filename in ("ple_w4.bin", "embed_w8.bin"):
+        shutil.copyfile(volume.parent / filename, out_dir / filename)
+    if (volume.parent / "ple_trans_v1.bin").is_file():
+        shutil.copyfile(volume.parent / "ple_trans_v1.bin", out_dir / "ple_trans_v1.bin")
+    manifest.update(model=model_name, network_count=169, decode_batches=[1, 2, 4])
+    (out_dir / "model-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return combined
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model_path", type=Path, required=True)
     ap.add_argument("--out_dir", type=Path, required=True)
+    ap.add_argument("--batch-base", type=Path, help="Extend this Tier-2 Qwen4 BModel for B=2,4")
+    ap.add_argument("--addressed-dir", type=Path, help="Matching retained shift_head and shift_stage directories")
     ap.add_argument("--chip", default="cv84x6")
     ap.add_argument("--capacity", type=int, default=DEFAULT_WINDOWS[-1])
     ap.add_argument("--model_name", default="model.bmodel", help="Output combined .bmodel filename")
@@ -756,6 +970,11 @@ def main():
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.batch_base:
+        if not args.addressed_dir:
+            ap.error("--batch-base requires --addressed-dir")
+        return build_decode_batches(args.model_path, args.out_dir, args.batch_base,
+                                    args.addressed_dir, args.model_name, args.chip)
     windows = stage_windows(args.capacity)
     prefill_lens = tuple(int(x) for x in args.prefill_lens.split(",") if x.strip())
     if args.shift_head:

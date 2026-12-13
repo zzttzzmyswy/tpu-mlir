@@ -2447,3 +2447,325 @@ def build_shift_tail(ckpt: Path, out_dir: Path, windows=(64, 128, 512, 2304),
         p.unlink(missing_ok=True)
     return final_bm
 
+
+def render_shift_batch(src: str, batch: int) -> str:
+    """Lift a TPU_ADDRESSED single-token shift graph without rerunning quantization.
+
+    The original lane owns a disjoint neuron arena. IO tags index lane-major
+    buffers, including the in-place recurrent inputs. Weights stay at their
+    original offsets. Keep expert kernels, reductions and FA single-row.
+    """
+    if batch not in (2, 4) or 'module.addr_mode = "io_tag"' not in src or 'TPU_STATIC' not in src:
+        raise ValueError("expected an addressed static shift graph and B=2 or 4")
+    net = re.search(r'module @(qwen4_shift_(?:head|stage_\d+|tail)) ', src)[1]
+    src = src.replace('@' + net, '@qwen4_cb_' + net[6:] + f'_b{batch}')
+    base = int(re.search(r'module.neuron_addr = (\d+)', src)[1])
+    stride = int(re.search(r'module.neuron_size = (\d+)', src)[1])
+    scratch = base + stride * batch
+    src = re.sub(r'module.neuron_size = \d+', f'module.neuron_size = {stride*batch + 2*65536}', src)
+    prefix, rest = src.split('    func.func @subfunc_0(', 1)
+    sig, rest = rest.split('\n', 1)
+    body, end = rest.split('      return ', 1)
+    ret, suffix = end.split('\n', 1)
+    arg_sig, ret_sig = sig.split(') -> ', 1)
+    tensor = r'tensor<([0-9x]+)xbf16, (\d+) : i64>'
+    inputs = re.findall(tensor, arg_sig)
+    outputs = re.findall(tensor, ret_sig)
+    sizes = {int(a) >> 40: 2 * math.prod(map(int, shape.split('x'))) for shape, a in inputs + outputs}
+    if len(sizes) != len(inputs) + len(outputs) or min(sizes) < 4 or max(sizes) > 29:
+        raise ValueError("unexpected IO tag layout")
+
+    def widen(m):
+        return f'tensor<{batch*int(m[1])}x'
+
+    def lane_addr(m, i):
+        addr = int(m[1])
+        tag = addr >> 40
+        return str(addr + offsets.get((tag, i), i * (stride if tag == 2 else sizes.get(tag, 0))))
+
+    def lane(s, i):
+        s = re.sub(r'\b(\d{13,})(?= : i64>)', lambda m: lane_addr(m, i), s)
+        s = re.sub(r'#loc(\d+)', rf'#lane{i}_\1', s)
+        return re.sub(r'%(\w+)', lambda m: f'%l{i}_{m[1]}' if m[1] not in shared else m[0], s)
+
+    def view(name, x, a, b, label):
+        # Reshape is a zero-command view in the addressed backend.
+        return f'      {name} = "tpu.Reshape"({x}) {{flatten_start_dim = -1 : i64}} : ({a}) -> {b} loc("{label}")'
+
+    def ty(shape, addr):
+        return f'tensor<{shape}xbf16, {addr} : i64>'
+
+    def packed(s):
+        return re.sub(r'tensor<(\d+)x', widen, s)
+
+    head = prefix.split('    func.func @main(', 1)[0]
+    inames = json.loads(re.search(r'module.inputs = (\[.*?\])', head)[1])
+    names = json.loads(re.search(r'module.outputs = (\[.*?\])', head)[1])
+    keep = list(range(len(inputs)))
+    if 'hk' in inames:
+        # FA reduction order depends on mk, even for masked padding. Run
+        # each slot's original window in a separate weight-free graph.
+        if inames[3:6] != ['hk', 'hv', 'mask']:
+            raise ValueError("unexpected attention inputs")
+        keep.remove(4)
+        keep.remove(5)
+        inames[3] = 'fa_out'
+        inputs[3] = ('1x1x4096', inputs[3][1])
+        sizes[int(inputs[3][1]) >> 40] = 8192
+
+        def fa_copy(m):
+            return (
+                f'      %{m[1]} = "tpu.MulConst"(%arg3) {{const_val = 1.0 : f64, do_relu = false, '
+                f'is_scalar = false, multiplier = 1 : si32, relu_limit = -1.0 : f64, rshift = 0 : si32}}'
+                f' : ({ty(*inputs[3])}) -> {m[2]}'
+            )
+
+        body, count = re.subn(
+            r'      %(\d+) = "tpu.FAttention".*? -> (tensor<.*? : i64> loc\(.*?\))', fa_copy, body
+        )
+        if count != 1:
+            raise ValueError("expected a single FA")
+    # KV and mixed rows are bound directly to per-slot write positions.
+    split = {3, 4, len(outputs) - 1} if len(outputs) > 1 else set()
+    used = {int(inputs[j][1]) >> 40 for j in keep} | {int(a) >> 40 for _, a in outputs}
+    free = iter(sorted(set(range(4, 30)) - used))
+    offsets = {}
+    for j in sorted(split):
+        tag = int(outputs[j][1]) >> 40
+        for i in range(1, batch):
+            offsets[tag, i] = (next(free) - tag) << 40
+    input_types = [packed(ty(*inputs[j])) for j in keep]
+    output_types, onames = [], []
+    for j, name in enumerate(names):
+        typ = ty(*outputs[j])
+        if j in split:
+            for i in range(batch):
+                output_types.append(lane(typ, i))
+                onames.append(f'row{i}.{name}')
+        else:
+            output_types.append(packed(typ))
+            onames.append(name)
+    head = re.sub(
+        r'module.inputs = \[.*?\]', 'module.inputs = ' + json.dumps([inames[j] for j in keep]), head
+    )
+    head = re.sub(r'module.outputs = \[.*?\]', 'module.outputs = ' + json.dumps(onames), head)
+
+    def results(types):
+        return types[0] if len(types) == 1 else '(' + ', '.join(types) + ')'
+
+    rt = results(output_types)
+    main_types = [t.split(',')[0].replace('bf16', 'f32>') for t in input_types]
+    main_args = ', '.join(f'%arg{j}: {t} loc(unknown)' for j, t in zip(keep, main_types))
+    sub_args = ', '.join(f'%arg{j}: {t} loc("{inames[j]}")' for j, t in zip(keep, input_types))
+    out = [head + f'    func.func @main({main_args}) -> {rt} {{']
+    for j, t, a in zip(keep, main_types, input_types):
+        out.append(
+            f'      %i{j} = "top.Input"(%arg{j}) {{do_preprocess = false}} : ({t}) -> {a} loc("{inames[j]}")'
+        )
+    args = ', '.join(f'%i{j}' for j in keep)
+    cnt = len(output_types)
+    result = '%r' if cnt == 1 else f'%r:{cnt}'
+    vals = '%r' if cnt == 1 else ', '.join(f'%r#{i}' for i in range(cnt))
+    out.append(f'      {result} = call @subfunc_0({args}) : ({", ".join(input_types)}) -> {rt} loc(#loc)')
+    out.append(f'      return {vals} : {", ".join(output_types)} loc(#loc)\n    }} loc(#loc)')
+    out.append(f'    func.func @subfunc_0({sub_args}) -> {rt} attributes ' + sig.split(' attributes ')[1])
+    shared = set()
+    for j in keep:
+        shape, addr = inputs[j]
+        typ = ty(shape, addr)
+        for i in range(batch):
+            out.append(view(f'%l{i}_arg{j}', f'%arg{j}', packed(typ), lane(typ, i), f'in{j}_{i}'))
+    for op in re.split(r'\n(?=      %)', body.rstrip()):
+        dst = re.match(r'      %(\w+)', op)[1]
+        if '"top.Weight"' in op or '"top.None"' in op:
+            shared.add(dst)
+            out.append(op)
+            continue
+        mm = re.match(r'      %\d+ = "tpu.(?:A16MatMul|MatMul)"\((%\w+),', op)
+        if not mm:
+            out.extend(lane(op, i) for i in range(batch))
+            continue
+        a, z = re.findall(tensor, op)[0], re.findall(tensor, op)[-1]
+        k, n = int(a[0].split('x')[-1]), int(z[0].split('x')[-1])
+        if a[0] != f'1x1x{k}' or z[0] != f'1x1x{n}' or max(k, n) > 8192:
+            raise ValueError(f"unsupported projection {dst}")
+        x, y = ty(f'1x{batch}x{k}', scratch), ty(f'1x{batch}x{n}', scratch + 65536)
+        args = ', '.join(lane(mm[1], i) for i in range(batch))
+        types = ', '.join(lane(ty(*a), i) for i in range(batch))
+        out.append(
+            f'      %x{dst} = "tpu.Concat"({args}) {{axis = 1 : si32, do_relu = false, only_merge = false, relu_limit = -1.0 : f64}} : ({types}) -> {x} loc("pack{dst}")'
+        )
+        out.append(
+            op.replace(f'%{dst} =', f'%y{dst} =')
+            .replace('(' + mm[1] + ',', f'(%x{dst},')
+            .replace(ty(*a), x, 1)
+            .replace('-> ' + ty(*z), '-> ' + y)
+        )
+        for i in range(batch):
+            out.append(
+                f'      %l{i}_{dst} = "tpu.Slice"(%y{dst}, %0, %0, %0, %0) {{axes = [], ends = [1, {i+1}, {n}], hasparamConvert_axes = [], offset = [0, {i}, 0], steps = [1, 1, 1]}} : ({y}, none, none, none, none) -> {lane(ty(*z),i)} loc("row{dst}_{i}")'
+            )
+    vals, types = ret.split(' : ', 1)
+    returned = []
+    for j, (v, (shape, addr)) in enumerate(zip(vals.split(', '), outputs)):
+        typ = ty(shape, addr)
+        if j in split:
+            for i in range(batch):
+                arg = f'%out{j}_{i}'
+                out.append(view(arg, lane(v, i), lane(typ, i), lane(typ, i), f'row{i}.{names[j]}'))
+                returned.append(arg)
+            continue
+        returned.append(f'%out{j}')
+        args = ', '.join(lane(v, i) for i in range(batch))
+        ts = ', '.join(lane(typ, i) for i in range(batch))
+        out.append(
+            f'      %out{j} = "tpu.Concat"({args}) {{axis = 0 : si32, do_relu = false, only_merge = true, relu_limit = -1.0 : f64}} : ({ts}) -> {packed(typ)} loc("{names[j]}")'
+        )
+    out.append('      return ' + ', '.join(returned) + ' : ' + ', '.join(output_types) + ' loc(#loc)')
+    defs = '\n'.join(re.findall(r'^#loc\d+ = .*', src, re.M))
+    for i in range(batch):
+        suffix += '\n' + re.sub(r'#loc(\d+)', rf'#lane{i}_\1', defs.replace('loc("', f'loc("lane{i}.')) + '\n'
+    return '\n'.join(out) + '\n' + suffix
+
+
+def render_decode_fa(win: int, chip: str) -> str:
+    """Single-query FA with exactly the reduction tiling of the B=1 graph."""
+    if win not in (64, 128, 512, 2304):
+        raise ValueError(f"unsupported decode window {win}")
+    name = f"qwen4_cb_fa_{win}"
+    shapes = ["1x1x16x256", f"1x{win}x2x256", f"1x{win}x2x256", f"1x1x1x{win}"]
+    inputs = [f"tensor<{shape}xbf16>" for shape in shapes]
+    args = ", ".join(f"%arg{i}: {t}" for i, t in enumerate(inputs))
+    output = "tensor<1x1x4096xbf16>"
+    lines = [
+        "#loc = loc(unknown)",
+        f'module @{name} attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
+        f'module.asymmetric = false, module.chip = "{chip}", module.cores = 4 : i64, '
+        'module.devices = 1 : i64, module.high_precision = false, module.inputs = ["q","k","v","mask"], '
+        'module.mode = "W4BF16", module.outputs = ["y_all"], module.platform = "LLM", '
+        'module.q_group_size = 128 : i64, module.q_symmetric = true, module.state = "TPU_REORDERED", '
+        'module.weight_file = ""} {',
+        f'  func.func @main({args}) -> {output} {{',
+        '    %none = "top.None"() : () -> none',
+    ]
+    for i, arg in enumerate(("q", "k", "v", "mask")):
+        lines.append(f'    %{arg} = "top.Input"(%arg{i}) : ({inputs[i]}) -> {inputs[i]} loc("{arg}")')
+    lines += [
+        '    %y = "tpu.FAttention"(%q, %k, %v, %mask, %none) {batch = 1 : i64, dim = 256 : i64, '
+        f'keep_dims = false, kv_head = 2 : i64, mask_size = 0 : si32, mk = {win} : i64, mq = 1 : i64, '
+        f'multicore = true, q_head = 16 : i64, scale = 6.250000e-02 : f64}} : ({", ".join(inputs)}, '
+        f'none) -> {output} loc("y_all")',
+        f'    return %y : {output}',
+        '  }',
+        '}',
+        '',
+    ]
+    return "\n".join(lines)
+
+
+def decode_coefficients(model: Path):
+    """Read only the BModel FlatBuffer header, never materialize a full volume."""
+    import struct
+    from flatbuffers.table import Table
+
+    with model.open("rb") as fd:
+        _, header_size, size = struct.unpack("<III", fd.read(12))
+        fd.seek(header_size)
+        buf = fd.read(size)
+    root = Table(buf, struct.unpack_from("<I", buf)[0])
+
+    def children(t, field):
+        offset = t.Offset(4 + 2 * field)
+        if offset:
+            for i in range(t.VectorLen(offset)):
+                yield Table(buf, t.Indirect(t.Vector(offset) + 4 * i))
+
+    result = {}
+    for net in children(root, 4):
+        name = net.String(net.Pos + net.Offset(4)).decode()
+        if not name.startswith(("qwen4_shift_", "qwen4_cb_", "qwen4_lm_head")):
+            continue
+        for param in children(net, 3):
+            if not param.Offset(12):
+                continue
+            coeff = Table(buf, param.Indirect(param.Pos + param.Offset(12)))
+            addr = struct.unpack_from("<Q", buf, coeff.Pos + coeff.Offset(4))[0]
+            pos, length = struct.unpack_from("<QQ", buf, coeff.Pos + coeff.Offset(8))
+            key = (addr, header_size + size + pos, length)
+            if result.setdefault(name, key) != key:
+                raise ValueError(f"multiple coefficient regions for {name}")
+    return result
+
+
+def build_batch_stage(base: Path, region, final_mlir: Path, out: Path):
+    """Generate two directly combinable graphs from one retained *final.mlir."""
+    src = final_mlir.read_text()
+    addr, start, size = region
+    ca, cs, npz_name, _, weights, _ = parse_final_mlir_weights(src)
+    if (addr, size) != (ca, cs) or not weights:
+        raise ValueError(f"mismatched single-token graph {final_mlir}")
+    out.mkdir(parents=True, exist_ok=True)
+    arrays = {}
+    with base.open("rb") as fd:
+        for name, (typ, address) in weights.items():
+            shape, dt = typ.rsplit("x", 1)
+            dims = tuple(map(int, shape.split("x")))
+            dtype = np.dtype({"bf16": np.uint16, "ui8": np.uint8}[dt])
+            if address < addr or address + math.prod(dims) * dtype.itemsize > addr + size:
+                raise ValueError(f"invalid coefficient range for {name}")
+            fd.seek(start + address - addr)
+            arrays[name] = np.fromfile(fd, dtype=dtype, count=math.prod(dims)).reshape(dims)
+    weight = out / "batch_weights.npz"
+    np.savez(weight, **arrays)
+    del arrays
+    paths = []
+    try:
+        for b in (2, 4):
+            text = render_shift_batch(src, b).replace(npz_name, str(weight.resolve()))
+            name = re.search(r"module @(\w+)", text)[1]
+            sub = out / name
+            sub.mkdir(exist_ok=True)
+            mlir = sub / "decode.mlir"
+            mlir.write_text(text)
+            path = sub / f"{name}.bmodel"
+            try:
+                subprocess.run(
+                    [
+                        "tpuc-opt",
+                        mlir.name,
+                        "--mlir-disable-threading",
+                        f"--codegen=model_file={path.name} embed_debug_info=False model_version=latest "
+                        "bmodel_only=False gdma_check=False rvti=False",
+                        "-o",
+                        "/dev/null",
+                    ],
+                    cwd=sub,
+                    check=True,
+                )
+            finally:
+                mlir.unlink(missing_ok=True)
+                for extra in sub.glob(f"{name}_*_weight.npz"):
+                    extra.unlink()
+            a, off, length = decode_coefficients(path)[name]
+            if (a, length) != (addr, size):
+                raise ValueError(f"coefficient layout changed for {name}")
+            with base.open("rb") as old, path.open("rb") as new:
+                old.seek(start)
+                new.seek(off)
+                for i in range(0, length, 4 << 20):
+                    n = min(4 << 20, length - i)
+                    if old.read(n) != new.read(n):
+                        raise ValueError(f"coefficient bytes changed for {name}")
+                # Reflink identical extents where supported to limit scratch use.
+            import fcntl
+            import struct
+
+            try:
+                with base.open("rb") as old, path.open("r+b") as new:
+                    fcntl.ioctl(new, 0x4020940D, struct.pack("qQQQ", old.fileno(), start, length, off))
+            except OSError:
+                pass
+            paths.append(path)
+    finally:
+        weight.unlink(missing_ok=True)
+    return paths
