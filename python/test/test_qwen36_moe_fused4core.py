@@ -327,6 +327,32 @@ class TestShiftStageCoeffOrderAndManifest(unittest.TestCase):
             '%k = "tpu.RMSNorm"() {ginfo = #tpu.lg}',
         ]))
 
+    def test_batch_relinks_relocated_empty_coefficients(self):
+        import struct
+        from unittest.mock import Mock, patch
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "combined.bmodel"
+            path.write_bytes(bytes(96))
+            data = bytearray(32)
+            net = Mock()
+            net.ParameterLength.return_value = 2
+            params = [Mock(), Mock()]
+            net.Parameter.side_effect = params.__getitem__
+            for i, param in enumerate(params):
+                coeff = param.CoeffMem.return_value
+                coeff.CheckCodeAsNumpy.return_value = np.arange(32, dtype=np.uint8)
+                block = coeff.BinaryCoeff.return_value
+                block.Start.return_value = 4096 + i * 8192
+                block.Size.return_value = 8192 if not i else 0
+                block._tab.Pos = i * 16
+            with patch.object(q36, "_cb_header", return_value=(None, data, [net])):
+                q36._cb_references(path, restore=True)
+                self.assertEqual(struct.unpack_from("<QQ", path.read_bytes(), 80), (4096, 8192))
+                block.Size.return_value = 1
+                with self.assertRaisesRegex(ValueError, "mismatch"):
+                    q36._cb_references(path, restore=True)
+
     def test_batch_rejects_incompatible_base(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)

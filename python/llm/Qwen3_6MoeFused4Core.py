@@ -1699,7 +1699,8 @@ def _cb_references(path, *, restore):
                 if not pos[1]:
                     raise ValueError(f"No owner before alias in {path}")
                 blocks[key] = pos
-            elif restore and pos == (0, 0):
+            elif restore and not pos[1]:
+                # model_tool relocates the start of empty entries as well.
                 struct.pack_into("<QQ", data, block._tab.Pos, *blocks[key])
             elif pos != blocks[key]:
                 raise ValueError(f"Coefficient reference mismatch in {path}")
