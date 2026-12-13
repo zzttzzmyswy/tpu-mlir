@@ -389,5 +389,51 @@ class MiniCPMV4_7Fused4CoreTest(unittest.TestCase):
             self.assertEqual(manifest["padded_vocab_size"], 248320)
 
 
+class DecodeBatchTest(unittest.TestCase):
+    def test_batch_owners(self):
+        owners = mc47.batch_owners()
+        self.assertEqual(len(owners), 102)
+        self.assertEqual(owners["minicpmv47_cb_L0_b2"], "minicpmv47_shift_head")
+        self.assertEqual(owners["minicpmv47_cb_L3_pre_b4"], "minicpmv47_shift_head")
+        self.assertEqual(owners["minicpmv47_cb_L3_b4"], "minicpmv47_shift_stage_0")
+        self.assertEqual(owners["minicpmv47_cb_L39_b2"], "minicpmv47_shift_tail")
+        self.assertEqual(owners["minicpmv47_cb_lm_b4"], "minicpmv47_lm_head")
+
+    def test_attention_batch_contract(self):
+        cfg = _make_mini_config()
+        for b in (2, 4):
+            pre = mc47.batch_layer_mlir(cfg, 3, b, pre=True)
+            for lane in range(b):
+                self.assertIn(f'loc("k_{lane}")', pre)
+                self.assertIn(f'loc("v_{lane}")', pre)
+                self.assertIn(f'loc("L03.lane{lane}.q_norm")', pre)
+                self.assertIn(f'loc("L03.lane{lane}.k_norm")', pre)
+            self.assertEqual(pre.count('loc("L03.q_proj")'), 1)
+            post = mc47.batch_layer_mlir(cfg, 3, b)
+            self.assertIn('loc("g_bf16")', post)
+            self.assertEqual(post.count('"top.Mlp"'), b)
+            self.assertEqual(post.count('loc("L03.router")'), 1)
+        for lid, batch, pre in [(0, 2, True), (0, 3, False), (40, 4, False)]:
+            with self.assertRaises(ValueError):
+                mc47.batch_layer_mlir(cfg, lid, batch, pre)
+
+    def test_decode_schedule_rejects_global_norm_and_merged_mlp(self):
+        with self.assertRaisesRegex(ValueError, "local Q/K"):
+            mc47._check_decode_schedule("minicpmv47_cb_L3_pre_b2", '"tpu.RMSNorm"()' * 4)
+        with self.assertRaisesRegex(ValueError, "Mlp per lane"):
+            mc47._check_decode_schedule("minicpmv47_cb_L0_b2", '"tpu.Mlp"()')
+
+    def test_gdn_isolation(self):
+        cfg = _make_mini_config()
+        for b in [2, 4]:
+            graph = mc47.batch_layer_mlir(cfg, 0, b)
+            self.assertEqual(graph.count('"top.RecurrentGatedDeltaRule"'), b)
+            for lane in range(b):
+                self.assertIn(f'loc("rec_{lane}")', graph)
+                self.assertIn(f'loc("conv_{lane}")', graph)
+            self.assertEqual(graph.count('loc("L00.in_proj_qkv")'), 1)
+            self.assertEqual(graph.count('"top.Mlp"'), b)
+
+
 if __name__ == "__main__":
     unittest.main()
