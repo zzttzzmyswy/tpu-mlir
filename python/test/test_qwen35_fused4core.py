@@ -391,6 +391,22 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
             self.assertTrue((out_dir / "config/config.json").is_file())
             self.assertTrue((out_dir / "config/tokenizer.json").is_file())
 
+    def test_batch_remap_preserves_core_split_offsets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base, cb, out = (Path(tmp) / name for name in ("base.mlir", "qwen35_cb_1.mlir", "out.mlir"))
+            shared = ('module.coeff_addr = 1000 : i64, module.coeff_size = 100000 : i64, '
+                      'module.weight_file = "ref.npz"\nfunc.func @subfunc_0() {\n'
+                      '  %1 = "top.Weight"() : () -> tensor<1x1x8192xbf16, 1000 : i64> loc(#loc1)\n'
+                      '#loc1 = loc("L00.conv1d_k1.weight_bf16")\n')
+            base.write_text(shared)
+            cb.write_text(shared + (
+                '  %2 = "top.Weight"() : () -> tensor<1x1x8192xbf16, 21000 : i64> loc(#loc2)\n'
+                '#loc2 = loc("L00.row1.cm1L00.conv1d_k1.weight_bf16")\n'
+                '  %3 = "tpu.CoreSplit"(%2) : () -> tensor<1x1x2048xbf16, 25096 : i64> loc(#loc3)\n'))
+            remap_final_mlir_to_stage(cb, base, "ref.npz", out)
+            self.assertIn('CoreSplit"(%1)', out.read_text())
+            self.assertIn('2048xbf16, 5096 : i64>', out.read_text())
+
     def test_remap_final_mlir_to_stage_preserves_coeff_layout(self):
         stage_mlir = (
             'module @"stage" attributes {module.coeff_addr = 4294967296 : i64, '
@@ -442,6 +458,21 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
                 ckpt.mkdir()
                 out.mkdir()
                 _make_synthetic_ckpt(root / "ckpt", num_layers=8, tied=tied, quantized=True, with_vit=True)
+
+                from llm.Qwen3_5Fused4Core import build_batch_stage
+                for batch in (2, 4):
+                    for stage in range(3):
+                        graph = build_batch_stage(ckpt, out, stage, batch, only_mlir=True).read_text()
+                        self.assertEqual(graph.count("top.RecurrentGatedDeltaRule"),
+                                         3 * batch if stage < 2 else 0)
+                        self.assertEqual(graph.count("L00.in_proj_qkvz\""), int(stage == 0))
+                        for row in range(batch):
+                            if stage < 2:
+                                self.assertIn(f"conv_{row}", graph)
+                                self.assertIn(f"rec_{row}_2", graph)
+                    lm = build_lm_head(ckpt, out, only_mlir=True, batch=batch).read_text()
+                    self.assertIn(f"tensor<1x{batch}x256xf32>", lm)
+                    self.assertIn(f"tensor<{batch}x4xf32>", lm)
 
                 head_mlirs = build_shift_head(ckpt, out, prefill_lens=(4,), only_mlir=True)
                 self.assertEqual(len(head_mlirs), 8)  # 1 dec + 7 prefill
