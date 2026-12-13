@@ -316,6 +316,81 @@ class TestEvenOddSplitKFA(unittest.TestCase):
 
 
 class TestShiftStageCoeffOrderAndManifest(unittest.TestCase):
+    def test_batch_qk_norm_uses_local_kernel(self):
+        # Both query and key must use the same local reduction as shift_head.
+        for lowered in ('%q = "tpu.RMSNorm"() {}', '%q = "tpu.RMSNorm"() {ginfo = #tpu.lg}'):
+            with self.assertRaisesRegex(ValueError, "Q/K"):
+                q36._check_batch_qk_norm(lowered)
+        q36._check_batch_qk_norm('\n'.join([
+            '%x = "tpu.RMSNorm"() {}',
+            '%q = "tpu.RMSNorm"() {ginfo = #tpu.lg}',
+            '%k = "tpu.RMSNorm"() {ginfo = #tpu.lg}',
+        ]))
+
+    def test_batch_relinks_relocated_empty_coefficients(self):
+        import struct
+        from unittest.mock import Mock, patch
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "combined.bmodel"
+            path.write_bytes(bytes(96))
+            data = bytearray(32)
+            net = Mock()
+            net.ParameterLength.return_value = 2
+            params = [Mock(), Mock()]
+            net.Parameter.side_effect = params.__getitem__
+            for i, param in enumerate(params):
+                coeff = param.CoeffMem.return_value
+                coeff.CheckCodeAsNumpy.return_value = np.arange(32, dtype=np.uint8)
+                block = coeff.BinaryCoeff.return_value
+                block.Start.return_value = 4096 + i * 8192
+                block.Size.return_value = 8192 if not i else 0
+                block._tab.Pos = i * 16
+            with patch.object(q36, "_cb_header", return_value=(None, data, [net])):
+                q36._cb_references(path, restore=True)
+                self.assertEqual(struct.unpack_from("<QQ", path.read_bytes(), 80), (4096, 8192))
+                block.Size.return_value = 1
+                with self.assertRaisesRegex(ValueError, "mismatch"):
+                    q36._cb_references(path, restore=True)
+
+    def test_batch_rejects_incompatible_base(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "config.json").write_text(json.dumps({"layer_types": ["linear_attention"] * 40}))
+            for field, value in (("network_count", 204), ("lm_head_quantize", "w8bf16"),
+                                 ("windows", [64, 256]), ("capacity", 32768)):
+                manifest = dict(network_count=101, windows=list(q36.DEFAULT_WINDOWS),
+                                lm_head_quantize="w4bf16", capacity=131072, has_vit=True)
+                manifest[field] = value
+                (base / "model-manifest.json").write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, "101"):
+                    q36.extend_decode(base, base, base, "qwen36_lm_head", "invalid.bmodel")
+
+    def test_batch_weight_digest_includes_page_padding(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "test.npz"
+            np.savez(path, x=np.array([1, 2, 3], dtype=np.uint8))
+            expected = hashlib.sha256(bytes([1, 2, 3]) + bytes(4093)).digest()
+            self.assertEqual(q36._weight_signatures(path), {"x": (expected, 3)})
+
+    def test_batch_lanes(self):
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "ckpt"
+            _make_synthetic_qwen36_ckpt(ckpt, num_layers=8, num_experts=8, hidden=256, inter=128, vocab=256)
+            for batch in (2, 4):
+                for kind in ("gdn", "pre", "post", "fa"):
+                    text = q36._batch_mlir(ckpt, Path(td), kind, batch, 64)
+                    self.assertEqual(text.count('"top.Mlp"'), batch if kind in ("gdn", "post") else 0)
+                    if kind == "gdn":
+                        self.assertEqual(text.count('"top.RecurrentGatedDeltaRule"'), batch)
+                    if kind == "fa":
+                        self.assertIn("top.FAttentionLse", text)
+                lm = q36.build_lm_head(ckpt, Path(td), "W4BF16", only_mlir=True, batch=batch)
+                self.assertIn(f"qwen36_lm_head_b{batch}", lm.read_text())
+            with self.assertRaises(ValueError):
+                q36._batch_mlir(ckpt, Path(td), "gdn", 3, 64)
+
     def test_verify_shift_stage_expert_coeff_order(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)

@@ -33,6 +33,9 @@ Architecture highlights (zero double-quantization, 4/4 cores balanced, host_mem=
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
+import hashlib
+import struct
 import sys
 import concurrent.futures
 import inspect
@@ -55,6 +58,7 @@ from llm.Qwen3_5Fused4Core import (
     EMBED_W8_HEADER_BYTES,
     EMBED_W8_MAGIC,
     SafetensorsReader,
+    _emit_gdn_row,
     _rotary_dim,
     _text_cfg,
     _vision_rotary_cos_sin,
@@ -77,6 +81,7 @@ from llm.Qwen4BatchedPrefill import (
     _render_pf_expert_mlp_packed_mlir,
     emit_iter_topk_L,
     emit_rope_explicit_L,
+    parse_final_mlir_weights,
     remap_final_mlir_to_stage,
     verify_shift_stage_expert_coeff_order,
 )
@@ -444,9 +449,13 @@ def emit_shared_router_L(m, p: str, mm_op, hidden: int, si: int, ne: int, top_k:
 
 def emit_fused_moe_unsplit(m, p: str, mm_op, hidden: int, si: int, mi: int, ne: int,
                            top_k: int, lanes: int, meta: dict):
+    shared_out, tk_idxs, s_norm = emit_shared_router_L(m, p, mm_op, hidden, si, ne, top_k, meta, 1)
+    return _expert_row(m, p, p, mm_op, tk_idxs, s_norm, shared_out, hidden, mi, ne, top_k, lanes)
+
+
+def _expert_row(m, p, tag, mm_op, tk_idxs, s_norm, shared_out, hidden, mi, ne, top_k, lanes):
     _, loc, StringAttr, top, _, _ = _mlir_env()
     T, ip = m.get_tensor_type, m.insert_point
-    shared_out, tk_idxs, s_norm = emit_shared_router_L(m, p, mm_op, hidden, si, ne, top_k, meta, 1)
     b = f"{p}exp_s0"
     eout = top.MlpOp(
         T([1, top_k, hidden]), mm_op,
@@ -462,19 +471,19 @@ def emit_fused_moe_unsplit(m, p: str, mm_op, hidden: int, si: int, mi: int, ne: 
         zp_down=m.create_weight_op(f"{b}_down.qzeros", [ne, mi // 256, hidden], "UINT8"),
         right_transpose_gate=True, right_transpose_up=True, right_transpose_down=False,
         is_expert=True, quantized=True, q_group_size=128, weight_bits=4,
-        num_expert=ne, num_expert_per_tok=top_k, loc=loc(f"{b}_mlp"), ip=ip,
+        num_expert=ne, num_expert_per_tok=top_k, loc=loc(f"{tag}exp_s0_mlp"), ip=ip,
     ).output
-    s_col = top.ReshapeOp(T([1, top_k, 1]), s_norm, shape=[1, top_k, 1], loc=loc(f"{p}rs3_c"), ip=ip).output
-    wexp = top.MulOp(T([1, top_k, hidden]), [eout, s_col], loc=loc(f"{p}wexp"), ip=ip).output
+    s_col = top.ReshapeOp(T([1, top_k, 1]), s_norm, shape=[1, top_k, 1], loc=loc(f"{tag}rs3_c"), ip=ip).output
+    wexp = top.MulOp(T([1, top_k, hidden]), [eout, s_col], loc=loc(f"{tag}wexp"), ip=ip).output
     part = top.ReshapeOp(
         T([1, 1, hidden]),
         top.ReduceOp(
             T([1, hidden]), wexp, axes=[1], keepdims=False,
-            mode=StringAttr.get("ReduceSum"), loc=loc(f"{p}ereduce"), ip=ip,
+            mode=StringAttr.get("ReduceSum"), loc=loc(f"{tag}ereduce"), ip=ip,
         ).output,
-        shape=[1, 1, hidden], loc=loc(f"{p}eout"), ip=ip,
+        shape=[1, 1, hidden], loc=loc(f"{tag}eout"), ip=ip,
     ).output
-    return top.AddOp(T([1, 1, hidden]), [shared_out, part], loc=loc(f"{p}moe_out"), ip=ip).output
+    return top.AddOp(T([1, 1, hidden]), [shared_out, part], loc=loc(f"{tag}moe_out"), ip=ip).output
 
 
 def emit_lin_layer_decode(m, lid: int, in0, in_conv, in_rec, meta: dict, cfg: dict, lanes: int):
@@ -596,7 +605,7 @@ def emit_lin_pre_L(m, lid: int, in0, in_conv, meta: dict, cfg: dict, L: int):
     return q, k_t, v, g, beta, z_act, conv_out
 
 
-def emit_lin_mid_L(m, lid: int, res_in, core_in, z_act, meta: dict, cfg: dict, L: int):
+def emit_lin_mid_L(m, lid: int, res_in, core_in, z_act, meta: dict, cfg: dict, L: int, *, decode=False):
     """Prefill GDN post-chunk pre-MoE subgraph (100% static)."""
     _, loc, _, top, _, _ = _mlir_env()
     tc = _text_cfg(cfg)
@@ -622,6 +631,8 @@ def emit_lin_mid_L(m, lid: int, res_in, core_in, z_act, meta: dict, cfg: dict, L
         eps=eps, loc=loc(f"{p}post_attn_ln"), ip=ip,
     ).output
     shared_out, tk_idxs, s_norm = emit_shared_router_L(m, p, mm, hidden, si, ne, top_k, meta, L)
+    if decode:
+        return _batch_moe(m, p, res, mm, shared_out, tk_idxs, s_norm, tc, L)
     res_shared = top.AddOp(T([1, L, hidden]), [res, shared_out], loc=loc(f"{p}mlp_add"), ip=ip).output
     return res_shared, mm, tk_idxs, s_norm
 
@@ -705,7 +716,7 @@ def emit_attn_post_decode(m, lid: int, res_in, fa_out, gate_raw, meta: dict, cfg
     return top.AddOp(T([1, 1, hidden]), [res, moe], loc=loc(f"{p}mlp_add"), ip=ip).output
 
 
-def emit_attn_mid_L(m, lid: int, res_in, fa_out, gate_raw, meta: dict, cfg: dict, L: int):
+def emit_attn_mid_L(m, lid: int, res_in, fa_out, gate_raw, meta: dict, cfg: dict, L: int, *, decode=False):
     _, loc, _, top, _, _ = _mlir_env()
     tc = _text_cfg(cfg)
     hidden, eps = int(tc["hidden_size"]), float(tc["rms_norm_eps"])
@@ -722,6 +733,8 @@ def emit_attn_mid_L(m, lid: int, res_in, fa_out, gate_raw, meta: dict, cfg: dict
         eps=eps, loc=loc(f"{p}post_attn_ln"), ip=ip,
     ).output
     shared_out, tk_idxs, s_norm = emit_shared_router_L(m, p, mm, hidden, si, ne, top_k, meta, L)
+    if decode:
+        return _batch_moe(m, p, res, mm, shared_out, tk_idxs, s_norm, tc, L)
     res_shared = top.AddOp(T([1, L, hidden]), [res, shared_out], loc=loc(f"{p}mlp_add"), ip=ip).output
     return res_shared, mm, tk_idxs, s_norm
 
@@ -731,7 +744,7 @@ def emit_attn_mid_L(m, lid: int, res_in, fa_out, gate_raw, meta: dict, cfg: dict
 # ---------------------------------------------------------------------------
 
 def _run_tpuc_w4bf16(sub: Path, net_name: str, q_txt: Path, target: str,
-                     out_bm: Path | None = None, *, bmodel_only: bool = True) -> Path:
+                     out_bm: Path | None = None, *, bmodel_only: bool = True, lg_opt: int = 2) -> Path:
     """Run exact `model_deploy.py --quantize W4BF16` `tpuc-opt` passes without slow bmodel.json/extract post-processing."""
     tpu_mlir = sub / f"{net_name}_{target}_w4bf16_tpu.mlir"
     final_mlir = sub / f"{net_name}_{target}_w4bf16_final.mlir"
@@ -751,7 +764,7 @@ def _run_tpuc_w4bf16(sub: Path, net_name: str, q_txt: Path, target: str,
         "quant_output_bf16=False quant_input_int8=False quant_output_int8=False ",
         "--processor-tpu-optimize", "--dev-parallel", "--weight-reorder",
         "--subnet-divide=dynamic=False", "--op-reorder", "--topo-sort",
-        "--layer-group=opt=2 group_by_cores=auto compress_mode=none debugger=0 "
+        f"--layer-group=opt={lg_opt} group_by_cores=auto compress_mode=none debugger=0 "
         "disable_group_overlap=false lgcache=true config_filename= enable_lghash=False lghash_dir=",
         "--affine-opt", "--core-parallel", "--after-layergroup-weight-reorder", "--address-assign",
         "-o", str(final_mlir.name),
@@ -1314,14 +1327,501 @@ def build_shift_tail(ckpt: Path, out_dir: Path, windows=DEFAULT_WINDOWS,
 
 
 # ---------------------------------------------------------------------------
-# LM Head (W8BF16 or W4BF16, 4x62080 aligned, TPU ArgMax)
+# Cross-session static decode
 # ---------------------------------------------------------------------------
+
+def _batch_moe(m, p, res, mm, shared, ids, scores, tc, batch):
+    """Preserve B=1 BF16 order: residual + (shared + reduce(routed))."""
+    _, loc, _, top, _, _ = _mlir_env()
+    hidden, k = tc["hidden_size"], tc["num_experts_per_tok"]
+    rows = []
+    for i in range(batch):
+        tag = f"{p}row{i}."
+
+        def row(t, dim, name):
+            return _sl(m, top, loc, [1, 1, dim], t, [0, i, 0], [1, i + 1, dim], tag + name)
+
+        rows.append(_expert_row(m, p, tag, row(mm, hidden, "x"), row(ids, k, "ids"),
+                                row(scores, k, "scores"), row(shared, hidden, "shared"),
+                                hidden, tc["moe_intermediate_size"], tc["num_experts"], k, 16))
+    shape = m.get_tensor_type([1, batch, hidden])
+    moe = top.ConcatOp(shape, rows, axis=1, loc=loc(p + "moe"), ip=m.insert_point).output
+    out = top.AddOp(shape, [res, moe], loc=loc(p + "add"), ip=m.insert_point).output
+    return out, ids
+
+
+def _batch_gdn(m, x, conv, rec, meta, cfg):
+    tc = _text_cfg(cfg)
+    _, loc, _, top, _, _ = _mlir_env()
+    kh, vh = tc["linear_num_key_heads"], tc["linear_num_value_heads"]
+    hd, ck = tc["linear_key_head_dim"], tc["linear_conv_kernel_dim"]
+    cdim, vdim = (2 * kh + vh) * hd, vh * hd
+    p, batch = "L00.", len(conv)
+    T, ip = m.get_tensor_type, m.insert_point
+    h = tc["hidden_size"]
+    ln = top.RMSNormOp(T([1, batch, h]), x, m.create_weight_op(p + "input_ln.weight", [h]),
+                       eps=tc["rms_norm_eps"], loc=loc(p + "input_ln"), ip=ip).output
+    qkvz = emit_linear(m, p + "in_proj_qkvz", ln, [1, batch, cdim + vdim], meta)
+    ab = emit_linear(m, p + "in_proj_ab", ln, [1, batch, 2 * vh], meta, bias_name=p + "in_proj_ab.bias")
+    cores, histories = [], []
+    for i in range(batch):
+        tag = f"{p}row{i}."
+
+        def row(t, offset, dim, name):
+            return _sl(m, top, loc, [1, 1, dim], t, [0, i, offset],
+                       [1, i + 1, offset + dim], tag + name)
+
+        core, hist = _emit_gdn_row(m, p, tag, row(qkvz, 0, cdim, "qkv"), row(ab, 0, vh, "a"),
+                                   row(ab, vh, vh, "b"), conv[i], rec[i], ck, kh, vh, hd)
+        cores.append(core)
+        histories.append(hist)
+    core = top.ConcatOp(T([1, batch, vh, hd]), cores, axis=1, loc=loc(p + "cores"), ip=ip).output
+    z = _sl(m, top, loc, [1, batch, vdim], qkvz, [0, 0, cdim], [1, batch, cdim + vdim], p + "z")
+    z = top.SiLUOp(T([1, batch, vdim]), z, loc=loc(p + "zsilu"), ip=ip).output
+    out, ids = emit_lin_mid_L(m, 0, x, core, z, meta, cfg, batch, decode=True)
+    return [out, *histories, ids]
+
+
+def _batch_mlir(ckpt, sub, kind, batch, win=64):
+    """Compile one representative per layout. Split-K stays per slot/window."""
+    if batch not in (2, 4):
+        raise ValueError("expected 2 or 4 independent decode lanes")
+    _, loc, _, top, MI, Platform = _mlir_env()
+    cfg = json.loads((ckpt / "config.json").read_text())
+    tc = _text_cfg(cfg)
+    r = SafetensorsReader(ckpt)
+    h, k, hd = tc["hidden_size"], tc["num_key_value_heads"], tc["head_dim"]
+    q, rot = tc["num_attention_heads"], _rotary_dim(tc)
+    x, att, kv = [1, batch, h], [1, batch, q * hd], [1, 1, k, hd]
+    ids = [1, batch, tc["num_experts_per_tok"]]
+    wd, meta, lines = {}, {}, []
+    name = f"qwen36_cb_{kind}_00_b{batch}"
+    if kind == "gdn":
+        _add_lin_layer_weights(wd, meta, lines, r, 0, cfg, 16)
+        vh, kh, d = tc["linear_num_value_heads"], tc["linear_num_key_heads"], tc["linear_key_head_dim"]
+        c = [1, tc["linear_conv_kernel_dim"], (2 * kh + vh) * d]
+        ins = [x] + [c, [1, vh, d, d]] * batch
+        outs = [x] + [c] * batch + [ids]
+    elif kind == "pre":
+        _add_attn_pre_weights(wd, meta, lines, r, 3, cfg)
+        ins = [x, [1, batch, 1, rot], [1, batch, 1, rot]]
+        outs = [[1, batch, q, hd], att] + [kv, kv] * batch
+    elif kind == "post":
+        _add_attn_post_weights(wd, meta, lines, r, 3, cfg, 16)
+        ins, outs = [x, att, att], [x, ids]
+    elif kind == "fa":
+        name = "qwen36_cb_fa"
+        ins = [[1, 1, q, hd], [1, win, k, hd], [1, win, k, hd], [1, 1, 1, win // 2], kv, kv, [1, 1, 1]]
+        outs = [[1, 1, q * hd]]
+        lines = [f"L03.{op} F32\n" for op in ("cur_qk_mul", "cur_qk_sum", "cur_qk_sc",
+                                               "cur_lse", "lse_cat", "lse_sm")]
+    else:
+        raise ValueError(kind)
+    np.savez(sub / "w.npz", **wd)
+    (sub / "q.txt").write_text("".join(lines))
+    with MI(ins, outs, name, Platform.LLM_QUANTIZED, ["F32"] * len(ins), weight_file="w.npz") as m:
+        args = [m.create_input_op(loc(f"in{i}"), i) for i in range(len(ins))]
+        if kind == "gdn":
+            ret = _batch_gdn(m, args[0], args[1::2], args[2::2], meta, cfg)
+        elif kind == "pre":
+            query, key, val, gate = emit_attn_pre_L(m, 3, *args, meta, cfg, batch)
+            ret = [query, gate]
+            for i in range(batch):
+                for t, suffix in ((key, "k"), (val, "v")):
+                    ret.append(_sl(m, top, loc, kv, t, [0, i, 0, 0], [1, i + 1, k, hd], f"{suffix}{i}"))
+        elif kind == "post":
+            args[2] = top.MulConstOp(m.get_tensor_type(att), args[2], const_val=1.0,
+                                     loc=loc("gate_bf16"), ip=m.insert_point).output
+            ret = list(emit_attn_mid_L(m, 3, *args, meta, cfg, batch, decode=True))
+        else:
+            for i in (0, 4, 5, 6):
+                args[i] = top.MulConstOp(m.get_tensor_type(ins[i]), args[i], const_val=1.0,
+                                          loc=loc(f"bf16_{i}"), ip=m.insert_point).output
+            ret = [emit_evenodd_splitk_fa(m, "L03.", *args, win, q, k, hd)]
+        m.create_return_op(ret)
+        return m.print_module()
+
+
+def _check_batch_qk_norm(text):
+    norms = [ln for ln in text.splitlines() if '"tpu.RMSNorm"' in ln]
+    if len(norms) != 3 or not all("ginfo =" in ln for ln in norms[1:]):
+        raise ValueError("Expected local Q/K RMSNorm kernels as in shift_head")
+
+
+def _lower_cb(ckpt, sub, kind, batch, win=64):
+    sub.mkdir(parents=True, exist_ok=True)
+    name = "qwen36_cb_fa" if kind == "fa" else f"qwen36_cb_{kind}_00_b{batch}"
+    (sub / f"{name}.mlir").write_text(_batch_mlir(ckpt, sub, kind, batch, win))
+    out = sub / f"{name}.bmodel" if kind == "fa" else None
+    # opt=2 lowers the B=2 Q/K norms globally, changing BF16 reductions
+    # before RoPE. Only this layout needs the alternate grouping search.
+    final = _run_tpuc_w4bf16(sub, name, sub / "q.txt", "bm1684x2", out_bm=out,
+                             bmodel_only=False, lg_opt=1 if kind == "pre" and batch == 2 else 2)
+    if kind == "pre":
+        _check_batch_qk_norm(final.read_text())
+    keep = parse_final_mlir_weights(final.read_text())[2] if kind != "fa" else None
+    for path in sub.glob("*.npz"):
+        if path.name != keep:
+            path.unlink()
+    return final
+
+
+def _cb_header(path):
+    from debugger import bmodel_fbs as fb
+    with path.open("rb") as f:
+        header = bytearray(f.read(64))
+        magic, size, length, binary = struct.unpack_from("<IIIQ", header)
+        if (magic, size) != (0xff55aaee, 64) or size + length + binary != path.stat().st_size:
+            raise ValueError(f"Invalid BModel: {path}")
+        data = bytearray(f.read(length))
+    root = fb.Model.GetRootAsModel(data, 0)
+    return header, data, [root.Net(i) for i in range(root.NetLength())]
+
+
+def _cb_owner(path):
+    _, buf, nets = _cb_header(path)
+    c = nets[0].Parameter(0).CoeffMem()
+    block = c.BinaryCoeff()
+    raw = np.memmap(path, dtype=np.uint8, mode="r", offset=64 + len(buf) + block.Start(),
+                    shape=(block.Size(),))
+    layout = [(c.Location(i).Name(), c.Location(i).Offset(), c.Location(i).Size())
+              for i in range(c.LocationLength())]
+    return raw, layout
+
+
+def _weight_signatures(path):
+    # cnpy writes uncompressed NPY members, sometimes without a usable ZIP64
+    # central directory. Stream them once so cloned expert banks never pile up.
+    result = {}
+    with path.open("rb") as f:
+        while f.read(4) == b"PK\x03\x04":
+            header = f.read(26)
+            name_len, extra = struct.unpack_from("<HH", header, 22)
+            key = f.read(name_len).decode().removesuffix(".npy")
+            f.seek(extra, 1)
+            arr = np.load(f, allow_pickle=False)
+            digest = hashlib.sha256(arr)
+            digest.update(bytes(-arr.nbytes % 4096))
+            result[key] = (digest.digest(), arr.nbytes)
+    return result
+
+
+def _cb_template(final, source, start, count):
+    """Match physical lowered tensors to one B=1 layer by full padded SHA-256."""
+    text = final.read_text()
+    base, size, filename, _, _, weights = parse_final_mlir_weights(text)
+    raw, layout = _cb_owner(source)
+    refs = layout[start:start + count]
+    indices = {}
+    for i, (_, off, n) in enumerate(refs):
+        indices.setdefault(hashlib.sha256(raw[off:off+n]).digest(), []).append(i)
+    signatures = _weight_signatures(final.parent / filename)
+    keep, alias, slots, clones = {}, {}, {}, {}
+    for key, (line, shape, addr, _) in weights.items():
+        digest, length = signatures[key]
+        if digest not in indices:
+            raise ValueError(f"{key} missing in B=1 owner")
+        if (digest, shape) in keep:
+            alias[line.split()[0]], clones[addr] = keep[digest, shape]
+            text = text.replace(line + "\n", "")
+        else:
+            keep[digest, shape] = line.split()[0], addr
+            slots[key] = (indices[digest].pop(0), addr, shape, length)
+    head, body = text.split("func.func @subfunc_0", 1)
+    body = re.sub(r"%\d+\b", lambda m: alias.get(m[0], m[0]), body)
+    return head + "func.func @subfunc_0" + body, base, size, filename, slots, clones, refs
+
+
+def _cb_codegen(template, owner, start, name, sub):
+    """Rebase an independent static graph onto the complete original coefficient block."""
+    text, base, size, filename, slots, clones, refs = template
+    raw, layout = _cb_owner(owner)
+    targets = layout[start:start + len(refs)]
+    if [(a, n) for a, _, n in refs] != [(a, n) for a, _, n in targets]:
+        raise ValueError(f"Unexpected coefficient layout for {name}")
+    wd, mapping, used = {}, {}, set()
+    for key, (index, addr, shape, length) in slots.items():
+        _, offset, capacity = targets[index]
+        if length > capacity or offset in used:
+            raise ValueError(f"Invalid or overlapping weight {key}")
+        used.add(offset)
+        mapping[addr] = base + offset
+        *dims, dtype = shape.split("x")
+        dtype = {"bf16": "u2", "ui8": "u1"}[dtype]
+        wd[key] = raw[offset:offset+length].view(dtype).reshape(list(map(int, dims)))
+    # CoreSplit views carry offsets inside a weight, including lane clones.
+    mapping.update({addr: mapping[src] for addr, src in clones.items()})
+    starts = sorted(mapping)
+
+    def rebase(match):
+        addr = int(match[2])
+        if not base <= addr < base + size:
+            return match[0]
+        src = starts[bisect_right(starts, addr) - 1]
+        return match[1] + str(mapping[src] + addr - src) + match[3]
+
+    text = re.sub(r"(,\s*)(\d+)(\s*:\s*i64>)", rebase, text)
+    text = text.replace(f" = {size} : i64", f" = {len(raw)} : i64").replace(filename, "owner.npz")
+    text = re.sub(r"@qwen36_cb_\w+_00_b[24]\b", "@" + name, text)
+    pos = re.search(r"func.func @subfunc_0[^\n]+\{\n", text).end()
+    extra = []
+    for i, (path, off, n) in enumerate(layout):
+        if off in used:
+            continue
+        key = f"owner_{i}"
+        wd[key] = raw[off:off+n]
+        extra.append(f'      %extra_{i} = "top.Weight"() {{path = "{path.decode()}"}} : () -> '
+                     f'tensor<{n}xui8, {base+off} : i64> loc(#loc{9000+i})')
+        text += f'#loc{9000+i} = loc("{key}")\n'
+    sub.mkdir(exist_ok=True, parents=True)
+    (sub / "owner.mlir").write_text(text[:pos] + "\n".join(extra) + "\n" + text[pos:])
+    np.savez(sub / "owner.npz", **wd)
+    out = sub / (name + ".bmodel")
+    subprocess.run(["tpuc-opt", "owner.mlir", f"--codegen=model_file={out.name} embed_debug_info=False "
+                    "model_version=latest bmodel_only=False gdma_check=False rvti=False", "-o", "/dev/null"],
+                   cwd=sub, check=True)
+    for path in sub.glob("*.npz"):
+        path.unlink()
+    if not np.array_equal(_cb_owner(out)[0], raw):
+        raise ValueError(f"Coefficient mismatch: {name}")
+    return out
+
+
+def _cb_stages(work, base):
+    """B=1 layout for 35B-A3B: 25 post-FA, 37 per GDN and 5 pre-FA locations."""
+    head = base / "qwen36_shift_head.bmodel"
+    middle = base / "qwen36_shift_stage_0.bmodel"
+    specs = {"pre": (head, 111, 5), "gdn": (head, 0, 37), "post": (middle, 0, 25)}
+    templates = {}
+    for kind, spec in specs.items():
+        for batch in (2, 4):
+            sub = work / f"{kind}{batch}"
+            templates[kind, batch] = _cb_template(next(sub.glob("*final.mlir")), *spec)
+            for path in sub.glob("*.npz"):
+                path.unlink()
+
+    for path, layers in [
+        (head, [("gdn", i, 37*i) for i in range(3)] + [("pre", 3, 111)]),
+        (middle, [("post", 3, 0)] + [("gdn", 4+i, 25+37*i) for i in range(3)] + [("pre", 7, 136)]),
+        (base / "qwen36_shift_tail.bmodel", [("post", 39, 0)]),
+    ]:
+        output = work / path.name
+        original = work / "original.bmodel"
+        shutil.copyfile(path, original)
+        inputs = [original]
+        for kind, layer, start in layers:
+            for batch in ((4, 2) if kind == "pre" else (2, 4)):
+                name = f"qwen36_cb_{kind}_{layer:02d}_b{batch}"
+                print("Compiling", name, flush=True)
+                inputs.append(_cb_codegen(templates[kind, batch], path, start, name, work / name))
+        subprocess.run(["model_tool", "--combine", *inputs, "-o", output], check=True)
+        for f in inputs:
+            f.unlink()
+
+
+def _bind_cb_stage(template, source, output, delta):
+    """Reuse the four-core instruction stream only for identical B=1 layouts.
+
+    The source is an entire shift stage including all prefill graphs. Compare
+    every byte after its coefficients with the corresponding prefix in the
+    extended stage. Net names can change length (L7 -> L11).
+    """
+    header, buf, nets = _cb_header(template)
+    _, src_buf, src = _cb_header(source)
+    weights, layout = _cb_owner(source)
+    ref, ref_layout = _cb_owner(template)
+    if layout != ref_layout or len(weights) != len(ref):
+        raise ValueError(f"Incompatible B=1 stage: {source}")
+    start = ref.offset - 64 - len(buf)
+    size = len(ref)
+    check = src[0].Parameter(0).CoeffMem().CheckCodeAsNumpy()
+    with template.open("rb") as t, source.open("rb") as f:
+        t.seek(ref.offset + size)
+        f.seek(weights.offset + size)
+        old = f.read()
+        if not old or old != t.read(len(old)):
+            raise ValueError(f"B=1 instruction mismatch: {source}")
+    # Validate each BinaryCoeff reference before binding. The command stream
+    # and offsets remain untouched. Only payload, check codes and names change.
+    names = []
+    for net in nets:
+        for j in range(net.ParameterLength()):
+            coeff = net.Parameter(j).CoeffMem()
+            block = coeff.BinaryCoeff()
+            if (block.Start(), block.Size()) != (start, size):
+                raise ValueError(f"Unshared coefficients in {template}")
+            coeff.CheckCodeAsNumpy()[:] = check
+        name = net.Name().decode()
+        name = re.sub(r"_stage_0$", f"_stage_{delta // 4}", name)
+        name = re.sub(r"_L(\d+)_", lambda m: f"_L{int(m[1])+delta}_", name)
+        name = re.sub(r"_(\d\d)_b", lambda m: f"_{int(m[1])+delta:02d}_b", name)
+        names.append(name)
+        if name.encode() != net.Name():
+            ptr = net._tab.Pos + net._tab.Offset(4)
+            struct.pack_into("<I", buf, ptr, len(buf) - ptr)
+            buf.extend(struct.pack("<I", len(name)) + name.encode() + b"\0")
+            buf.extend(bytes(-len(buf) % 4))
+    if names[:len(src)] != [n.Name().decode() for n in src]:
+        raise ValueError(f"Unexpected network order: {source}")
+    buf.extend(bytes(-(len(buf) + 64) % 4096))
+    struct.pack_into("<I", header, 8, len(buf))
+    with template.open("rb") as t, output.open("wb") as out:
+        out.write(header)
+        out.write(buf)
+        t.seek(ref.offset - start)
+        out.write(t.read(start))
+        t.seek(size, 1)
+        out.write(weights)
+        shutil.copyfileobj(t, out, 8 << 20)
+
+
+def _cb_references(path, *, restore):
+    """Let model_tool copy each shift stage's payload once.
+
+    Some model_tool versions re-read the entire 1.7 GB block for every
+    parameter alias (~1.3 TB per model). In temporary stage copies only,
+    leave the first reference intact and omit the repeated Binary structs.
+    Restore their relocated offsets from the combined file by CheckCode.
+    """
+    _, data, nets = _cb_header(path)
+    blocks = {}
+    for net in nets:
+        for j in range(net.ParameterLength()):
+            coeff = net.Parameter(j).CoeffMem()
+            if not coeff:
+                continue
+            key = coeff.CheckCodeAsNumpy().tobytes()
+            block = coeff.BinaryCoeff()
+            pos = block.Start(), block.Size()
+            if not key:
+                raise ValueError(f"No coefficient check code in {path}")
+            if key not in blocks:
+                if not pos[1]:
+                    raise ValueError(f"No owner before alias in {path}")
+                blocks[key] = pos
+            elif restore and not pos[1]:
+                # model_tool relocates the start of empty entries as well.
+                struct.pack_into("<QQ", data, block._tab.Pos, *blocks[key])
+            elif pos != blocks[key]:
+                raise ValueError(f"Coefficient reference mismatch in {path}")
+            elif not restore:
+                struct.pack_into("<QQ", data, block._tab.Pos, 0, 0)
+    with path.open("r+b") as f:
+        f.seek(64)
+        f.write(data)
+
+
+def _combine_cb(work, base, lm_name, out, cfg):
+    # model_tool opens inputs read/write. Never touch the original stages.
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        paths = []
+        for stem in stage_bmodel_names(cfg, lm_head_stem=lm_name):
+            source = base / (stem + ".bmodel")
+            dest = Path(tmp) / source.name
+            if stem.startswith("qwen36_shift_stage_"):
+                _bind_cb_stage(work / "qwen36_shift_stage_0.bmodel", source, dest, 4 * int(stem.split("_")[-1]))
+            elif stem.startswith("qwen36_shift_"):
+                _bind_cb_stage(work / source.name, source, dest, 0)
+            else:
+                shutil.copyfile(source, dest)
+            if stem.startswith("qwen36_shift_"):
+                _cb_references(dest, restore=False)
+            paths.append(dest)
+        for batch in (2, 4):
+            lm = work / f"lm{batch}" / "qwen36_lm_head.bmodel"
+            if not np.array_equal(_cb_owner(lm)[0], _cb_owner(base / (lm_name + ".bmodel"))[0]):
+                raise ValueError("Use the same W4BF16 group-64 LM checkpoint as the base")
+            paths.append(lm)
+        paths.extend(work / f"fa{w}" / "qwen36_cb_fa.bmodel" for w in DEFAULT_WINDOWS)
+        subprocess.run(["model_tool", "--combine", *paths, "-o", out], check=True)
+        _cb_references(out, restore=True)
+
+
+def _verify_cb_model(path):
+    nets = {n.Name().decode(): n for n in _cb_header(path)[2]}
+    if len(nets) != 204:
+        raise ValueError(f"Expected 204 networks, got {len(nets)}")
+
+    def block(p):
+        c = p.CoeffMem().BinaryCoeff()
+        return c.Start(), c.Size()
+
+    def check(name, owner=None):
+        net = nets[name]
+        if net.AddrMode() != 2 or net.ParameterLength() != (1 if owner else len(DEFAULT_WINDOWS)):
+            raise ValueError(f"Invalid IO_TAG stage inventory for {name}")
+        for j in range(net.ParameterLength()):
+            p = net.Parameter(j)
+            if p.IsDynamic() or p.CpuMemSize() or p.CoreNum() != 4:
+                raise ValueError(f"Expected static four-core TPU graph {name}")
+            if owner and block(p) != block(nets[owner].Parameter(0)):
+                raise ValueError(f"Unshared coefficient block in {name}")
+            if not owner and p.CoeffMem():
+                raise ValueError(f"Unexpected FA weights in {name}")
+
+    check("qwen36_cb_fa")
+    for batch in (2, 4):
+        check(f"qwen36_lm_head_b{batch}", "qwen36_lm_head")
+        for lid in range(40):
+            for kind in (("pre", "post") if lid % 4 == 3 else ("gdn",)):
+                stage = lid // 4 + int(kind == "post")
+                owner = {0: "head", 10: "tail"}.get(stage, f"stage_{stage-1}")
+                check(f"qwen36_cb_{kind}_{lid:02d}_b{batch}", f"qwen36_shift_{owner}")
+
+
+def extend_decode(ckpt, out_dir, base, lm_name, model_name):
+    """Extend a complete 128K W4 stage directory, leaving all B=1 graphs intact."""
+    import tempfile
+    cfg = json.loads((ckpt / "config.json").read_text())
+    if base is None or len(_text_cfg(cfg)["layer_types"]) != 40:
+        raise ValueError("Batch decode requires --base_dir and 40 layers")
+    manifest = json.loads((base / "model-manifest.json").read_text())
+    if (manifest.get("network_count") != 101 or manifest.get("windows") != list(DEFAULT_WINDOWS)
+            or manifest.get("capacity") != DEFAULT_CAPACITY or not manifest.get("has_vit")
+            or manifest.get("lm_head_quantize") != "w4bf16"):
+        raise ValueError("Expected a 101-network 128K W4BF16 base with ViT")
+    if base.resolve() == out_dir.resolve():
+        raise ValueError("Use a new output directory for batch decode")
+    out_dir = out_dir.resolve()
+    out = out_dir / (model_name or "qwen36_cb.bmodel")
+    if out.exists():
+        raise FileExistsError(out)
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        work = Path(tmp)
+        for batch in (2, 4):
+            for kind in ("pre", "gdn", "post"):
+                _lower_cb(ckpt, work / f"{kind}{batch}", kind, batch)
+            build_lm_head(ckpt, work / f"lm{batch}", "W4BF16", batch=batch)
+        for win in DEFAULT_WINDOWS:
+            _lower_cb(ckpt, work / f"fa{win}", "fa", 2, win)
+        _cb_stages(work, base)
+        _combine_cb(work, base, lm_name, out, cfg)
+        for profile in work.glob("**/compiler_profile_*.txt"):
+            dst = out_dir / "profiles" / profile.relative_to(work)
+            dst.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(profile, dst)
+    info = subprocess.check_output(["model_tool", "--info", out], text=True)
+    (out_dir / f"{out.stem}.log").write_text(info)
+    verify_zero_host_mem(info)
+    _verify_cb_model(out)
+    copy_config_files(ckpt, out_dir)
+    embed = base / "embed_w8.bin"
+    if embed.is_file():
+        shutil.copyfile(embed, out_dir / embed.name)
+    else:
+        export_embed_w8_bin(ckpt, out_dir / "embed_w8.bin")
+    manifest.update(model=out.name, decode_batches=[2, 4], network_count=204)
+    (out_dir / "model-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return out
+
 
 def build_lm_head(ckpt: Path, out_dir: Path, quantize: str = "W8BF16",
                   q_group_size: int | None = None, chip: str = "cv84x6",
-                  out_name: str = "qwen36_lm_head.bmodel", only_mlir: bool = False):
+                  out_name: str = "qwen36_lm_head.bmodel", only_mlir: bool = False, *, batch: int = 1):
     """Build `qwen36_lm_head` (final zero-centered RMSNorm + 4-way split + TPU ArgMax)."""
     _, loc, StringAttr, top, MLIRImporter, Platform = _mlir_env()
+    name = "qwen36_lm_head" + (f"_b{batch}" if batch != 1 else "")
     final_bm = Path(out_dir) / out_name
     if not only_mlir and final_bm.exists():
         return final_bm
@@ -1348,42 +1848,42 @@ def build_lm_head(ckpt: Path, out_dir: Path, quantize: str = "W8BF16",
     del wd
 
     with MLIRImporter(
-        [[1, 1, hidden]], [[1, chunk]] * 4 + [[1, 4], [1, 4]],
-        "qwen36_lm_head", Platform.LLM, ["F32"], weight_file="w.npz",
+        [[1, batch, hidden]], [[batch, chunk]] * 4 + [[batch, 4], [batch, 4]],
+        name, Platform.LLM, ["F32"], weight_file="w.npz",
     ) as m:
         T, ip = m.get_tensor_type, m.insert_point
         x_in = m.create_input_op(loc("hidden_states"), 0)
         x_norm = top.RMSNormOp(
-            T([1, 1, hidden]), x_in, m.create_weight_op("final_norm.weight", [hidden]),
+            T([1, batch, hidden]), x_in, m.create_weight_op("final_norm.weight", [hidden]),
             eps=eps, loc=loc("final_norm"), ip=ip,
         ).output
-        x2d = top.ReshapeOp(T([1, hidden]), x_norm, shape=[1, hidden], loc=loc("x2d"), ip=ip).output
+        x2d = top.ReshapeOp(T([batch, hidden]), x_norm, shape=[batch, hidden], loc=loc("x2d"), ip=ip).output
         outs = [
             top.MatMulOp(
-                T([1, chunk]), x2d, m.create_weight_op(f"lm_w_{i}", [hidden, chunk]), m.none_op,
+                T([batch, chunk]), x2d, m.create_weight_op(f"lm_w_{i}", [hidden, chunk]), m.none_op,
                 loc=loc(f"lm_p{i}"), ip=ip,
             ).output
             for i in range(4)
         ]
         cat = top.ConcatOp(
-            T([1, 4, chunk]),
-            [top.ReshapeOp(T([1, 1, chunk]), o, shape=[1, 1, chunk], loc=loc(f"lm_r{i}"), ip=ip).output
+            T([batch, 4, chunk]),
+            [top.ReshapeOp(T([batch, 1, chunk]), o, shape=[batch, 1, chunk], loc=loc(f"lm_r{i}"), ip=ip).output
              for i, o in enumerate(outs)],
             axis=1, loc=loc("lm_cat"), ip=ip,
         ).output
         am = top.ArgOp(
-            T([1, 4]), T([1, 4]), cat, axis=2, keepdims=False,
+            T([batch, 4]), T([batch, 4]), cat, axis=2, keepdims=False,
             mode=StringAttr.get("ArgMax"), select_last_index=False, loc=loc("lm_am"), ip=ip,
         )
         m.create_return_op(outs + [am.values, am.indices])
-        mlir_path = ldir / "qwen36_lm_head.mlir"
+        mlir_path = ldir / f"{name}.mlir"
         mlir_path.write_text(m.print_module())
 
     if only_mlir:
         return mlir_path
     target = resolve_chip(chip)
     cmd = [
-        "model_deploy.py", "--mlir", "qwen36_lm_head.mlir", "--chip", target, "--num_core", "4",
+        "model_deploy.py", "--mlir", mlir_path.name, "--chip", target, "--num_core", "4",
         "--quantize", q_up, "--quant_input", "--quant_output",
         "--model", str(final_bm.resolve()),
     ]
@@ -2151,9 +2651,10 @@ def _main():
     ap.add_argument("--part", default="all",
                     help="all|embed_w8|lm_head|pf_gdn|pf_res_add|pf_fa_causal|pf_fa|pf_expert_mlp|"
                          "pf_expert_mlp_2x|pf_expert_mlp_4x|pf_row_gather|vit|shift_head|shift_tail|"
-                         "shift_stage_0..8|combine")
+                         "shift_stage_0..8|combine|batch")
     ap.add_argument("--lm_head_quantize", default="W8BF16", choices=["W8BF16", "W4BF16", "BF16"])
     ap.add_argument("--lm_head_name", default="qwen36_lm_head.bmodel")
+    ap.add_argument("--base_dir", type=Path, help="Existing 128K W4 shift/PF/ViT stages")
     ap.add_argument("--max_pixels", default="768,768")
     ap.add_argument("--llm_only", action="store_true")
     ap.add_argument("--workers", type=int, default=4)
@@ -2174,6 +2675,8 @@ def _main():
             max_pixels=max_pix, lm_head_quantize=args.lm_head_quantize,
             chip=args.chip, workers=args.workers, model_name=args.model_name, only_mlir=args.only_mlir,
         )
+    elif args.part == "batch":
+        res = extend_decode(args.model_path, args.out_dir, args.base_dir, Path(args.lm_head_name).stem, args.model_name)
     elif args.part == "embed_w8":
         res = export_embed_w8_bin(args.model_path, args.out_dir / "embed_w8.bin")
     elif args.part == "lm_head":
