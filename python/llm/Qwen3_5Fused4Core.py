@@ -8,16 +8,17 @@ Architecture highlights:
 2. Exact bit-preserving AutoRound INT4 (`qweight/scales/qzeros`) loading into
    `top.A16MatMulOp` with fused input projections (`in_proj_qkvz`, `in_proj_ab`,
    `qkv_proj`, `gate_up_proj`) — zero double-quantization and minimal kernel launches.
-3. 4-core W4BF16 `qwen35_lm_head` with final zero-centered RMSNorm and TPU
-   chunked ArgMax (24-byte greedy readback, full 4-slab logits retained for optional
-   sampling), supporting both untied (`9B`) and `tie_word_embeddings=true` (`4B`).
+3. 4-core native BF16 `qwen35_lm_head` (`right_transpose=True`) with final zero-centered
+   RMSNorm and TPU chunked ArgMax (24-byte greedy readback, full 4-slab logits retained
+   for optional sampling), supporting both untied (`9B`) and `tie_word_embeddings=true` (`4B`).
 4. Zero-duplication shared-weight 4-core static Batched Prefill (`L=4..2048`)
    via `remap_final_mlir_to_stage` (0 extra weight bytes), paired with shared
    weight-free `qwen35_pf_gdn` (`L=4..1024`, 3D Schur-Apply `C=min(L,32)`),
    `qwen35_pf_fa_causal` (`mask_size=128`, zero runtime mask transfer), and
    `qwen35_pf_fa` (explicit mask up to 128K for arbitrary warm/tail chunks).
-5. CPU W8 embedding table (`embed_w8.bin`) + static multi-bucket 4-core BF16 ViT (`vit`,
-   shared weights across patch buckets up to `max_pixels`, `addr_mode=2`, `host mem size: 0`).
+5. Lossless CPU native BF16 embedding table (`embed_bf16.bin`, `EMBF` v1 64B header, 0 ION)
+   + static multi-bucket 4-core BF16 ViT (`vit`, shared weights across patch buckets up to
+   `max_pixels`, `addr_mode=2`, `host mem size: 0`).
 """
 from __future__ import annotations
 
@@ -33,7 +34,6 @@ import shutil
 import struct
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -53,7 +53,11 @@ DEFAULT_FA_CAUSAL_CONFIGS = (
 )
 DEFAULT_MAX_PIXELS = (768, 768)
 
-EMBED_W8_MAGIC = 0x38574D45  # "EMW8"
+EMBED_BF16_MAGIC = 0x46424D45  # "EMBF" (little-endian)
+EMBED_BF16_VERSION = 1
+EMBED_BF16_HEADER_BYTES = 64
+
+EMBED_W8_MAGIC = 0x38574D45  # "EMW8" (legacy quantized fallback)
 EMBED_W8_HEADER_BYTES = 64
 
 CONFIG_FILES = (
@@ -298,8 +302,70 @@ def _is_prequantized(reader: SafetensorsReader) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# CPU W8 Embedding Binary Export (compatible with EmbedW8Header)
+# CPU Embedding Binary Export (EMBF v1 lossless BF16 default + legacy EMW8)
 # ---------------------------------------------------------------------------
+
+def export_embed_bf16_bin(
+    ckpt: Path,
+    out_path: Path,
+    *,
+    tensor_key: str = "model.language_model.embed_tokens.weight",
+    chunk_rows: int = 4096,
+) -> Path:
+    """Export lossless native HF BF16 token embeddings to `embed_bf16.bin` (`EMBF` v1 64B header).
+
+    Binary layout (strictly aligned with `cv84x6_embed_table.h`):
+      - 64-byte little-endian header:
+        `struct.pack("<7I36x", 0x46424D45, 1, vocab_size, hidden_size, 0, 2 * hidden_size, 64)`
+      - Raw HF row-major `BF16[vocab_size, hidden_size]` (`uint16` bit-exact when source is BF16)
+      - Exact file size: `64 + vocab_size * hidden_size * 2` bytes.
+    """
+    out_path = Path(out_path)
+    cfg = json.loads((Path(ckpt) / "config.json").read_text())
+    tc = _text_cfg(cfg)
+    vocab, hidden = int(tc["vocab_size"]), int(tc["hidden_size"])
+    row_stride = hidden * 2
+    expected_bytes = EMBED_BF16_HEADER_BYTES + vocab * row_stride
+    hdr = struct.pack(
+        "<7I36x",
+        EMBED_BF16_MAGIC,
+        EMBED_BF16_VERSION,
+        vocab,
+        hidden,
+        0,  # group_size = 0 (unquantized raw BF16)
+        row_stride,
+        EMBED_BF16_HEADER_BYTES,
+    )
+    assert len(hdr) == EMBED_BF16_HEADER_BYTES
+    if out_path.is_file() and out_path.stat().st_size == expected_bytes:
+        with out_path.open("rb") as existing:
+            if existing.read(EMBED_BF16_HEADER_BYTES) == hdr:
+                return out_path
+
+    reader = SafetensorsReader(ckpt)
+    sl = reader.slice(tensor_key)
+    shape = tuple(int(d) for d in sl.get_shape())
+    if shape != (vocab, hidden):
+        raise ValueError(f"Embedding tensor {tensor_key!r} shape {shape} != ({vocab}, {hidden})")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".bin.tmp")
+    with open(tmp_path, "wb") as fh:
+        fh.write(hdr)
+        for start in range(0, vocab, chunk_rows):
+            stop = min(start + chunk_rows, vocab)
+            chunk = sl[start:stop]
+            if chunk.dtype != torch.bfloat16:
+                chunk = chunk.to(torch.bfloat16)
+            raw_u16 = chunk.contiguous().view(torch.uint16).numpy()
+            fh.write(raw_u16.tobytes())
+    actual_bytes = tmp_path.stat().st_size
+    if actual_bytes != expected_bytes:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"embed_bf16.bin size mismatch: got {actual_bytes}, expected {expected_bytes}")
+    tmp_path.replace(out_path)
+    return out_path
+
 
 def pack_embed_w8_rows(rows: np.ndarray, group_size: int = 128) -> np.ndarray:
     """Pack float32 [N, H] rows into interleaved uint8 codes + float16 scales per row."""
@@ -1537,56 +1603,109 @@ def build_batch_stage(ckpt: Path, out_dir: Path, stage: int, batch: int,
                              out_dir / f"{name}.bmodel", target)
 
 
-def build_lm_head(ckpt: Path, out_dir: Path, quantize: str = "W8BF16",
-                  chip: str = "cv84x6", only_mlir: bool = False, batch: int = 1):
-    """Build `qwen35_lm_head.bmodel`: final zero-centered RMSNorm + 4-way split lm_head + ArgMax."""
+def build_fused4_lm_head(
+    ckpt: Path,
+    out_dir: Path,
+    *,
+    net_name: str,
+    quantize: str = "BF16",
+    q_group_size: int | None = None,
+    chip: str = "cv84x6",
+    out_name: str | None = None,
+    only_mlir: bool = False,
+    batch: int = 1,
+    pad_vocab_to: int | None = None,
+    pad_mask_val: float = -1e4,
+    tied: bool | None = None,
+    norm_key: str = "model.language_model.norm.weight",
+    lm_key: str | None = None,
+    embed_key: str = "model.language_model.embed_tokens.weight",
+    input_name: str = "hidden_states",
+    ldir_name: str | None = None,
+) -> Path:
+    """Shared 4-core static `lm_head` builder (zero-centered RMSNorm + 4-way split + TPU ArgMax).
+
+    Defaults to lossless native `BF16` with `right_transpose=True` (row-major `[chunk, hidden]`
+    weights, avoiding 2D strided GDMA for ~4.4x faster DDR bandwidth vs `right_transpose=False`).
+    Supports optional vocab padding (`pad_vocab_to`, e.g. MiniCPM-V-4.7 248144 -> 248320) and
+    legacy quantized modes (`W8BF16`/`W4BF16`) when explicitly requested.
+    """
     loc, StringAttr, top, MLIRImporter, Platform = _mlir_env()
-    name = "qwen35_lm_head" if batch == 1 else f"qwen35_cb_lm_b{batch}"
-    final_bm = Path(out_dir) / f"{name}.bmodel"
+    final_bm = Path(out_dir) / (out_name or f"{net_name}.bmodel")
     if not only_mlir and final_bm.exists():
         return final_bm
+
     cfg = json.loads((Path(ckpt) / "config.json").read_text())
     tc = _text_cfg(cfg)
     hidden, eps, vocab = int(tc["hidden_size"]), float(tc["rms_norm_eps"]), int(tc["vocab_size"])
-    chunk = vocab // 4
-    if chunk * 4 != vocab:
-        raise ValueError(f"vocab_size={vocab} must be divisible by 4")
+    padded_vocab = int(pad_vocab_to) if pad_vocab_to is not None else vocab
+    if padded_vocab < vocab or padded_vocab % 4 != 0:
+        raise ValueError(f"Invalid padded_vocab={padded_vocab} for vocab={vocab}")
+    chunk = padded_vocab // 4
+    pad_cols = padded_vocab - vocab
+
+    q_up = quantize.upper()
+    if q_up not in ("BF16", "W8BF16", "W4BF16"):
+        raise ValueError(f"Unsupported lm_head quantize={quantize!r} (expected BF16|W8BF16|W4BF16)")
+    if q_group_size is None:
+        q_group_size = 64 if q_up.startswith("W4") else 128
 
     r = SafetensorsReader(ckpt)
-    ldir = Path(out_dir) / ("lm_head" if batch == 1 else name)
+    ldir = Path(out_dir) / (ldir_name or f"{net_name}_{q_up.lower()}")
     ldir.mkdir(parents=True, exist_ok=True)
 
-    # Handle tie_word_embeddings=true (4B) vs untied lm_head.weight (9B)
-    tied = _tie_embeddings(cfg)
-    lm_key = "model.language_model.embed_tokens.weight" if (tied or not r.exists("lm_head.weight")) else "lm_head.weight"
-    lm_w = r.f32(lm_key).T  # [hidden, vocab]
+    if lm_key is None:
+        is_tied = _tie_embeddings(cfg) if tied is None else bool(tied)
+        lm_key = embed_key if (is_tied or not r.exists("lm_head.weight")) else "lm_head.weight"
+
+    use_rt = (q_up == "BF16")
+    lm_w = r.f32(lm_key)  # [vocab, hidden]
+    if pad_cols > 0:
+        lm_w = np.pad(lm_w, ((0, pad_cols), (0, 0)), mode="constant", constant_values=0.0)
+
     wd = {
-        "final_norm.weight": (1.0 + r.f32("model.language_model.norm.weight")).astype(np.float32),
+        "final_norm.weight": (1.0 + r.f32(norm_key)).astype(np.float32),
     }
-    for i in range(4):
-        wd[f"lm_w_{i}"] = np.ascontiguousarray(lm_w[:, i * chunk:(i + 1) * chunk])
+    if use_rt:
+        for i in range(4):
+            wd[f"lm_w_{i}"] = np.ascontiguousarray(lm_w[i * chunk:(i + 1) * chunk, :])
+    else:
+        lm_wt = np.ascontiguousarray(lm_w.T)  # [hidden, padded_vocab]
+        for i in range(4):
+            wd[f"lm_w_{i}"] = np.ascontiguousarray(lm_wt[:, i * chunk:(i + 1) * chunk])
+        del lm_wt
     del lm_w
+    if pad_cols > 0:
+        mask3 = np.zeros((1, chunk), dtype=np.float32)
+        mask3[0, chunk - pad_cols:] = float(pad_mask_val)
+        wd["lm_pad_mask_3"] = mask3
     np.savez(ldir / "w.npz", **wd)
     del wd
 
+    w_shape = [chunk, hidden] if use_rt else [hidden, chunk]
     with MLIRImporter(
         [[1, batch, hidden]], [[batch, chunk]] * 4 + [[batch, 4], [batch, 4]],
-        name, Platform.LLM, ["F32"], weight_file="w.npz",
+        net_name, Platform.LLM, ["F32"], weight_file="w.npz",
     ) as m:
         T, ip = m.get_tensor_type, m.insert_point
-        x_in = m.create_input_op(loc("hidden_states"), 0)
+        x_in = m.create_input_op(loc(input_name), 0)
         x_norm = top.RMSNormOp(
             T([1, batch, hidden]), x_in, m.create_weight_op("final_norm.weight", [hidden]),
             eps=eps, loc=loc("final_norm"), ip=ip,
         ).output
         x2d = top.ReshapeOp(T([batch, hidden]), x_norm, shape=[batch, hidden], loc=loc("x2d"), ip=ip).output
-        outs = [
-            top.MatMulOp(
-                T([batch, chunk]), x2d, m.create_weight_op(f"lm_w_{i}", [hidden, chunk]), m.none_op,
-                loc=loc(f"lm_p{i}"), ip=ip,
+        outs = []
+        for i in range(4):
+            o = top.MatMulOp(
+                T([batch, chunk]), x2d, m.create_weight_op(f"lm_w_{i}", w_shape), m.none_op,
+                right_transpose=use_rt, loc=loc(f"lm_p{i}"), ip=ip,
             ).output
-            for i in range(4)
-        ]
+            if i == 3 and pad_cols > 0:
+                o = top.AddOp(
+                    T([batch, chunk]), [o, m.create_weight_op("lm_pad_mask_3", [1, chunk])],
+                    loc=loc("lm_p3_mask"), ip=ip,
+                ).output
+            outs.append(o)
         cat = top.ConcatOp(
             T([batch, 4, chunk]),
             [top.ReshapeOp(T([batch, 1, chunk]), o, shape=[batch, 1, chunk], loc=loc(f"lm_r{i}"), ip=ip).output
@@ -1598,23 +1717,36 @@ def build_lm_head(ckpt: Path, out_dir: Path, quantize: str = "W8BF16",
             mode=StringAttr.get("ArgMax"), select_last_index=False, loc=loc("lm_am"), ip=ip,
         )
         m.create_return_op(outs + [am.values, am.indices])
-        mlir_path = ldir / f"{name}.mlir"
+        mlir_path = ldir / f"{net_name}.mlir"
         mlir_path.write_text(m.print_module())
 
     if only_mlir:
         return mlir_path
     target = resolve_chip(chip)
     cmd = [
-        "model_deploy.py", "--mlir", f"{name}.mlir", "--chip", target, "--num_core", "4",
-        "--quantize", quantize.upper(), "--quant_input", "--quant_output",
+        "model_deploy.py", "--mlir", mlir_path.name, "--chip", target, "--num_core", "4",
+        "--quantize", q_up, "--quant_input", "--quant_output",
         "--model", str(final_bm.resolve()),
     ]
-    if quantize.upper().startswith(("W4", "W8")):
-        cmd += ["--q_group_size", "128", "--q_symmetric"]
+    if q_up.startswith(("W4", "W8")):
+        cmd += ["--q_group_size", str(int(q_group_size)), "--q_symmetric"]
     subprocess.run(cmd, cwd=ldir, check=True)
     for p in ldir.glob("*.npz"):
         p.unlink(missing_ok=True)
     return final_bm
+
+
+def build_lm_head(ckpt: Path, out_dir: Path, quantize: str = "BF16",
+                  q_group_size: int | None = None, chip: str = "cv84x6",
+                  only_mlir: bool = False, batch: int = 1):
+    """Build `qwen35_lm_head.bmodel` (default native lossless BF16 with `right_transpose=True`)."""
+    name = "qwen35_lm_head" if batch == 1 else f"qwen35_cb_lm_b{batch}"
+    return build_fused4_lm_head(
+        ckpt, out_dir, net_name=name, quantize=quantize,
+        q_group_size=q_group_size, chip=chip, out_name=f"{name}.bmodel",
+        only_mlir=only_mlir, batch=batch,
+        ldir_name=("lm_head" if batch == 1 else name),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1848,13 +1980,23 @@ def copy_config_files(ckpt: Path, out_dir: Path) -> Path:
     return cfg_dst
 
 
+def verify_zero_host_mem(model_info_text: str):
+    """Fail compilation if the combined BModel requires any host memory (CPU fallback)."""
+    m = re.search(r"host mem size:\s*(\d+)", model_info_text)
+    if not m:
+        raise RuntimeError("Could not find 'host mem size:' in model_tool --info output")
+    if int(m.group(1)) != 0:
+        raise RuntimeError(f"Non-zero host mem size in combined BModel: {m.group(0)}")
+
+
 def build_manifest(cfg: dict, model_name: str, capacity: int, windows,
                    prefill_lens=DEFAULT_PREFILL_LENS, gdn_lens=DEFAULT_GDN_LENS,
                    gdn_chunk_size: int = DEFAULT_GDN_CHUNK_SIZE,
                    fa_causal_configs=DEFAULT_FA_CAUSAL_CONFIGS,
                    fa_configs=None, include_vit: bool = True,
-                   max_pixels=DEFAULT_MAX_PIXELS, lm_head_quantize: str = "w8bf16",
-                   vit_buckets=None) -> dict:
+                   max_pixels=DEFAULT_MAX_PIXELS, lm_head_quantize: str = "bf16",
+                   vit_buckets=None, embed_layout: str = "cpu_bf16",
+                   embed_file: str = "embed_bf16.bin") -> dict:
     tc = _text_cfg(cfg)
     if fa_configs is None:
         fa_configs = default_fa_mask_configs(windows)
@@ -1895,8 +2037,8 @@ def build_manifest(cfg: dict, model_name: str, capacity: int, windows,
         "gdn_chunk_size": int(gdn_chunk_size),
         "fa_causal_configs": [[int(q), int(k)] for q, k in fa_causal_configs],
         "fa_configs": [[int(q), int(k)] for q, k in fa_configs],
-        "embed_layout": "cpu_w8",
-        "embed_file": "embed_w8.bin",
+        "embed_layout": embed_layout,
+        "embed_file": embed_file,
         "rope_layout": "cpu",
         "lm_head_argmax": True,
         "lm_head_quantize": lm_head_quantize.lower(),
@@ -1913,8 +2055,9 @@ def combine_all(out_dir: Path, ckpt: Path, capacity: int = 131072, windows=None,
                 gdn_chunk_size: int = DEFAULT_GDN_CHUNK_SIZE,
                 fa_causal_configs=DEFAULT_FA_CAUSAL_CONFIGS, fa_configs=None,
                 include_vit: bool = True, max_pixels=DEFAULT_MAX_PIXELS,
-                lm_head_quantize: str = "w8bf16", model_name: str | None = None,
-                vit_buckets=None) -> Path:
+                lm_head_quantize: str = "bf16", model_name: str | None = None,
+                vit_buckets=None, embed_layout: str = "cpu_bf16",
+                embed_file: str = "embed_bf16.bin") -> Path:
     out_dir, ckpt = Path(out_dir), Path(ckpt)
     cfg = json.loads((ckpt / "config.json").read_text())
     windows = stage_windows(capacity) if windows is None else tuple(int(w) for w in windows)
@@ -1937,13 +2080,14 @@ def combine_all(out_dir: Path, ckpt: Path, capacity: int = 131072, windows=None,
     subprocess.run(["model_tool", "--combine", *bmodels, "-o", str(final_bm)], check=True)
     info = subprocess.check_output(["model_tool", "--info", str(final_bm)], text=True)
     (out_dir / "model.log").write_text(info)
+    verify_zero_host_mem(info)
     copy_config_files(ckpt, out_dir)
     manifest = build_manifest(
         cfg, model_name, capacity, windows,
         prefill_lens=prefill_lens, gdn_lens=gdn_lens, gdn_chunk_size=gdn_chunk_size,
         fa_causal_configs=fa_causal_configs, fa_configs=fa_configs,
         include_vit=has_vit, max_pixels=max_pixels, lm_head_quantize=lm_head_quantize,
-        vit_buckets=vit_buckets,
+        vit_buckets=vit_buckets, embed_layout=embed_layout, embed_file=embed_file,
     )
     (out_dir / "model-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return final_bm
@@ -1954,10 +2098,10 @@ def build_all(ckpt: Path, out_dir: Path, capacity: int = 131072, windows=None,
               gdn_chunk_size: int = DEFAULT_GDN_CHUNK_SIZE,
               fa_causal_configs=DEFAULT_FA_CAUSAL_CONFIGS, fa_configs=None,
               include_vit: bool = True, max_pixels=DEFAULT_MAX_PIXELS,
-              lm_head_quantize: str = "W8BF16", chip: str = "cv84x6",
+              lm_head_quantize: str = "BF16", chip: str = "cv84x6",
               workers: int = 4, model_name: str | None = None, only_mlir: bool = False,
               vit_buckets=None) -> Path:
-    """Build all components (in parallel up to `workers`), export embed_w8.bin, and combine."""
+    """Build all components (in parallel up to `workers`), export embed_bf16.bin, and combine."""
     ckpt, out_dir = Path(ckpt), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = json.loads((ckpt / "config.json").read_text())
@@ -1972,7 +2116,7 @@ def build_all(ckpt: Path, out_dir: Path, capacity: int = 131072, windows=None,
     has_vit = bool(include_vit and "vision_config" in cfg)
 
     tasks = [
-        ("embed_w8", lambda: export_embed_w8_bin(ckpt, out_dir / "embed_w8.bin")),
+        ("embed_bf16", lambda: export_embed_bf16_bin(ckpt, out_dir / "embed_bf16.bin")),
         ("lm_head", lambda: build_lm_head(ckpt, out_dir, quantize=lm_head_quantize, chip=chip, only_mlir=only_mlir)),
         ("pf_gdn", lambda: build_pf_gdn(ckpt, out_dir, lens=gdn_lens, chunk_size=gdn_chunk_size, chip=chip, only_mlir=only_mlir)),
         ("pf_fa_causal", lambda: build_pf_fa_causal(ckpt, out_dir, configs=fa_causal_configs, chip=chip, only_mlir=only_mlir)),
@@ -2074,14 +2218,15 @@ def _parse_int_list(s: str) -> tuple[int, ...]:
 
 def extend_decode(ckpt: Path, out_dir: Path, base_dir: Path, base_model: Path,
                   workers=4, chip="cv84x6"):
-    """Extend a fused W8LM volume using its original shift-stage build directory."""
+    """Extend a fused volume using its original shift-stage build directory."""
     cfg = _text_cfg(json.loads((ckpt / "config.json").read_text()))
     manifest = json.loads((base_model.parent / "model-manifest.json").read_text())
+    lm_q = str(manifest.get("lm_head_quantize", "bf16")).upper()
     if (manifest.get("model") != base_model.name or manifest.get("decode_batches")
-            or manifest["lm_head_quantize"].upper() != "W8BF16"
+            or lm_q not in ("BF16", "W8BF16", "W4BF16")
             or manifest["hidden_size"] != cfg["hidden_size"]
             or manifest["num_layers"] != cfg["num_hidden_layers"]):
-        raise ValueError("Expected the matching single-row W8BF16 fused volume")
+        raise ValueError("Expected the matching single-row fused volume")
     out_dir.mkdir(parents=True, exist_ok=True)
     if any(out_dir.iterdir()):
         raise ValueError("Use a new output directory for the incremental build")
@@ -2092,7 +2237,7 @@ def extend_decode(ckpt: Path, out_dir: Path, base_dir: Path, base_model: Path,
         for b in (2, 4):
             for i in range(cfg["num_hidden_layers"] // 4 + 1):
                 jobs.append(pool.submit(build_batch_stage, ckpt, work, i, b, base_dir, chip))
-            jobs.append(pool.submit(build_lm_head, ckpt, work, chip=chip, batch=b))
+            jobs.append(pool.submit(build_lm_head, ckpt, work, quantize=lm_q, chip=chip, batch=b))
         configs = [(1, w) for w in manifest["windows"]]
         jobs.append(pool.submit(build_pf_fa, ckpt, work, configs=configs, chip=chip, decode=True))
         graphs = sorted(j.result() for j in jobs)
@@ -2129,7 +2274,7 @@ def main(argv=None):
     ap.add_argument("--prefill_lens", type=str, default="", help="Comma-separated prefill bucket lengths")
     ap.add_argument("--gdn_lens", type=str, default="", help="Comma-separated GDN bucket lengths")
     ap.add_argument("--gdn_chunk_size", type=int, default=DEFAULT_GDN_CHUNK_SIZE)
-    ap.add_argument("--lm_head_quantize", type=str, default="W8BF16", choices=["W4BF16", "W8BF16", "BF16"])
+    ap.add_argument("--lm_head_quantize", type=str, default="BF16", choices=["BF16", "W8BF16", "W4BF16"])
     ap.add_argument("--max_pixels", type=str, default="768,768")
     ap.add_argument("--vit_buckets", type=str, default="",
                     help="Comma-separated static ViT patch buckets (default: 256,576,768,1024,1536,2304)")

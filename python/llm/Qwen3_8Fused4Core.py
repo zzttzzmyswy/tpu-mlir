@@ -190,14 +190,16 @@ def validate_aux_info(info):
         raise ValueError("MTP gate must consume the BF16 tensor emitted by mtp_pre")
 
 
-def manifest(cfg, lm):
+def manifest(cfg, lm='BF16'):
     validate(cfg)
-    if lm not in ('W4BF16', 'W8BF16') or 'vision_config' not in cfg:
-        raise ValueError('Expected a W4/W8 LM head and a vision checkpoint')
-    name = f'qwen3.8-27b_vit_{lm[:2].lower()}lm_seq131072_fused4.bmodel'
+    lm_up = lm.upper()
+    if lm_up not in ('BF16', 'W8BF16', 'W4BF16') or 'vision_config' not in cfg:
+        raise ValueError('Expected a BF16/W8/W4 LM head and a vision checkpoint')
+    tag = 'bf16' if lm_up == 'BF16' else lm_up[:2].lower()
+    name = f'qwen3.8-27b_vit_{tag}lm_seq131072_fused4.bmodel'
     configs = tuple((1, w) for w in WINDOWS) + dense.default_fa_mask_configs(WINDOWS)
     m = dense.build_manifest(cfg, name, WINDOWS[-1], WINDOWS, PREFILL, GDN,
-                             fa_causal_configs=CAUSAL, fa_configs=configs, lm_head_quantize=lm)
+                             fa_causal_configs=CAUSAL, fa_configs=configs, lm_head_quantize=lm_up)
     m.update(indexer='qwen38-dense-fused4', schema='qwen38-dense-fused4-v1',
              mtp_layers=1, mtp_seed_norm='mtp_norm.bin', verify_rows=[2, 3, 4], verify_projection_bucket=4,
              network_count=m['network_count'] + 3)
@@ -369,7 +371,7 @@ def bind_stage(template, source, index, output):
                     profiles=len(codes), checked_weight_slots=72)
 
 
-def build(ckpt, work, folder, lm, reuse_stage_layout=False):
+def build(ckpt, work, folder, lm='BF16', reuse_stage_layout=False):
     """Export with the dense compiler, using a separate scratch path per component."""
     cfg = json.loads((ckpt / 'config.json').read_text())
     manifest(cfg, lm)
@@ -377,7 +379,7 @@ def build(ckpt, work, folder, lm, reuse_stage_layout=False):
     folder.mkdir(parents=True, exist_ok=True)
     if work.resolve().is_relative_to(folder.resolve()):
         raise ValueError('Scratch files must be outside the delivery directory')
-    dense.export_embed_w8_bin(ckpt, folder / 'embed_w8.bin')
+    dense.export_embed_bf16_bin(ckpt, folder / 'embed_bf16.bin')
 
     def scratch(tag):
         path = work / tag
@@ -411,8 +413,9 @@ def build(ckpt, work, folder, lm, reuse_stage_layout=False):
 
 
 def batch_manifest(cfg, base):
-    if base != manifest(cfg, "W4BF16"):
-        raise ValueError("Expected the matching single-row 153-network W4 volume")
+    lm = str(base.get("lm_head_quantize", "bf16")).upper()
+    if lm not in ("BF16", "W8BF16", "W4BF16") or base != manifest(cfg, lm):
+        raise ValueError("Expected a matching single-row 153-network volume")
     # Head, 15 middle stages, tail and LM per width, plus one shared FA.
     return dict(base, decode_batches=[2, 4], network_count=base["network_count"] + 37)
 
@@ -470,10 +473,11 @@ def extend_decode(ckpt, work, folder, base, shift_build, workers=4):
         mlir = next((parent / owner / "w64").glob("*_final.mlir"))
         shutil.copyfile(mlir, target / mlir.name)
 
+    lm_q = str(meta.get("lm_head_quantize", "bf16")).upper()
     with ProcessPoolExecutor(workers) as pool:
         jobs = [pool.submit(dense.build_batch_stage, ckpt, work, i, b, work)
                 for i in range(17) for b in meta["decode_batches"]]
-        jobs.extend(pool.submit(dense.build_lm_head, ckpt, work, quantize="W4BF16", batch=b)
+        jobs.extend(pool.submit(dense.build_lm_head, ckpt, work, quantize=lm_q, batch=b)
                     for b in meta["decode_batches"])
         jobs.append(pool.submit(dense.build_pf_fa, ckpt, work,
                                 configs=[(1, w) for w in WINDOWS], decode=True))
@@ -512,17 +516,17 @@ if __name__ == '__main__':
     parser.add_argument('--model-path', type=Path, required=True)
     parser.add_argument('--work-dir', type=Path, required=True)
     parser.add_argument('--out-dir', type=Path, required=True)
-    parser.add_argument('--lm-head', choices=('W4BF16', 'W8BF16'), default='W4BF16')
+    parser.add_argument('--lm-head', choices=('BF16', 'W8BF16', 'W4BF16'), default='BF16')
     parser.add_argument('--reuse-stage-layout', action='store_true',
                         help='Use a fresh scratch directory and verified 1.30.2 middle-stage reuse')
-    parser.add_argument('--extend_decode', type=Path, help='Original W4 153-network BModel')
+    parser.add_argument('--extend_decode', type=Path, help='Original 153-network BModel')
     parser.add_argument('--shift_build', type=Path, help='Original shift build directory')
     parser.add_argument('-j', type=int, default=4)
     args = parser.parse_args()
     paths = (args.model_path.resolve(), args.work_dir.resolve(), args.out_dir.resolve())
     if args.extend_decode:
-        if not args.shift_build or args.lm_head != "W4BF16":
-            parser.error("--extend_decode requires --shift_build and a W4BF16 LM head")
+        if not args.shift_build:
+            parser.error("--extend_decode requires --shift_build")
         print(extend_decode(*paths, args.extend_decode.resolve(), args.shift_build.resolve(), args.j))
     else:
         print(build(*paths, args.lm_head, args.reuse_stage_layout))

@@ -66,7 +66,12 @@ class ExportTest(unittest.TestCase):
 
     def test_manifest_has_all_verify_windows_and_shared_lm(self):
         self.cfg["vision_config"] = {}
-        for lm in ("W4BF16", "W8BF16"):
+        default_m = self.q.manifest(self.cfg)
+        self.assertEqual(default_m["lm_head_quantize"], "bf16")
+        self.assertEqual(default_m["embed_layout"], "cpu_bf16")
+        self.assertEqual(default_m["embed_file"], "embed_bf16.bin")
+        self.assertEqual(default_m["model"], "qwen3.8-27b_vit_bf16lm_seq131072_fused4.bmodel")
+        for lm in ("BF16", "W4BF16", "W8BF16"):
             m = self.q.manifest(self.cfg, lm)
             self.assertEqual(m["network_count"], 153)
             self.assertEqual(m["mtp_seed_norm"], "mtp_norm.bin")
@@ -122,13 +127,16 @@ class ExportTest(unittest.TestCase):
 
     def test_batch_inventory_preserves_single_row_graphs(self):
         self.cfg["vision_config"] = {}
-        base = self.q.manifest(self.cfg, "W4BF16")
+        for lm in ("BF16", "W4BF16"):
+            base = self.q.manifest(self.cfg, lm)
+            extended = self.q.batch_manifest(self.cfg, base)
+            self.assertEqual(extended["network_count"], 190)
+            self.assertEqual(extended["decode_batches"], [2, 4])
+            self.assertEqual(base["network_count"], 153)
+            for key in ("windows", "verify_rows", "mtp_seed_norm", "lm_head_quantize"):
+                self.assertEqual(extended[key], base[key])
+        base = self.q.manifest(self.cfg, "BF16")
         extended = self.q.batch_manifest(self.cfg, base)
-        self.assertEqual(extended["network_count"], 190)
-        self.assertEqual(extended["decode_batches"], [2, 4])
-        self.assertEqual(base["network_count"], 153)
-        for key in ("windows", "verify_rows", "mtp_seed_norm", "lm_head_quantize"):
-            self.assertEqual(extended[key], base[key])
         for bad in (extended, dict(base, hidden_size=4096), dict(base, network_count=152)):
             with self.assertRaises(ValueError):
                 self.q.batch_manifest(self.cfg, bad)

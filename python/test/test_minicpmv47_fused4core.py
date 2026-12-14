@@ -325,6 +325,7 @@ class MiniCPMV4_7Fused4CoreTest(unittest.TestCase):
             lm_txt = lm_mlir.read_text()
             self.assertIn("lm_pad_mask_3", lm_txt)
             self.assertIn("final_norm", lm_txt)
+            self.assertIn("right_transpose = true", lm_txt)
 
             self.assertEqual(len(mc47.build_pf_gdn(ckpt, out, lens=(4, 16), only_mlir=True)), 2)
             self.assertEqual(len(mc47.build_pf_res_add(ckpt, out, lens=(4, 16), only_mlir=True)), 2)
@@ -370,7 +371,7 @@ class MiniCPMV4_7Fused4CoreTest(unittest.TestCase):
             (ckpt / "config.json").write_text(json.dumps(cfg))
             for name in mc47.expected_part_names(cfg):
                 (out_dir / f"{name}.bmodel").write_bytes(b"stub")
-            (out_dir / "embed_w8.bin").write_bytes(b"stub")
+            (out_dir / "embed_bf16.bin").write_bytes(b"stub")
             with mock.patch("llm.MiniCPMV4_7Fused4Core.subprocess.run") as run_mock, \
                  mock.patch("llm.MiniCPMV4_7Fused4Core.subprocess.check_output", return_value="host mem size: 0"):
                 final = mc47.combine_all(out_dir, ckpt, capacity=131072,
@@ -381,7 +382,9 @@ class MiniCPMV4_7Fused4CoreTest(unittest.TestCase):
             self.assertEqual(manifest["indexer"], "minicpmv47-fused4")
             self.assertEqual(manifest["network_count"], 101)
             self.assertEqual(manifest["capacity"], 131072)
-            self.assertEqual(manifest["embed_file"], "embed_w8.bin")
+            self.assertEqual(manifest["embed_layout"], "cpu_bf16")
+            self.assertEqual(manifest["embed_file"], "embed_bf16.bin")
+            self.assertEqual(manifest["lm_head_quantize"], "bf16")
             self.assertEqual(manifest["windows"], list(mc47.DEFAULT_WINDOWS))
             self.assertEqual(manifest["fa_splitk_min_window"], mc47.SPLITK_FA_MIN_WINDOW)
             self.assertEqual(manifest["fa_splitk_mode"], "block_diag_matmul_f32sm")
