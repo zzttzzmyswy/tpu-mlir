@@ -85,6 +85,14 @@ from llm.Qwen4BatchedPrefill import (
     remap_final_mlir_to_stage,
     verify_shift_stage_expert_coeff_order,
 )
+from llm.Qwen3_5StaticVit import (
+    DEFAULT_VIT_BUCKETS,
+    build_static_qwen35_vit,
+    parse_max_patches,
+    replace_vit_in_bmodel,
+    resolve_vit_buckets,
+    verify_static_vit_bmodel,
+)
 from llm.Qwen4Fused4Core import pack_expert_w4
 
 DEFAULT_CAPACITY = 131072
@@ -2174,162 +2182,23 @@ def build_pf_row_gather(ckpt: Path, out_dir: Path, lens=DEFAULT_PF_ROW_GATHER_LE
 
 
 # ---------------------------------------------------------------------------
-# Dynamic 4-Core BF16 Vision Tower (`vit`, compatible with native/src/vision.cpp)
+# Static Multi-Bucket 4-Core BF16 Vision Tower (`vit`, shared Qwen3.5 framework)
 # ---------------------------------------------------------------------------
 
 def build_vit(ckpt: Path, out_dir: Path, max_pixels=DEFAULT_MAX_PIXELS,
-              chip: str = "cv84x6", only_mlir: bool = False):
-    """Build dynamic 4-core BF16 `vit.bmodel` matching `Qwen3_5Converter` & `native/src/vision.cpp`."""
-    _, loc, StringAttr, top, MLIRImporter, Platform = _mlir_env()
-    final_bm = Path(out_dir) / "vit.bmodel"
-    if not only_mlir and final_bm.exists():
-        return final_bm
-
-    cfg = json.loads((Path(ckpt) / "config.json").read_text())
-    tc, vc = _text_cfg(cfg), cfg["vision_config"]
-    hidden_size = int(tc["hidden_size"])
-    patch_size = int(vc["patch_size"])
-    temporal_patch_size = int(vc["temporal_patch_size"])
-    spatial_merge_size = int(vc["spatial_merge_size"])
-    in_channels = int(vc["in_channels"])
-    depth = int(vc["depth"])
-    embed_dim = int(vc["hidden_size"])
-    vnum_heads = int(vc["num_heads"])
-    vhead_dim = embed_dim // vnum_heads
-    vinter = int(vc["intermediate_size"])
-    num_pos_emb = int(vc["num_position_embeddings"])
-    hidden_act = str(vc.get("hidden_act", "gelu_pytorch_tanh"))
-
-    max_pix_area = int(max_pixels[0]) * int(max_pixels[1]) if isinstance(max_pixels, (tuple, list)) else int(max_pixels)
-    pm = patch_size * spatial_merge_size
-    if max_pix_area <= 0 or max_pix_area % (pm * pm) != 0:
-        raise ValueError(f"max_pixels={max_pixels} must be a non-zero multiple of {pm}*{pm}")
-    patches = max_pix_area // (patch_size * patch_size)
-    patch_dim = in_channels * patch_size * patch_size * temporal_patch_size
-    out_tokens = patches // (spatial_merge_size ** 2)
-
-    r = SafetensorsReader(ckpt)
-    vdir = Path(out_dir) / "vit"
-    vdir.mkdir(parents=True, exist_ok=True)
-    vp = "model.visual"
-
-    cos_w, sin_w = _vision_rotary_cos_sin(vhead_dim // 2, patches)
-    wd = {
-        f"{vp}.rotary.cos.weight": cos_w,
-        f"{vp}.rotary.sin.weight": sin_w,
-        f"{vp}.patch_embed.proj.weight": np.ascontiguousarray(r.f32(f"{vp}.patch_embed.proj.weight").reshape(embed_dim, patch_dim).T),
-        f"{vp}.patch_embed.proj.bias": r.f32(f"{vp}.patch_embed.proj.bias"),
-        f"{vp}.pos_embed.weight": r.f32(f"{vp}.pos_embed.weight"),
-        f"{vp}.merger.norm.weight": r.f32(f"{vp}.merger.norm.weight"),
-        f"{vp}.merger.norm.bias": r.f32(f"{vp}.merger.norm.bias"),
-        f"{vp}.merger.linear_fc1.weight": np.ascontiguousarray(r.f32(f"{vp}.merger.linear_fc1.weight").T),
-        f"{vp}.merger.linear_fc1.bias": r.f32(f"{vp}.merger.linear_fc1.bias"),
-        f"{vp}.merger.linear_fc2.weight": np.ascontiguousarray(r.f32(f"{vp}.merger.linear_fc2.weight").T),
-        f"{vp}.merger.linear_fc2.bias": r.f32(f"{vp}.merger.linear_fc2.bias"),
-    }
-    for i in range(depth):
-        bp = f"{vp}.blocks.{i}"
-        for ln in ("norm1", "norm2"):
-            wd[f"{bp}.{ln}.weight"] = r.f32(f"{bp}.{ln}.weight")
-            wd[f"{bp}.{ln}.bias"] = r.f32(f"{bp}.{ln}.bias")
-        for lin in ("attn.proj", "mlp.linear_fc1", "mlp.linear_fc2"):
-            wd[f"{bp}.{lin}.weight"] = np.ascontiguousarray(r.f32(f"{bp}.{lin}.weight").T)
-            wd[f"{bp}.{lin}.bias"] = r.f32(f"{bp}.{lin}.bias")
-        qkv_w = r.f32(f"{bp}.attn.qkv.weight").reshape(3 * embed_dim, embed_dim)
-        qkv_b = r.f32(f"{bp}.attn.qkv.bias").reshape(3 * embed_dim)
-        for idx_s, nm in enumerate(("q", "k", "v")):
-            wd[f"{bp}.attn.{nm}.weight"] = np.ascontiguousarray(qkv_w[idx_s * embed_dim:(idx_s + 1) * embed_dim, :].T)
-            wd[f"{bp}.attn.{nm}.bias"] = np.ascontiguousarray(qkv_b[idx_s * embed_dim:(idx_s + 1) * embed_dim])
-    np.savez(vdir / "vit_top_weights.npz", **wd)
-    del wd
-
-    input_shapes = [[patches, patch_dim], [patches, 2], [patches, 4], [patches, 4, 1]]
-    input_types = ["F32", "INT32", "INT32", "F32"]
-    with MLIRImporter(input_shapes, [[out_tokens, hidden_size]], "vit", Platform.LLM, input_types, weight_file="vit_top_weights.npz") as m:
-        T, ip = m.get_tensor_type, m.insert_point
-
-        def ln_op(x, path):
-            sh = list(x.type.shape)
-            nsh = [1] * (len(sh) - 1) + [sh[-1]]
-            return top.LayerNormOp(
-                T(sh), x, m.create_weight_op(path + ".weight", nsh), m.create_weight_op(path + ".bias", nsh),
-                normalized_shape=[sh[-1]], axis=len(sh) - 1, eps=1e-6, loc=loc(path), ip=ip,
-            ).output
-
-        def mm_op(x, path, w_sh, o_sh):
-            b_sh = [1] * (len(o_sh) - 1) + [o_sh[-1]]
-            return top.MatMulOp(
-                T(o_sh), x, m.create_weight_op(path + ".weight", w_sh), m.create_weight_op(path + ".bias", b_sh),
-                do_relu=False, loc=loc(path), ip=ip,
-            ).output
-
-        in0 = m.create_input_op(loc("input_states"), 0)
-        in1 = m.create_input_op(loc("position_ids"), 1)
-        in2 = m.create_input_op(loc("pos_idx"), 2)
-        in3 = m.create_input_op(loc("pos_weight"), 3)
-
-        x = mm_op(in0, f"{vp}.patch_embed.proj", [patch_dim, embed_dim], [patches, embed_dim])
-        pos_w = m.create_weight_op(f"{vp}.pos_embed.weight", [num_pos_emb, embed_dim])
-        pos_g = top.GatherOp(T([patches, 4, embed_dim]), pos_w, in2, axis=0, loc=loc(f"{vp}.pos_embed"), ip=ip).output
-        pos_m = top.MulOp(T([patches, 4, embed_dim]), [pos_g, in3], loc=loc(f"{vp}.pos_embed.mul"), ip=ip).output
-        pos_s = top.ReduceOp(T([patches, embed_dim]), pos_m, axes=[1], keepdims=False, mode=StringAttr.get("ReduceSum"), loc=loc(f"{vp}.pos_embed.sum"), ip=ip).output
-        x = top.AddOp(T([patches, embed_dim]), [x, pos_s], loc=loc(f"{vp}.pos_embed.add"), ip=ip).output
-
-        def make_rot(tag):
-            rw = m.create_weight_op(f"{vp}.rotary.{tag}.weight", [patches, vhead_dim // 4])
-            g = top.GatherOp(T([patches, 2, vhead_dim // 4]), rw, in1, axis=0, loc=loc(f"{vp}.rotary.{tag}"), ip=ip).output
-            rs = top.ReshapeOp(T([1, patches, 1, vhead_dim // 2]), g, shape=[1, -1, 1, vhead_dim // 2], loc=loc(f"{vp}.rotary.{tag}.reshape"), ip=ip).output
-            return top.TileOp(T([1, patches, 1, vhead_dim]), rs, tile=[1, 1, 1, 2], loc=loc(f"{vp}.rotary.{tag}.tile"), ip=ip).output
-
-        cos_op, sin_op = make_rot("cos"), make_rot("sin")
-        qk_sh, qk_rs = [1, patches, vnum_heads, vhead_dim], [1, -1, vnum_heads, vhead_dim]
-
-        for i in range(depth):
-            bp = f"{vp}.blocks.{i}"
-            n1 = ln_op(x, f"{bp}.norm1")
-            qo = top.ReshapeOp(T(qk_sh), mm_op(n1, f"{bp}.attn.q", [embed_dim, embed_dim], [patches, embed_dim]), shape=qk_rs, loc=loc(f"{bp}.attn.q.reshape"), ip=ip).output
-            ko = top.ReshapeOp(T(qk_sh), mm_op(n1, f"{bp}.attn.k", [embed_dim, embed_dim], [patches, embed_dim]), shape=qk_rs, loc=loc(f"{bp}.attn.k.reshape"), ip=ip).output
-            vo = top.ReshapeOp(T(qk_sh), mm_op(n1, f"{bp}.attn.v", [embed_dim, embed_dim], [patches, embed_dim]), shape=qk_rs, loc=loc(f"{bp}.attn.v.reshape"), ip=ip).output
-            qo = top.RopeOp(T(qk_sh), qo, sin_op, cos_op, force_f32=True, rope_mode=StringAttr.get("contiguous_halves"), loc=loc(f"{bp}.attn.q.rotary"), ip=ip).output
-            ko = top.RopeOp(T(qk_sh), ko, sin_op, cos_op, force_f32=True, rope_mode=StringAttr.get("contiguous_halves"), loc=loc(f"{bp}.attn.k.rotary"), ip=ip).output
-            fa = top.FAttentionOp(
-                T(qk_sh), qo, ko, vo, m.none_op, m.none_op, scale=vhead_dim**-0.5,
-                batch=1, q_head=vnum_heads, kv_head=vnum_heads, dim=vhead_dim,
-                mq=patches, mk=patches, keep_dims=True, loc=loc(f"{bp}.fattention"), ip=ip,
-            ).output
-            fa = top.ReshapeOp(T([patches, embed_dim]), fa, shape=[-1, embed_dim], loc=loc(f"{bp}.fattention.reshape"), ip=ip).output
-            ao = mm_op(fa, f"{bp}.attn.proj", [embed_dim, embed_dim], [patches, embed_dim])
-            x = top.AddOp(T([patches, embed_dim]), [x, ao], loc=loc(f"{bp}.attn.proj.add"), ip=ip).output
-
-            n2 = ln_op(x, f"{bp}.norm2")
-            fc1 = mm_op(n2, f"{bp}.mlp.linear_fc1", [embed_dim, vinter], [patches, vinter])
-            if hidden_act == "gelu_pytorch_tanh":
-                act = top.GELUOp(T([patches, vinter]), fc1, approx_mode=StringAttr.get("tanh"), loc=loc(f"{bp}.mlp.linear_fc1.gelu"), ip=ip).output
-            else:
-                act = top.GELUOp(T([patches, vinter]), fc1, loc=loc(f"{bp}.mlp.linear_fc1.gelu"), ip=ip).output
-            fc2 = mm_op(act, f"{bp}.mlp.linear_fc2", [vinter, embed_dim], [patches, embed_dim])
-            x = top.AddOp(T([patches, embed_dim]), [x, fc2], loc=loc(f"{bp}.mlp.linear_fc2.add"), ip=ip).output
-
-        out_dim = embed_dim * (spatial_merge_size ** 2)
-        m_n = ln_op(x, f"{vp}.merger.norm")
-        m_r = top.ReshapeOp(T([out_tokens, out_dim]), m_n, shape=[-1, out_dim], loc=loc(f"{vp}.merger.linear_fc1.preshape"), ip=ip).output
-        m_1 = mm_op(m_r, f"{vp}.merger.linear_fc1", [out_dim, out_dim], [out_tokens, out_dim])
-        m_a = top.GELUOp(T([out_tokens, out_dim]), m_1, loc=loc(f"{vp}.merger.linear_fc1.gelu"), ip=ip).output
-        m_2 = mm_op(m_a, f"{vp}.merger.linear_fc2", [out_dim, hidden_size], [out_tokens, hidden_size])
-        m.create_return_op([m_2])
-        mlir_path = vdir / "vit.mlir"
-        mlir_path.write_text(m.print_module())
-
-    if only_mlir:
-        return mlir_path
-    target = resolve_chip(chip)
-    subprocess.run([
-        "model_deploy.py", "--mlir", "vit.mlir", "--chip", target, "--num_core", "4",
-        "--quantize", "BF16", "--quant_output", "--dynamic", "--model", str(final_bm.resolve()),
-    ], cwd=vdir, check=True)
-    for p in vdir.glob("*.npz"):
-        p.unlink(missing_ok=True)
-    return final_bm
+              chip: str = "cv84x6", only_mlir: bool = False, vit_buckets=None,
+              keep_profiles: bool = False):
+    """Build weight-shared static multi-bucket 4-core BF16 `vit.bmodel` via `Qwen3_5StaticVit`."""
+    return build_static_qwen35_vit(
+        Path(ckpt),
+        Path(out_dir),
+        max_pixels=max_pixels,
+        buckets=vit_buckets,
+        chip=chip,
+        only_mlir=only_mlir,
+        net_name="vit",
+        keep_profiles=keep_profiles,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2440,6 +2309,13 @@ def build_manifest(cfg: dict, model_name: str, capacity: int, windows,
         "lm_head_argmax": True,
         "lm_head_quantize": lm_head_quantize.lower(),
         "has_vit": has_vit,
+        "vit_static": has_vit,
+        "vit_buckets": list(
+            resolve_vit_buckets(
+                parse_max_patches(cfg, max_pixels),
+                spatial_merge_size=int(cfg["vision_config"]["spatial_merge_size"]),
+            )
+        ) if has_vit else None,
         "max_pixels": [int(max_pixels[0]), int(max_pixels[1])] if has_vit else None,
         "network_count": len(names),
     }
@@ -2656,6 +2532,8 @@ def _main():
     ap.add_argument("--lm_head_name", default="qwen36_lm_head.bmodel")
     ap.add_argument("--base_dir", type=Path, help="Existing 128K W4 shift/PF/ViT stages")
     ap.add_argument("--max_pixels", default="768,768")
+    ap.add_argument("--vit_buckets", default=None,
+                    help="Comma-separated static ViT patch buckets (default: 256,576,768,1024,1536,2304)")
     ap.add_argument("--llm_only", action="store_true")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--model_name", default=None)
@@ -2699,7 +2577,9 @@ def _main():
     elif args.part == "pf_row_gather":
         res = build_pf_row_gather(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.part == "vit":
-        res = build_vit(args.model_path, args.out_dir, max_pixels=max_pix, chip=args.chip, only_mlir=args.only_mlir)
+        vb = [int(x) for x in args.vit_buckets.split(",")] if args.vit_buckets else None
+        res = build_vit(args.model_path, args.out_dir, max_pixels=max_pix, chip=args.chip,
+                        only_mlir=args.only_mlir, vit_buckets=vb)
     elif args.part == "shift_head":
         res = build_shift_head(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
     elif args.part == "shift_tail":
