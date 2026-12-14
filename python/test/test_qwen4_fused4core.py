@@ -46,8 +46,9 @@ from llm.Qwen4BatchedPrefill import (
     verify_stage_expert_coeff_order,
 )
 from llm.Qwen4Fused4Core import (
-    DEFAULT_WINDOWS, Qwen4Fused4CoreConverter, _resolve_prebuilt,
-    add_expert_weights, combine_all, expected_network_names, pack_expert_w4, stage_windows,
+    DEFAULT_WINDOWS, EMBED_BF16_HEADER_BYTES, EMBED_BF16_MAGIC, Qwen4Fused4CoreConverter,
+    _resolve_prebuilt, add_expert_weights, combine_all, expected_network_names,
+    export_embed_bf16_bin, pack_expert_w4, stage_windows,
 )
 from llm.Qwen4Vision import VisionBlock, vision_positions
 
@@ -124,19 +125,24 @@ class Qwen4Fused4CoreTest(unittest.TestCase):
                        "lm_head.weight": torch.arange(512 * 64).reshape(512, 64).float()},
                       root / "model.safetensors")
             single = build_lm_head(root, root, only_mlir=True)
+            self.assertIn("right_transpose = true", single.read_text())
             for b in (2, 4):
                 graph = build_lm_head(root, root, only_mlir=True, batch=b)
                 self.assertNotEqual(single, graph)
                 ir = graph.read_text()
+                self.assertIn("right_transpose = true", ir)
                 self.assertIn(f"tensor<1x{b}x256xf32>", ir)
                 self.assertIn(f"tensor<{b}x128xf32>", ir)
                 self.assertIn(f"tensor<{b}x4x128xf32>", ir)
                 with np.load(single.parent / "w.npz") as one, np.load(graph.parent / "w.npz") as many:
                     self.assertEqual(one.files, many.files)
+                    self.assertEqual(one["lm_w_0"].shape, (128, 64))
                     for key in one.files:
                         np.testing.assert_array_equal(one[key], many[key])
             with self.assertRaises(ValueError):
                 build_lm_head(root, root, only_mlir=True, batch=3)
+            with self.assertRaises(ValueError):
+                build_lm_head(root, root, only_mlir=True, quantize="INT8")
 
     def test_pack_expert_w4_roundtrip_accuracy(self):
         rng = np.random.default_rng(7)
@@ -289,8 +295,8 @@ class Qwen4Fused4CoreTest(unittest.TestCase):
             self.assertEqual(manifest["capacity"], 131072)
             self.assertEqual(manifest["ple_layout"], "cpu_w4")
             self.assertEqual(manifest["ple_file"], "ple_w4.bin")
-            self.assertEqual(manifest["embed_layout"], "cpu_w8")
-            self.assertEqual(manifest["embed_file"], "embed_w8.bin")
+            self.assertEqual(manifest["embed_layout"], "cpu_bf16")
+            self.assertEqual(manifest["embed_file"], "embed_bf16.bin")
             self.assertEqual(manifest["rope_layout"], "cpu")
             self.assertTrue(manifest["lm_head_argmax"])
 
@@ -361,6 +367,15 @@ class Qwen4Fused4CoreTest(unittest.TestCase):
             self.assertEqual(ehdr[:7], (EMBED_W8_MAGIC, 1, 12, 2048, 128, 2080, EMBED_W8_HEADER_BYTES))
             erows = np.frombuffer(eblob[EMBED_W8_HEADER_BYTES:], dtype=np.uint8).reshape(12, 2080)
             np.testing.assert_array_equal(unpack_embed_w8_rows(erows), unpack_embed_w8_rows(pack_embed_w8_rows(emb_t.float().numpy())))
+
+            bf16_bin = export_embed_bf16_bin(root, root / "embed_bf16.bin")
+            bblob = bf16_bin.read_bytes()
+            self.assertEqual(len(bblob), EMBED_BF16_HEADER_BYTES + 12 * 2048 * 2)
+            bhdr = struct.unpack("<7I9I", bblob[:EMBED_BF16_HEADER_BYTES])
+            self.assertEqual(bhdr[:7], (EMBED_BF16_MAGIC, 1, 12, 2048, 0, 4096, EMBED_BF16_HEADER_BYTES))
+            self.assertEqual(bhdr[7:], (0,) * 9)
+            brows = np.frombuffer(bblob[EMBED_BF16_HEADER_BYTES:], dtype=np.uint16).reshape(12, 2048)
+            np.testing.assert_array_equal(brows, emb_t.contiguous().view(torch.uint16).numpy())
 
     def test_mrope_128k_bf16_exact_cpu_formula(self):
         cfg = SimpleNamespace(head_dim=256, rope_parameters={"partial_rotary_factor": 0.25, "rope_theta": 1e7, "mrope_section": [11, 11, 10]})

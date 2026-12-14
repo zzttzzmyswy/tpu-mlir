@@ -187,16 +187,23 @@ class Graph:
             x = self.op('Add', p + 'out', shape, [x, self.linear(z, p + 'down_proj')])
         return [x, *outputs]
 
-    def head(self, cfg, x):
+    def head(self, cfg, x, *, right_transpose=False):
         h, v = cfg['hidden_size'], cfg['vocab_size']
         x = self.norm(x, 'thinker.model.norm', cfg['rms_norm_eps'])
         x = self.op('Reshape', 'last', [1, h], x)
         # Keep the four logit slabs as IO_TAG outputs on device. With
         # 1.30.2-38 private W8 slabs followed by Concat can yield wrong
         # scores. Read back only four (score, index) pairs.
-        weights = vocab_weights(self.r.f32('thinker.lm_head.weight'))
+        raw = self.r.f32('thinker.lm_head.weight')
+        if right_transpose:
+            if raw.shape[0] % 4:
+                raise ValueError("vocabulary size must be divisible by four")
+            weights = [np.ascontiguousarray(w) for w in np.split(raw, 4)]
+        else:
+            weights = vocab_weights(raw)
         parts = [self.op('MatMul', f'p{i}', [1, v//4], x, self.weight(f'w{i}', w),
-                         self.m.none_op) for i, w in enumerate(weights)]
+                         self.m.none_op, right_transpose=right_transpose)
+                 for i, w in enumerate(weights)]
         views = [self.op('Reshape', f'r{i}', [1, 1, v//4], part)
                  for i, part in enumerate(parts)]
         logits = self.op('Concat', 'logits', [1, 4, v//4], views, axis=1)
@@ -217,7 +224,7 @@ def vocab_weights(rows):
     return [np.ascontiguousarray(w.T) for w in np.split(rows, 4)]
 
 
-def build_component(reader, config, part, size, path):
+def build_component(reader, config, part, size, path, *, quant='BF16'):
     text, audio = config['text_config'], config['audio_config']
     d, h = audio['d_model'], text['hidden_size']
     name = 'asr_' + part
@@ -227,7 +234,9 @@ def build_component(reader, config, part, size, path):
         emit(reader, name, audio_shapes(size, d, h), lambda g, *a: g.audio(audio, *a), path)
     elif part == 'lm':
         outputs = [[1, text['vocab_size']//4]] * 4 + [[1, 4], [1, 4]]
-        emit(reader, name, ([[1, 1, h]], outputs), lambda g, x: g.head(text, x), path)
+        use_rt = (quant == 'BF16')
+        emit(reader, name, ([[1, 1, h]], outputs),
+             lambda g, x: g.head(text, x, right_transpose=use_rt), path)
     elif part == 'embed':
         emit(reader, name, ([[1, size]], [[1, size, h]]), Graph.embed, path, ['INT32'])
     else:
@@ -264,9 +273,10 @@ def deploy(path, name, quant, quant_input=True, group_size=128):
 
 
 def plan(encoder, decoder):
-    """Only the dense projections change precision. Keep both LM heads W8."""
+    """Default to native BF16 end-to-end; preserve W8 LM head only for quantized overrides."""
+    lm_quant = 'BF16' if decoder == 'BF16' else 'W8BF16'
     parts = [('conv', 4, 'BF16'), ('embed', 512, 'BF16'),
-             ('lm', 1, 'W8BF16')]
+             ('lm', 1, lm_quant)]
     parts += [('audio', n, encoder) for n in AUDIO]
     for index, _ in enumerate(groups(28)):
         parts += [(f'pf{index}', n, decoder) for n in PREFILL]
@@ -353,7 +363,7 @@ def parse_args(argv=None):
                         help='scratch directory for intermediate MLIR and BModels')
     parser.add_argument('--profiles', type=Path, help='optional directory for per-stage profiles')
     parser.add_argument('--encoder', choices=['BF16', 'W8BF16'], default='BF16')
-    parser.add_argument('--decoder', choices=['W8BF16', 'W4BF16'], default='W8BF16')
+    parser.add_argument('--decoder', choices=['BF16', 'W8BF16', 'W4BF16'], default='BF16')
     parser.add_argument('--group-size', type=int, choices=(32, 64, 128), default=128,
                         help='weights per scale for the quantized projections')
     parser.add_argument('--workers', type=int, default=2, choices=range(1, 5))
@@ -373,7 +383,7 @@ def export(args):
         tag = f'{name}_{size}_{quant}'
         with tempfile.TemporaryDirectory(prefix=tag, dir=root) as scratch:
             path = Path(scratch)
-            build_component(reader, config, part, size, path)
+            build_component(reader, config, part, size, path, quant=quant)
             try:
                 model = deploy(path, name, quant, part not in ('conv', 'embed'), args.group_size)
             except subprocess.CalledProcessError as exc:

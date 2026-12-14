@@ -66,6 +66,8 @@ class ValenGraphs(unittest.TestCase):
     def test_mixed_precision_preserves_outer_text_groups(self):
         from unittest import mock
         import ValenFused4Core as v
+        with mock.patch.object(sys, "argv", ["convert", "ckpt", "out"]):
+            self.assertEqual(v.options().quantize, "BF16")
         with mock.patch.object(sys, "argv", ["convert", "ckpt", "out", "--quantize", "MIXED"]):
             self.assertEqual(v.options().quantize, "MIXED")
         for quant in ("BF16", "W8BF16"):

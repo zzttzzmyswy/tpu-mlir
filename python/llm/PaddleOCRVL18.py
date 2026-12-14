@@ -1,7 +1,8 @@
 """Static PaddleOCR-VL-1.8 for BM1684X2 (tpu-mlir 1.30.2-38).
 
-Run python PaddleOCRVL18.py CHECKPOINT NEW_BUILD_DIR [--decoder W4BF16]
-in a scratch directory. The four-core GQA kernel partitions KV heads, so
+Run python PaddleOCRVL18.py CHECKPOINT NEW_BUILD_DIR
+in a scratch directory. Defaults to native BF16 across vision, prefill, decode,
+and LM head. The four-core GQA kernel partitions KV heads, so
 store each pair twice, adjacent per head. Two layers share a launch and
 four history inputs. Each decode window includes its current token.
 """
@@ -123,22 +124,28 @@ def text(m, r, cfg, group, n, w, weights):
     m.create_return_op([x, *cache])
 
 
-def lm_head(m, r, weights):
+def lm_head(m, r, weights, *, right_transpose=True):
     loc, attr, top, _, _ = dense._mlir_env()
     t, ip = m.get_tensor_type, m.insert_point
     weights["norm.weight"] = r.f32("model.norm.weight")
     x = top.RMSNormOp(t([1, 1024]), m.create_input_op(loc("x"), 0),
                       m.create_weight_op("norm.weight", [1024]), eps=1e-5,
                       loc=loc("norm"), ip=ip).output
-    weights["lm.weight"] = np.ascontiguousarray(r.f32("lm_head.weight").T)
-    logits = top.MatMulOp(t([1, 103424]), x, m.create_weight_op("lm.weight", [1024, 103424]),
-                          m.none_op, loc=loc("lm"), ip=ip).output
+    if right_transpose:
+        weights["lm.weight"] = np.ascontiguousarray(r.f32("lm_head.weight"))
+        w_shape = [103424, 1024]
+    else:
+        weights["lm.weight"] = np.ascontiguousarray(r.f32("lm_head.weight").T)
+        w_shape = [1024, 103424]
+    logits = top.MatMulOp(t([1, 103424]), x, m.create_weight_op("lm.weight", w_shape),
+                          m.none_op, right_transpose=right_transpose,
+                          loc=loc("lm"), ip=ip).output
     am = top.ArgOp(t([1, 1]), t([1, 1]), logits, axis=1, keepdims=True,
                    mode=attr.get("ArgMax"), select_last_index=False, loc=loc("token"), ip=ip)
     m.create_return_op([am.indices])
 
 
-def emit(root, folder, name, size):
+def emit(root, folder, name, size, *, quant="BF16"):
     cfg = json.loads((root / "config.json").read_text())
     validate(cfg)
     r = dense.SafetensorsReader(root)
@@ -167,7 +174,7 @@ def emit(root, folder, name, size):
                              loc=loc("lookup"), ip=m.insert_point).output
             m.create_return_op([x])
         elif name == "lm_head":
-            lm_head(m, r, weights)
+            lm_head(m, r, weights, right_transpose=(quant == "BF16"))
         else:
             text(m, r, cfg, int(name[-1]), n, size, weights)
         (folder / "model.mlir").write_text(m.print_module())
@@ -178,7 +185,7 @@ def build(root, out, job, quant):
     name, size = job
     folder = out / f"{name}_{size}"
     folder.mkdir(parents=True)
-    emit(root, folder, name, size)
+    emit(root, folder, name, size, quant=quant)
     args = ["model_deploy.py", "--mlir", "model.mlir", "--chip", "bm1684x2", "--num_core",
             "4", "--addr_mode", "io_tag", "--quantize", quant, "--model", "part.bmodel"]
     if name not in ("embedding", "vit"):
@@ -278,17 +285,21 @@ def vision(m, r, grid, weights):
     m.create_return_op([linear(x, "mlp_AR.linear_2", n//4)])
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     modes = ("BF16", "W8BF16", "W4BF16")
-    parser.add_argument("--prefill", choices=modes, default="W8BF16")
-    parser.add_argument("--decoder", choices=modes, default="W4BF16",
+    parser.add_argument("--prefill", choices=modes, default="BF16")
+    parser.add_argument("--decoder", choices=modes, default="BF16",
                         help="Decode blocks and ArgMax head")
-    parser.add_argument("--vision", choices=("BF16", "W8BF16"), default="W8BF16")
+    parser.add_argument("--vision", choices=("BF16", "W8BF16"), default="BF16")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
     root, out = args.checkpoint.resolve(), args.output.resolve()
 
     def compile_part(job):
