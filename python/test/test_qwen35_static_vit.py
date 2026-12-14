@@ -14,8 +14,10 @@ from safetensors.numpy import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from llm import Qwen3_5Fused4Core as q35
 from llm import Qwen3_5StaticVit as svit
 from llm import Qwen3_6MoeFused4Core as q36
+from llm import Qwen3_8Fused4Core as q38
 
 
 def _synthetic_qwen35_vit_cfg(depth=2, embed_dim=64, num_heads=4, inter=128,
@@ -183,6 +185,83 @@ class TestQwen35StaticVit(unittest.TestCase):
         self.assertTrue(m["has_vit"])
         self.assertTrue(m["vit_static"])
         self.assertEqual(m["vit_buckets"], [256, 576, 768, 1024, 1536, 2304])
+
+    def test_qwen35_and_qwen38_manifests_record_static_vit_buckets(self):
+        # Qwen3.5-9B (depth=27, embed=1152, hidden=4096) and Qwen3.5-4B (depth=24, embed=1024, hidden=2560)
+        for hidden_size, v_depth, v_embed, v_inter in (
+            (4096, 27, 1152, 4304),
+            (2560, 24, 1024, 4096),
+        ):
+            cfg = _synthetic_qwen35_vit_cfg(
+                depth=v_depth, embed_dim=v_embed, num_heads=16, inter=v_inter,
+                hidden_size=hidden_size, num_pos_emb=2304,
+            )
+            cfg["model_type"] = "qwen3_5"
+            cfg["text_config"].update(intermediate_size=hidden_size * 3, vocab_size=248320)
+            m = q35.build_manifest(
+                cfg, "q35.bmodel", capacity=131072, windows=[256, 131072], include_vit=True
+            )
+            self.assertTrue(m["has_vit"])
+            self.assertTrue(m["vit_static"])
+            self.assertEqual(m["vit_buckets"], [256, 576, 768, 1024, 1536, 2304])
+
+        # Qwen3.8-27B (depth=27, embed=1152, hidden=5120)
+        cfg38 = _synthetic_qwen35_vit_cfg(
+            depth=27, embed_dim=1152, num_heads=16, inter=4304,
+            hidden_size=5120, num_pos_emb=2304,
+        )
+        cfg38["model_type"] = "qwen3_5"
+        cfg38["quantization_config"] = {
+            "quant_method": "auto-round",
+            "packing_format": "auto_round:auto_gptq",
+            "bits": 4,
+            "group_size": 128,
+            "sym": True,
+        }
+        cfg38["text_config"].update(
+            intermediate_size=17408,
+            num_hidden_layers=64,
+            layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 16,
+            num_attention_heads=24,
+            num_key_value_heads=4,
+            head_dim=256,
+            linear_num_key_heads=16,
+            linear_num_value_heads=48,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            linear_conv_kernel_dim=4,
+            vocab_size=248320,
+            mtp_num_hidden_layers=1,
+            mtp_use_dedicated_embeddings=False,
+            rms_norm_eps=1e-6,
+            max_position_embeddings=262144,
+        )
+        m38 = q38.manifest(cfg38, "W4BF16")
+        self.assertTrue(m38["has_vit"])
+        self.assertTrue(m38["vit_static"])
+        self.assertEqual(m38["vit_buckets"], [256, 576, 768, 1024, 1536, 2304])
+
+    def test_static_vit_mlir_for_qwen35_4b_and_qwen38_27b_dimensions(self):
+        for hidden_size, v_depth, v_embed, v_inter in (
+            (2560, 2, 1024, 4096),   # Qwen3.5-4B visual dims (2-layer fast check)
+            (5120, 2, 1152, 4304),   # Qwen3.8-27B visual dims (2-layer fast check)
+        ):
+            cfg = _synthetic_qwen35_vit_cfg(
+                depth=v_depth, embed_dim=v_embed, num_heads=16, inter=v_inter,
+                hidden_size=hidden_size, num_pos_emb=256,
+            )
+            with tempfile.TemporaryDirectory() as td:
+                ckpt = Path(td) / "ckpt"
+                out = Path(td) / "out"
+                _write_synthetic_vit_ckpt(ckpt, cfg)
+                mlirs = q35.build_vit(
+                    ckpt, out, max_pixels=(256, 256), vit_buckets=[64, 128, 256], only_mlir=True
+                )
+                self.assertEqual(len(mlirs), 3)
+                for p, n in zip(mlirs, [256, 128, 64]):
+                    txt = p.read_text()
+                    self.assertIn(f"tensor<{n // 4}x{hidden_size}xf32>", txt)
+                    self.assertIn("attention_mask.tile", txt)
 
 
 if __name__ == "__main__":

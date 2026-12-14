@@ -220,17 +220,15 @@ def checksums(folder):
 
 
 def validate_layout(info):
-    # model_tool omits addr mode for dynamic networks. ViT alone is dynamic.
+    # All networks (including static multi-bucket ViT) must be 4-core static addr mode 2.
     blocks = re.split(r'^net [0-9]+: ', info, flags=re.M)[1:]
     if not blocks or not re.search(r'^host mem size: 0 ', info, re.M):
         raise ValueError('Missing networks or nonzero CPU memory')
     for block in blocks:
         if set(re.findall(r'core num: ([0-9]+)', block)) != {'4'}:
             raise ValueError('All networks require four cores')
-        if block.startswith('[vit]') and 'dynamic' in block.splitlines()[0]:
-            continue
         if 'static' not in block.splitlines()[0] or not re.search(r'^addr mode: 2$', block, re.M):
-            raise ValueError('All text networks require static address mode 2')
+            raise ValueError('All networks including vit require static address mode 2')
 
 
 def combine(ckpt, folder, parts, lm):

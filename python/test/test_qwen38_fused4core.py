@@ -71,6 +71,8 @@ class ExportTest(unittest.TestCase):
             self.assertEqual(m["network_count"], 153)
             self.assertEqual(m["mtp_seed_norm"], "mtp_norm.bin")
             self.assertTrue(m["has_vit"])
+            self.assertTrue(m["vit_static"])
+            self.assertEqual(m["vit_buckets"], [256, 576, 768, 1024, 1536, 2304])
             self.assertTrue(all(mq >= 256 for mq, _ in m["fa_causal_configs"]))
             self.assertEqual(m["indexer"], "qwen38-dense-fused4")
             self.assertEqual(m["lm_head_quantize"], lm.lower())
@@ -88,15 +90,19 @@ class ExportTest(unittest.TestCase):
             self.assertEqual(list(sums), ["embed_w8.bin"])
             self.assertEqual(sums["embed_w8.bin"]["md5"], "900150983cd24fb0d6963f7d28e17f72")
 
-    def test_dynamic_vit_has_no_static_address_mode(self):
+    def test_all_networks_including_vit_require_static_addr_mode_2(self):
         example = ('net 0: [qwen35_shift_head]  static\naddr mode: 2\nstage 0, core num: 4\n'
-                   'net 1: [vit]  dynamic\nstage 0, core num: 4\nhost mem size: 0 (weight: 0)\n')
+                   'net 1: [vit]  static\naddr mode: 2\nstage 0, core num: 4\nhost mem size: 0 (weight: 0)\n')
         self.q.validate_layout(example)
+        dynamic_vit = ('net 0: [qwen35_shift_head]  static\naddr mode: 2\nstage 0, core num: 4\n'
+                       'net 1: [vit]  dynamic\nstage 0, core num: 4\nhost mem size: 0 (weight: 0)\n')
+        with self.assertRaises(ValueError):
+            self.q.validate_layout(dynamic_vit)
         for wrong in ('addr mode: 1', '', 'addr mode: 0'):
             with self.assertRaises(ValueError):
-                self.q.validate_layout(example.replace('addr mode: 2', wrong))
+                self.q.validate_layout(example.replace('addr mode: 2', wrong, 1))
         with self.assertRaises(ValueError):
-            self.q.validate_layout(example.replace('core num: 4', 'core num: 1'))
+            self.q.validate_layout(example.replace('core num: 4', 'core num: 1', 1))
 
     def test_stage_rebinding_maps_both_fa_boundaries(self):
         for source, target in [('qwen35_shift_stage_0', 'qwen35_shift_stage_14'),

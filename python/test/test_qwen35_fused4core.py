@@ -501,8 +501,13 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
                 fam_mlirs = build_pf_fa(ckpt, out, configs=((4, 64),), only_mlir=True)
                 self.assertEqual(len(fam_mlirs), 1)
 
-                vit_mlir = build_vit(ckpt, out, max_pixels=(256, 256), only_mlir=True)
-                self.assertIn("model.visual.merger.linear_fc2", vit_mlir.read_text())
+                vit_mlirs = build_vit(ckpt, out, max_pixels=(256, 256), only_mlir=True)
+                self.assertIsInstance(vit_mlirs, list)
+                self.assertGreaterEqual(len(vit_mlirs), 1)
+                for vm in vit_mlirs:
+                    vtxt = vm.read_text()
+                    self.assertIn("model.visual.merger.linear_fc2", vtxt)
+                    self.assertIn("attention_mask.tile", vtxt)
 
     def test_gdn_c32_schur_apply_bf16_numerical_accuracy(self):
         try:
