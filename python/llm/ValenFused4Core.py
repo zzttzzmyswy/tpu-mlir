@@ -1,11 +1,11 @@
 """Static Valen-Decision-1.5-0.8B on BM1684X2.
 
-python ValenFused4Core.py CHECKPOINT OUTPUT [--quantize MIXED]
+python ValenFused4Core.py CHECKPOINT OUTPUT [--quantize BF16]
 Each block spans three linear-attention layers and one full-attention
 layer. All blocks consume a real bbox_blocks mask and M-RoPE. No KV,
 decode graph or linear state survives a decision request. The vision tower
-uses FP16 math with an on-device BF16 cast. MIXED keeps the first and
-last text groups in BF16 and quantizes the four inner groups to W8BF16.
+uses FP16 math with an on-device BF16 cast. Defaults to full native BF16
+for all six text groups (MIXED/W8BF16 remain optional overrides).
 """
 from __future__ import annotations
 

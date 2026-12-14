@@ -49,3 +49,7 @@ class TestStaticVL(unittest.TestCase):
                              list(range(512, 2049, 256)))
             self.assertIn((f"dec{i}", 1280), jobs)
             self.assertIn((f"dec{i}", 2048), jobs)
+
+    def test_defaults_are_native_bf16(self):
+        args = vl.parse_args(["ckpt", "out"])
+        self.assertEqual((args.vision, args.prefill, args.decoder), ("BF16", "BF16", "BF16"))

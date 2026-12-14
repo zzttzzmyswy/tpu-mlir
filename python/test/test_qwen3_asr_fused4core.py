@@ -70,13 +70,18 @@ class TestAsr(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config = dict(audio_config=dict(d_model=896),
                           text_config=dict(hidden_size=16, vocab_size=512, rms_norm_eps=1.e-6))
-            self.asr.build_component(Weights(), config, 'lm', 1, Path(tmp))
+            self.asr.build_component(Weights(), config, 'lm', 1, Path(tmp), quant='BF16')
             graph = (Path(tmp) / 'asr_lm.mlir').read_text()
             self.assertEqual(graph.count('"top.MatMul"'), 4)
+            self.assertIn('right_transpose = true', graph)
             self.assertIn('tensor<1x4x128xf32>', graph)
             self.assertIn('mode = "ArgMax"', graph)
             self.assertRegex(graph, r'return .*%values, %indices')
             self.assertEqual(graph.split('return ')[1].split(' : ')[0].count(','), 5)
+            with np.load(Path(tmp) / 'w.npz') as weights:
+                for i in range(4):
+                    self.assertEqual(weights[f'w{i}'].shape, (128, 16))
+            self.asr.build_component(Weights(), config, 'lm', 1, Path(tmp), quant='W8BF16')
             with np.load(Path(tmp) / 'w.npz') as weights:
                 for i in range(4):
                     self.assertEqual(weights[f'w{i}'].shape, (16, 128))
@@ -91,7 +96,10 @@ class TestAsr(unittest.TestCase):
 
     def test_quantization_group_size(self):
         args = ['--checkpoint=x', '--output=asr.bmodel']
-        self.assertEqual(self.asr.parse_args(args).group_size, 128)
+        parsed = self.asr.parse_args(args)
+        self.assertEqual(parsed.encoder, 'BF16')
+        self.assertEqual(parsed.decoder, 'BF16')
+        self.assertEqual(parsed.group_size, 128)
         self.assertEqual(self.asr.parse_args(args + ['--group-size=32']).group_size, 32)
 
     def test_cli_rejects_unsafe_build_options(self):
@@ -104,6 +112,9 @@ class TestAsr(unittest.TestCase):
             self.asr.validate_config({'model_type': 'qwen3'})
 
     def test_quantization_matrix(self):
+        bf16_plan = self.asr.plan('BF16', 'BF16')
+        self.assertIn(('lm', 1, 'BF16'), bf16_plan)
+        self.assertTrue(all(q == 'BF16' for _, _, q in bf16_plan))
         plan = self.asr.plan('W8BF16', 'W4BF16')
         self.assertEqual([n for name, n, q in plan if name == 'audio' and q == 'W8BF16'],
                          [5, 10, 20, 30, 38])
