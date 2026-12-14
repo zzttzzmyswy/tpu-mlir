@@ -357,10 +357,10 @@ class TestShiftStageCoeffOrderAndManifest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             (base / "config.json").write_text(json.dumps({"layer_types": ["linear_attention"] * 40}))
-            for field, value in (("network_count", 204), ("lm_head_quantize", "w8bf16"),
+            for field, value in (("network_count", 204), ("lm_head_quantize", "int2"),
                                  ("windows", [64, 256]), ("capacity", 32768)):
                 manifest = dict(network_count=101, windows=list(q36.DEFAULT_WINDOWS),
-                                lm_head_quantize="w4bf16", capacity=131072, has_vit=True)
+                                lm_head_quantize="bf16", capacity=131072, has_vit=True)
                 manifest[field] = value
                 (base / "model-manifest.json").write_text(json.dumps(manifest))
                 with self.assertRaisesRegex(ValueError, "101"):
@@ -386,8 +386,10 @@ class TestShiftStageCoeffOrderAndManifest(unittest.TestCase):
                         self.assertEqual(text.count('"top.RecurrentGatedDeltaRule"'), batch)
                     if kind == "fa":
                         self.assertIn("top.FAttentionLse", text)
-                lm = q36.build_lm_head(ckpt, Path(td), "W4BF16", only_mlir=True, batch=batch)
-                self.assertIn(f"qwen36_lm_head_b{batch}", lm.read_text())
+                lm = q36.build_lm_head(ckpt, Path(td), only_mlir=True, batch=batch)
+                lm_txt = lm.read_text()
+                self.assertIn(f"qwen36_lm_head_b{batch}", lm_txt)
+                self.assertIn("right_transpose = true", lm_txt)
             with self.assertRaises(ValueError):
                 q36._batch_mlir(ckpt, Path(td), "gdn", 3, 64)
 
@@ -450,7 +452,10 @@ class TestShiftStageCoeffOrderAndManifest(unittest.TestCase):
         self.assertIn("vit", names_vl)
         self.assertNotIn("vit", names_llm)
 
-        mf = q36.build_manifest(cfg, "qwen36.bmodel", 131072, q36.DEFAULT_WINDOWS, lm_head_quantize="W8BF16")
+        mf = q36.build_manifest(cfg, "qwen36.bmodel", 131072, q36.DEFAULT_WINDOWS)
+        self.assertEqual(mf["lm_head_quantize"], "bf16")
+        self.assertEqual(mf["embed_layout"], "cpu_bf16")
+        self.assertEqual(mf["embed_file"], "embed_bf16.bin")
         self.assertEqual(mf["indexer"], "qwen36-moe-fused4")
         self.assertTrue(mf["split_k_fa"])
         self.assertEqual(mf["split_k_mode"], "even_odd_lse")

@@ -33,6 +33,8 @@ from llm.Qwen3_5Fused4Core import (
     DEFAULT_GDN_LENS,
     DEFAULT_PREFILL_LENS,
     DEFAULT_WINDOWS,
+    EMBED_BF16_HEADER_BYTES,
+    EMBED_BF16_MAGIC,
     EMBED_W8_HEADER_BYTES,
     EMBED_W8_MAGIC,
     Qwen3_5Fused4CoreConverter,
@@ -52,6 +54,7 @@ from llm.Qwen3_5Fused4Core import (
     combine_all,
     default_fa_mask_configs,
     expected_network_names,
+    export_embed_bf16_bin,
     export_embed_w8_bin,
     fuse_linear_specs,
     load_linear_spec,
@@ -245,6 +248,33 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
         self.assertEqual(fused[0], "w4")
         np.testing.assert_allclose(_dequant_a16(*fused[1:]), np.concatenate([ref1, ref2], axis=0), rtol=0, atol=1e-6)
 
+    def test_embed_bf16_binary_export_embf_v1_bit_exact(self):
+        """Verify EMBF v1 64B header protocol and bit-exact BF16 rows across vocab/hidden sizes."""
+        for vocab, hidden in ((16, 2560), (19, 4096), (24, 2048)):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = {"model_type": "qwen3_5", "text_config": {"vocab_size": vocab, "hidden_size": hidden}}
+                (root / "config.json").write_text(json.dumps(cfg))
+                rng = torch.Generator().manual_seed(vocab * 10000 + hidden)
+                emb = torch.randn(vocab, hidden, generator=rng).bfloat16()
+                emb[0] = 0.0
+                emb[-1] = -3.25
+                save_file({"model.language_model.embed_tokens.weight": emb}, str(root / "model.safetensors"))
+
+                out = export_embed_bf16_bin(root, root / "embed_bf16.bin", chunk_rows=7)
+                blob = out.read_bytes()
+                stride = hidden * 2
+                self.assertEqual(len(blob), EMBED_BF16_HEADER_BYTES + vocab * stride)
+                hdr = struct.unpack("<7I36x", blob[:EMBED_BF16_HEADER_BYTES])
+                self.assertEqual(hdr, (EMBED_BF16_MAGIC, 1, vocab, hidden, 0, stride, EMBED_BF16_HEADER_BYTES))
+                self.assertEqual(blob[:4], b"EMBF")
+                self.assertEqual(blob[28:64], bytes(36))
+                got_u16 = np.frombuffer(blob[EMBED_BF16_HEADER_BYTES:], dtype=np.uint16).reshape(vocab, hidden)
+                ref_u16 = emb.contiguous().view(torch.uint16).numpy()
+                np.testing.assert_array_equal(got_u16, ref_u16)
+                # Idempotent re-export returns existing verified file cleanly.
+                self.assertEqual(export_embed_bf16_bin(root, root / "embed_bf16.bin", chunk_rows=7), out)
+
     def test_embed_w8_binary_export_both_hidden_sizes(self):
         for hidden in (2560, 4096):
             with tempfile.TemporaryDirectory() as tmp:
@@ -388,6 +418,9 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
             self.assertTrue(manifest["tie_word_embeddings"])
             self.assertEqual(manifest["hidden_size"], 2560)
             self.assertEqual(manifest["gdn_chunk_size"], 32)
+            self.assertEqual(manifest["embed_layout"], "cpu_bf16")
+            self.assertEqual(manifest["embed_file"], "embed_bf16.bin")
+            self.assertEqual(manifest["lm_head_quantize"], "bf16")
             self.assertTrue((out_dir / "config/config.json").is_file())
             self.assertTrue((out_dir / "config/tokenizer.json").is_file())
 
@@ -473,6 +506,7 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
                     lm = build_lm_head(ckpt, out, only_mlir=True, batch=batch).read_text()
                     self.assertIn(f"tensor<1x{batch}x256xf32>", lm)
                     self.assertIn(f"tensor<{batch}x4xf32>", lm)
+                    self.assertIn("right_transpose = true", lm)
 
                 head_mlirs = build_shift_head(ckpt, out, prefill_lens=(4,), only_mlir=True)
                 self.assertEqual(len(head_mlirs), 8)  # 1 dec + 7 prefill
@@ -491,6 +525,12 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
                 lm_txt = lm_mlir.read_text()
                 self.assertIn("final_norm", lm_txt)
                 self.assertIn("top.Arg", lm_txt)
+                self.assertIn("right_transpose = true", lm_txt)
+                self.assertIn("tensor<16x256xf32>", lm_txt)
+                # Explicit legacy W8BF16 still uses right_transpose = false ([hidden, chunk]).
+                lm_w8 = build_lm_head(ckpt, out / "w8_legacy", quantize="W8BF16", only_mlir=True).read_text()
+                self.assertNotIn("right_transpose = true", lm_w8)
+                self.assertIn("tensor<256x16xf32>", lm_w8)
 
                 gdn_mlirs = build_pf_gdn(ckpt, out, lens=(4, 16, 64), chunk_size=32, only_mlir=True)
                 self.assertEqual(len(gdn_mlirs), 3)

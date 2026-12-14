@@ -770,6 +770,61 @@ def _strip_net_from_bmodel_inplace(path: Path, drop_net_name: str = "vit") -> in
     return n_total - 1
 
 
+def replace_nets_in_bmodel(
+    base_bmodel: Path,
+    new_net_bmodels: Sequence[Path],
+    out_bmodel: Path,
+    *,
+    drop_net_names: Sequence[str],
+    work_dir: Path | None = None,
+) -> None:
+    """Incrementally replace selected subnets inside a multi-net BModel via `model_tool --combine`.
+
+    Preserves every untouched subnet's command streams, weights, and shared-weight aliases with
+    zero recompilation and zero coefficient duplication.
+    """
+    base_bmodel = Path(base_bmodel).resolve()
+    out_bmodel = Path(out_bmodel).resolve()
+    out_bmodel.parent.mkdir(parents=True, exist_ok=True)
+    new_paths = [Path(p).resolve() for p in new_net_bmodels]
+    if not new_paths:
+        raise ValueError("new_net_bmodels must not be empty")
+
+    tmp_parent = Path(work_dir) if work_dir is not None else out_bmodel.parent
+    tmp_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=tmp_parent, prefix="replace_nets_") as td:
+        tdir = Path(td)
+        base_copy = tdir / "base_stripped.bmodel"
+        shutil.copyfile(base_bmodel, base_copy)
+        for name in drop_net_names:
+            _strip_net_from_bmodel_inplace(base_copy, drop_net_name=name)
+        _dedup_or_restore_coeff_refs(base_copy, restore=False)
+
+        copied_new: list[Path] = []
+        for idx, src in enumerate(new_paths):
+            dst = tdir / f"new_{idx}.bmodel"
+            shutil.copyfile(src, dst)
+            copied_new.append(dst)
+
+        if len(copied_new) == 1:
+            merged_new = copied_new[0]
+        else:
+            merged_new = tdir / "new_merged.bmodel"
+            subprocess.run(
+                ["model_tool", "--combine", *map(str, copied_new), "-o", str(merged_new)],
+                check=True,
+            )
+        _dedup_or_restore_coeff_refs(merged_new, restore=False)
+
+        nvme_out = tdir / out_bmodel.name
+        subprocess.run(
+            ["model_tool", "--combine", str(base_copy), str(merged_new), "-o", str(nvme_out)],
+            check=True,
+        )
+        _dedup_or_restore_coeff_refs(nvme_out, restore=True)
+        shutil.copyfile(nvme_out, out_bmodel)
+
+
 def replace_vit_in_bmodel(
     base_bmodel: Path,
     new_vit_bmodel: Path,
@@ -784,35 +839,112 @@ def replace_vit_in_bmodel(
     Leaves every other LLM subnet's command streams, weights, and shared-weight links
     100% untouched (zero recompilation, zero weight duplication).
     """
-    base_bmodel = Path(base_bmodel).resolve()
-    new_vit_bmodel = Path(new_vit_bmodel).resolve()
-    out_bmodel = Path(out_bmodel).resolve()
-    out_bmodel.parent.mkdir(parents=True, exist_ok=True)
-
     verify_static_vit_bmodel(new_vit_bmodel, expected_buckets=expected_buckets, net_name=net_name)
-
-    tmp_parent = Path(work_dir) if work_dir is not None else out_bmodel.parent
-    tmp_parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=tmp_parent, prefix="replace_vit_") as td:
-        tdir = Path(td)
-        llm_only = tdir / "llm_only.bmodel"
-        vit_copy = tdir / "vit_static.bmodel"
-        shutil.copyfile(base_bmodel, llm_only)
-        shutil.copyfile(new_vit_bmodel, vit_copy)
-
-        _strip_net_from_bmodel_inplace(llm_only, drop_net_name=net_name)
-        _dedup_or_restore_coeff_refs(llm_only, restore=False)
-        _dedup_or_restore_coeff_refs(vit_copy, restore=False)
-
-        subprocess.run(
-            ["model_tool", "--combine", str(llm_only), str(vit_copy), "-o", str(out_bmodel)],
-            check=True,
-        )
-        _dedup_or_restore_coeff_refs(out_bmodel, restore=True)
-
+    replace_nets_in_bmodel(
+        base_bmodel,
+        [new_vit_bmodel],
+        out_bmodel,
+        drop_net_names=[net_name],
+        work_dir=work_dir,
+    )
     return verify_replaced_bmodel(
         base_bmodel, out_bmodel, expected_buckets=expected_buckets, net_name=net_name
     )
+
+
+def verify_replaced_lm_head_bmodel(
+    old_bmodel: Path,
+    new_bmodel: Path,
+    *,
+    lm_net_names: Sequence[str],
+) -> dict:
+    """Verify full-BModel static gate, 100% non-lm_head invariance, and shared BF16 lm_head coeff."""
+    _, _, _, old_nets = _read_bmodel_header(Path(old_bmodel))
+    _, _, _, new_nets = _read_bmodel_header(Path(new_bmodel))
+    lm_set = set(lm_net_names)
+
+    old_by = {n.Name().decode(): n for n in old_nets}
+    new_by = {n.Name().decode(): n for n in new_nets}
+    if set(old_by) != set(new_by):
+        raise ValueError(
+            f"Net inventory changed: missing={set(old_by) - set(new_by)}, extra={set(new_by) - set(old_by)}"
+        )
+    if not lm_set.issubset(new_by):
+        raise ValueError(f"Missing expected lm_head nets: {sorted(lm_set - set(new_by))}")
+
+    for name, net in new_by.items():
+        for j in range(net.ParameterLength()):
+            p = net.Parameter(j)
+            if p.IsDynamic():
+                raise ValueError(f"Replaced BModel contains dynamic subnet: {name}[{j}]")
+            if p.CpuMemSize() != 0:
+                raise ValueError(f"Replaced BModel has non-zero host/cpu mem: {name}[{j}]")
+
+    untouched_checked = 0
+    for name, onet in old_by.items():
+        if name in lm_set:
+            continue
+        nnet = new_by[name]
+        if onet.AddrMode() != nnet.AddrMode() or onet.ParameterLength() != nnet.ParameterLength():
+            raise ValueError(f"Non-lm_head net {name} metadata changed")
+        for j in range(onet.ParameterLength()):
+            op, np_ = onet.Parameter(j), nnet.Parameter(j)
+            if op.CoreNum() != np_.CoreNum() or op.IsDynamic() != np_.IsDynamic():
+                raise ValueError(f"Non-lm_head net {name}[{j}] core/dynamic changed")
+            ocm, ncm = op.CoeffMem(), np_.CoeffMem()
+            if bool(ocm) != bool(ncm):
+                raise ValueError(f"Non-lm_head net {name}[{j}] coeff_mem presence changed")
+            if ocm:
+                if (ocm.CheckCodeAsNumpy().tobytes() != ncm.CheckCodeAsNumpy().tobytes()
+                        or int(ocm.BinaryCoeff().Size()) != int(ncm.BinaryCoeff().Size())):
+                    raise ValueError(f"Non-lm_head net {name}[{j}] coeff_mem changed")
+            if _stage_cmd_groups(op) != _stage_cmd_groups(np_):
+                raise ValueError(f"Non-lm_head net {name}[{j}] cmd_groups changed")
+        untouched_checked += 1
+
+    coeff_ref = None
+    lm_reports = {}
+    for name in lm_net_names:
+        net = new_by[name]
+        if net.AddrMode() != 2 or net.ParameterLength() != 1:
+            raise ValueError(f"{name}: expected addr_mode=2 and 1 stage, got {net.AddrMode()}/{net.ParameterLength()}")
+        p = net.Parameter(0)
+        if p.CoreNum() != 4 or p.IsDynamic() or p.CpuMemSize() != 0:
+            raise ValueError(f"{name}: expected 4-core static zero-cpu stage")
+        cm = p.CoeffMem()
+        if not cm:
+            raise ValueError(f"{name}: missing coeff_mem")
+        bc = cm.BinaryCoeff()
+        sig = (int(bc.Start()), int(bc.Size()), cm.CheckCodeAsNumpy().tobytes().hex())
+        if coeff_ref is None:
+            coeff_ref = sig
+        elif sig != coeff_ref:
+            raise ValueError(f"{name}: duplicated lm_head coeff_mem {sig} != {coeff_ref}")
+        cg = _stage_cmd_groups(p)
+        if len(cg) != 4 or len({g[0] for g in cg}) != 1:
+            raise ValueError(f"{name}: asymmetric 4-core cmd_groups {cg}")
+        lm_reports[name] = {
+            "addr_mode": int(net.AddrMode()),
+            "ctx_size": int(p.CtxSize()),
+            "cmd_groups_per_core": [g[0] for g in cg],
+            "bdc_per_core": [g[1] for g in cg],
+            "gdma_per_core": [g[2] for g in cg],
+        }
+
+    assert coeff_ref is not None
+    return {
+        "network_count": len(new_by),
+        "untouched_subnets_verified": untouched_checked,
+        "dynamic_subnet_count": 0,
+        "host_mem_bytes": 0,
+        "lm_head_coeff_start": coeff_ref[0],
+        "lm_head_coeff_size": coeff_ref[1],
+        "lm_head_coeff_check_code": coeff_ref[2],
+        "lm_head_nets": lm_reports,
+        "old_size_bytes": Path(old_bmodel).stat().st_size,
+        "new_size_bytes": Path(new_bmodel).stat().st_size,
+        "delta_bytes": Path(new_bmodel).stat().st_size - Path(old_bmodel).stat().st_size,
+    }
 
 
 def verify_replaced_bmodel(
