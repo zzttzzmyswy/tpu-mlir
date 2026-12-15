@@ -200,6 +200,28 @@ def unpack_gptq_int4(qweight: torch.Tensor, qzeros: torch.Tensor, scales: torch.
     return qw, sc, qz
 
 
+def unpack_compressed_tensors_int4(weight_packed: torch.Tensor, weight_scale: torch.Tensor,
+                                   weight_shape: torch.Tensor | None = None):
+    """Unpack compressed-tensors symmetric INT4-g128 (`int32 [N, K//8]`, `bf16/f32 [N, K//G]`)
+    directly into `top.A16MatMulOp` (`uint8 [N, K//2]`, `float32 [N, K//G]`, `uint8 [N, K//G]`)
+    with zero re-quantization (symmetric zero-point = 8)."""
+    wp = np.ascontiguousarray(weight_packed.to(torch.int32).numpy(), dtype="<i4")
+    if wp.ndim != 2:
+        raise ValueError(f"Expected 2D weight_packed, got {wp.shape}")
+    n_out, k_packed = wp.shape
+    k_in = k_packed * 8
+    if weight_shape is not None:
+        sh = [int(x) for x in weight_shape.tolist()]
+        if sh != [n_out, k_in]:
+            raise ValueError(f"weight_shape {sh} != unpacked {(n_out, k_in)}")
+    qw = np.ascontiguousarray(wp.view(np.uint8).reshape(n_out, k_packed * 4))
+    sc = np.ascontiguousarray(weight_scale.float().numpy())
+    if sc.ndim != 2 or sc.shape[0] != n_out or k_in % sc.shape[1] != 0:
+        raise ValueError(f"Incompatible weight_scale shape {sc.shape} for {(n_out, k_in)}")
+    qz = np.full(sc.shape, 8, dtype=np.uint8)
+    return qw, sc, qz
+
+
 def load_linear_spec(reader: SafetensorsReader, key: str, quant_cfg: dict | None = None):
     """Load one Linear layer as pre-quantized W4 tuple or plain FP32 transposed matrix."""
     if reader.exists(key + ".qweight"):
@@ -212,6 +234,18 @@ def load_linear_spec(reader: SafetensorsReader, key: str, quant_cfg: dict | None
             reader.pt(key + ".qzeros"),
             reader.pt(key + ".scales"),
             zero_offset=zero_off,
+        )
+        return ("w4", qw, sc, qz)
+    if reader.exists(key + ".weight_packed"):
+        if reader.exists(key + ".weight_g_idx"):
+            raise ValueError(f"Unsupported compressed-tensors g_idx on {key}")
+        if reader.exists(key + ".weight_zero_point"):
+            raise ValueError(f"Unsupported asymmetric compressed-tensors zero_point on {key}")
+        w_shape = reader.pt(key + ".weight_shape") if reader.exists(key + ".weight_shape") else None
+        qw, sc, qz = unpack_compressed_tensors_int4(
+            reader.pt(key + ".weight_packed"),
+            reader.pt(key + ".weight_scale"),
+            w_shape,
         )
         return ("w4", qw, sc, qz)
     w = reader.f32(key + ".weight")
@@ -298,7 +332,30 @@ def _rotary_dim(tc: dict) -> int:
 
 
 def _is_prequantized(reader: SafetensorsReader) -> bool:
-    return reader.exists("model.language_model.layers.0.mlp.gate_proj.qweight")
+    key = "model.language_model.layers.0.mlp.gate_proj"
+    return reader.exists(key + ".qweight") or reader.exists(key + ".weight_packed")
+
+
+def bf16_qtable_lines(meta: dict, *, prequantized: bool = True) -> list[str]:
+    """Return BF16 quantize-table lines for native-float projections in a pre-quantized checkpoint.
+
+    Upstream AutoRound checkpoints (e.g. Qwen3.8-27B) keep small sensitive linear layers such as
+    `linear_attn.in_proj_a/b` as native BF16 `.weight` tensors while quantizing the rest to INT4.
+    Emitting them in `--quantize_table` prevents `model_deploy.py --quantize W4BF16` from
+    down-quantizing them. Fully INT4 checkpoints (Qwen3.5-9B/4B) or unquantized BF16 checkpoints
+    compiled with W4BF16 (`prequantized=False`) return an empty list.
+    """
+    if not prequantized:
+        return []
+    return [f"{name} BF16\n" for name, spec in meta.items() if spec[0] == "f32"]
+
+
+def _write_qtable(path: Path, q_lines: list[str]) -> Path | None:
+    if not q_lines:
+        path.unlink(missing_ok=True)
+        return None
+    path.write_text("".join(q_lines))
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -1077,16 +1134,20 @@ def _fold_bmodel(acc_bm: Path, bm_path: Path, work_dir: Path):
 
 
 def _deploy_and_remap(sub: Path, mlir_text: str, net_name: str,
-                      stage_final: Path, stage_npz_abs: str, out_bm: Path, target: str):
+                      stage_final: Path, stage_npz_abs: str, out_bm: Path, target: str,
+                      qtable: Path | None = None):
     """Run model_deploy up to final.mlir, remap weights to stage coeff_mem, and codegen."""
     sub.mkdir(parents=True, exist_ok=True)
     (sub / f"{net_name}.mlir").write_text(mlir_text)
     tmp_bm = sub / f"{net_name}_raw.bmodel"
-    subprocess.run([
+    cmd = [
         "model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
         "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric",
         "--quant_input", "--quant_output", "--model", str(tmp_bm.resolve()),
-    ], cwd=sub, check=True)
+    ]
+    if qtable is not None:
+        cmd.extend(["--quantize_table", str(qtable.resolve())])
+    subprocess.run(cmd, cwd=sub, check=True)
     tmp_bm.unlink(missing_ok=True)
     pf_final = sub / f"{net_name}_{target}_w4bf16_final.mlir"
     rm_mlir = sub / f"{net_name}_remapped.mlir"
@@ -1109,7 +1170,8 @@ def _deploy_and_remap(sub: Path, mlir_text: str, net_name: str,
 
 def _build_and_fold_lin_prefill(lid: int, sdir: Path, stage_final: Path | None, stage_npz: str | None,
                                 acc_bm: Path, meta: dict, cfg: dict, prefill_lens,
-                                target: str, platform, only_mlir: bool, mlirs: list):
+                                target: str, platform, only_mlir: bool, mlirs: list,
+                                qtable: Path | None = None):
     loc, _, top, MLIRImporter, _ = _mlir_env()
     tc = _text_cfg(cfg)
     hidden = int(tc["hidden_size"])
@@ -1136,7 +1198,7 @@ def _build_and_fold_lin_prefill(lid: int, sdir: Path, stage_final: Path | None, 
             mlirs.append(mp)
         if not only_mlir:
             bm = _deploy_and_remap(sub_pre, mlir_txt, pf_pre, stage_final, stage_npz,
-                                   sub_pre / f"{pf_pre}.bmodel", target)
+                                   sub_pre / f"{pf_pre}.bmodel", target, qtable=qtable)
             _fold_bmodel(acc_bm, bm, sdir)
 
         sub_post = sdir / f"pf_L{lid}_post_n{L}"
@@ -1156,13 +1218,14 @@ def _build_and_fold_lin_prefill(lid: int, sdir: Path, stage_final: Path | None, 
             mlirs.append(mp)
         if not only_mlir:
             bm = _deploy_and_remap(sub_post, mlir_txt, pf_post, stage_final, stage_npz,
-                                   sub_post / f"{pf_post}.bmodel", target)
+                                   sub_post / f"{pf_post}.bmodel", target, qtable=qtable)
             _fold_bmodel(acc_bm, bm, sdir)
 
 
 def _build_and_fold_attn_pre_prefill(alid: int, sdir: Path, stage_final: Path | None, stage_npz: str | None,
                                      acc_bm: Path, meta: dict, cfg: dict, prefill_lens,
-                                     target: str, platform, only_mlir: bool, mlirs: list):
+                                     target: str, platform, only_mlir: bool, mlirs: list,
+                                     qtable: Path | None = None):
     loc, _, top, MLIRImporter, _ = _mlir_env()
     tc = _text_cfg(cfg)
     hidden = int(tc["hidden_size"])
@@ -1187,13 +1250,14 @@ def _build_and_fold_attn_pre_prefill(alid: int, sdir: Path, stage_final: Path | 
             mlirs.append(mp)
         if not only_mlir:
             bm = _deploy_and_remap(sub_pre, mlir_txt, pf_pre, stage_final, stage_npz,
-                                   sub_pre / f"{pf_pre}.bmodel", target)
+                                   sub_pre / f"{pf_pre}.bmodel", target, qtable=qtable)
             _fold_bmodel(acc_bm, bm, sdir)
 
 
 def _build_and_fold_attn_post_prefill(alid: int, sdir: Path, stage_final: Path | None, stage_npz: str | None,
                                       acc_bm: Path, meta: dict, cfg: dict, prefill_lens,
-                                      target: str, platform, only_mlir: bool, mlirs: list):
+                                      target: str, platform, only_mlir: bool, mlirs: list,
+                                      qtable: Path | None = None):
     loc, _, top, MLIRImporter, _ = _mlir_env()
     tc = _text_cfg(cfg)
     hidden, qh, hd = int(tc["hidden_size"]), int(tc["num_attention_heads"]), int(tc["head_dim"])
@@ -1219,7 +1283,7 @@ def _build_and_fold_attn_post_prefill(alid: int, sdir: Path, stage_final: Path |
             mlirs.append(mp)
         if not only_mlir:
             bm = _deploy_and_remap(sub_post, mlir_txt, pf_post, stage_final, stage_npz,
-                                   sub_post / f"{pf_post}.bmodel", target)
+                                   sub_post / f"{pf_post}.bmodel", target, qtable=qtable)
             _fold_bmodel(acc_bm, bm, sdir)
 
 
@@ -1241,7 +1305,8 @@ def build_shift_head(ckpt: Path, out_dir: Path, prefill_lens=DEFAULT_PREFILL_LEN
     qdim = qh * ahd
 
     r = SafetensorsReader(ckpt)
-    platform = Platform.LLM_QUANTIZED if _is_prequantized(r) else Platform.LLM
+    prequantized = _is_prequantized(r)
+    platform = Platform.LLM_QUANTIZED if prequantized else Platform.LLM
     net_name = "qwen35_shift_head"
     sdir = Path(out_dir) / "shift_head"
     sdir.mkdir(parents=True, exist_ok=True)
@@ -1255,6 +1320,7 @@ def build_shift_head(ckpt: Path, out_dir: Path, prefill_lens=DEFAULT_PREFILL_LEN
     add_attn_pre_weights(wd, meta, r, 3, cfg)
     np.savez(sdir / "w.npz", **wd)
     del wd
+    q_txt = _write_qtable(sdir / "q.txt", bf16_qtable_lines(meta, prequantized=prequantized))
 
     mlirs = []
     acc_bm = sdir / "_acc.bmodel"
@@ -1292,18 +1358,21 @@ def build_shift_head(ckpt: Path, out_dir: Path, prefill_lens=DEFAULT_PREFILL_LEN
     stage_final, stage_npz = None, None
     if not only_mlir:
         bm = sub / f"{net_name}.bmodel"
-        subprocess.run([
+        cmd = [
             "model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
             "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric",
             "--quant_input", "--quant_output", "--model", f"{net_name}.bmodel",
-        ], cwd=sub, check=True)
+        ]
+        if q_txt is not None:
+            cmd.extend(["--quantize_table", str(q_txt.resolve())])
+        subprocess.run(cmd, cwd=sub, check=True)
         _fold_bmodel(acc_bm, bm, sdir)
         stage_final = sub / f"{net_name}_{target}_w4bf16_final.mlir"
         stage_npz = str((sub / f"{net_name}_tpu_addressed_{target}_w4bf16_weight.npz").resolve())
 
     for lid in (0, 1, 2):
-        _build_and_fold_lin_prefill(lid, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs)
-    _build_and_fold_attn_pre_prefill(3, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs)
+        _build_and_fold_lin_prefill(lid, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs, qtable=q_txt)
+    _build_and_fold_attn_pre_prefill(3, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs, qtable=q_txt)
 
     if only_mlir:
         return mlirs
@@ -1329,7 +1398,8 @@ def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=DEFAULT
     qdim = qh * ahd
 
     r = SafetensorsReader(ckpt)
-    platform = Platform.LLM_QUANTIZED if _is_prequantized(r) else Platform.LLM
+    prequantized = _is_prequantized(r)
+    platform = Platform.LLM_QUANTIZED if prequantized else Platform.LLM
     net_name = f"qwen35_shift_stage_{stage_idx}"
     sdir = Path(out_dir) / f"shift_stage_{stage_idx}"
     sdir.mkdir(parents=True, exist_ok=True)
@@ -1348,6 +1418,7 @@ def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=DEFAULT
     add_attn_pre_weights(wd, meta, r, next_alid, cfg)
     np.savez(sdir / "w.npz", **wd)
     del wd
+    q_txt = _write_qtable(sdir / "q.txt", bf16_qtable_lines(meta, prequantized=prequantized))
 
     mlirs = []
     stage_final, stage_npz = None, None
@@ -1406,11 +1477,14 @@ def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=DEFAULT
 
         if not only_mlir:
             bm = sub / f"{net_name}.bmodel"
-            subprocess.run([
+            cmd = [
                 "model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
                 "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric",
                 "--quant_input", "--quant_output", "--model", f"{net_name}.bmodel",
-            ], cwd=sub, check=True)
+            ]
+            if q_txt is not None:
+                cmd.extend(["--quantize_table", str(q_txt.resolve())])
+            subprocess.run(cmd, cwd=sub, check=True)
             _fold_bmodel(acc_bm, bm, sdir)
             if stage_final is None:
                 stage_final = sub / f"{net_name}_{target}_w4bf16_final.mlir"
@@ -1419,10 +1493,10 @@ def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=DEFAULT
                 for npz in sub.glob("*.npz"):
                     npz.unlink(missing_ok=True)
 
-    _build_and_fold_attn_post_prefill(alid, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs)
+    _build_and_fold_attn_post_prefill(alid, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs, qtable=q_txt)
     for lid in lin_lids:
-        _build_and_fold_lin_prefill(lid, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs)
-    _build_and_fold_attn_pre_prefill(next_alid, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs)
+        _build_and_fold_lin_prefill(lid, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs, qtable=q_txt)
+    _build_and_fold_attn_pre_prefill(next_alid, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs, qtable=q_txt)
 
     if only_mlir:
         return mlirs
@@ -1445,7 +1519,8 @@ def build_shift_tail(ckpt: Path, out_dir: Path, windows=DEFAULT_WINDOWS,
     qdim = qh * ahd
 
     r = SafetensorsReader(ckpt)
-    platform = Platform.LLM_QUANTIZED if _is_prequantized(r) else Platform.LLM
+    prequantized = _is_prequantized(r)
+    platform = Platform.LLM_QUANTIZED if prequantized else Platform.LLM
     net_name = "qwen35_shift_tail"
     sdir = Path(out_dir) / "shift_tail"
     sdir.mkdir(parents=True, exist_ok=True)
@@ -1457,6 +1532,7 @@ def build_shift_tail(ckpt: Path, out_dir: Path, windows=DEFAULT_WINDOWS,
     add_attn_post_weights(wd, meta, r, alid, cfg)
     np.savez(sdir / "w.npz", **wd)
     del wd
+    q_txt = _write_qtable(sdir / "q.txt", bf16_qtable_lines(meta, prequantized=prequantized))
 
     mlirs = []
     stage_final, stage_npz = None, None
@@ -1494,11 +1570,14 @@ def build_shift_tail(ckpt: Path, out_dir: Path, windows=DEFAULT_WINDOWS,
 
         if not only_mlir:
             bm = sub / f"{net_name}.bmodel"
-            subprocess.run([
+            cmd = [
                 "model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
                 "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric",
                 "--quant_input", "--quant_output", "--model", f"{net_name}.bmodel",
-            ], cwd=sub, check=True)
+            ]
+            if q_txt is not None:
+                cmd.extend(["--quantize_table", str(q_txt.resolve())])
+            subprocess.run(cmd, cwd=sub, check=True)
             _fold_bmodel(acc_bm, bm, sdir)
             if stage_final is None:
                 stage_final = sub / f"{net_name}_{target}_w4bf16_final.mlir"
@@ -1507,7 +1586,7 @@ def build_shift_tail(ckpt: Path, out_dir: Path, windows=DEFAULT_WINDOWS,
                 for npz in sub.glob("*.npz"):
                     npz.unlink(missing_ok=True)
 
-    _build_and_fold_attn_post_prefill(alid, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs)
+    _build_and_fold_attn_post_prefill(alid, sdir, stage_final, stage_npz, acc_bm, meta, cfg, prefill_lens, target, platform, only_mlir, mlirs, qtable=q_txt)
 
     if only_mlir:
         return mlirs
@@ -1559,7 +1638,9 @@ def build_batch_stage(ckpt: Path, out_dir: Path, stage: int, batch: int,
             outputs.extend([[3, ck, cd], [1, 1, kv, d], [1, 1, kv, d]])
     np.savez(sub / "w.npz", **wd)
     del wd
-    mode = platform.LLM_QUANTIZED if _is_prequantized(reader) else platform.LLM
+    prequantized = _is_prequantized(reader)
+    q_txt = _write_qtable(sub / "q.txt", bf16_qtable_lines(meta, prequantized=prequantized))
+    mode = platform.LLM_QUANTIZED if prequantized else platform.LLM
     with importer(list(inputs.values()), outputs, name, mode, ["F32"] * len(inputs),
                   weight_file="w.npz") as m:
         args = {k: m.create_input_op(loc(k), i) for i, k in enumerate(inputs)}
@@ -1600,7 +1681,7 @@ def build_batch_stage(ckpt: Path, out_dir: Path, stage: int, batch: int,
     # The batch graph uses exactly the same weight inventory as its B=1 owner.
     npz = sub / f"{name}_tpu_addressed_{target}_w4bf16_weight.npz"
     return _deploy_and_remap(sub, text, name, final, str(npz.resolve()),
-                             out_dir / f"{name}.bmodel", target)
+                             out_dir / f"{name}.bmodel", target, qtable=q_txt)
 
 
 def build_fused4_lm_head(

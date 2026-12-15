@@ -48,9 +48,18 @@ def validate(cfg: dict) -> None:
     if tc['layer_types'] != (['linear_attention'] * 3 + ['full_attention']) * 16:
         raise ValueError('Expected 16 groups of GDN/GDN/GDN/FA')
     quant = cfg.get('quantization_config', {})
-    for key, value in dict(bits=4, group_size=128, sym=True, packing_format='auto_round:auto_gptq').items():
-        if quant.get(key) != value:
-            raise ValueError(f'AutoRound requires {key}={value}')
+    if quant.get('quant_method') == 'compressed-tensors':
+        if quant.get('format') != 'pack-quantized':
+            raise ValueError("compressed-tensors requires format='pack-quantized'")
+        groups = quant.get('config_groups') or {}
+        wcfg = (groups.get('group_0') or {}).get('weights') or {}
+        for key, value in dict(num_bits=4, group_size=128, symmetric=True, type='int', strategy='group').items():
+            if wcfg.get(key) != value:
+                raise ValueError(f'compressed-tensors requires weights.{key}={value}')
+    else:
+        for key, value in dict(bits=4, group_size=128, sym=True, packing_format='auto_round:auto_gptq').items():
+            if quant.get(key) != value:
+                raise ValueError(f'AutoRound requires {key}={value}')
 
 
 def shared_head_gain(main_weight, draft_weight):
@@ -69,15 +78,19 @@ def shared_head_gain(main_weight, draft_weight):
 def validate_mtp_keys(keys):
     required = {'mtp.' + tag + '.weight' for tag in
                 ['norm', 'pre_fc_norm_hidden', 'pre_fc_norm_embedding', 'fc']}
-    for tag in ['mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj', 'self_attn.q_proj',
-                'self_attn.k_proj', 'self_attn.v_proj', 'self_attn.o_proj']:
-        for suffix in ['qweight', 'scales', 'qzeros']:
-            required.add('mtp.layers.0.' + tag + '.' + suffix)
     for tag in ['input_layernorm', 'post_attention_layernorm', 'self_attn.k_norm', 'self_attn.q_norm']:
         required.add('mtp.layers.0.' + tag + '.weight')
     missing = sorted(required.difference(keys))
+    for tag in ['mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj', 'self_attn.q_proj',
+                'self_attn.k_proj', 'self_attn.v_proj', 'self_attn.o_proj']:
+        base = 'mtp.layers.0.' + tag
+        has_bf16 = (base + '.weight') in keys
+        has_gptq = all((base + '.' + s) in keys for s in ('qweight', 'scales', 'qzeros'))
+        has_ct = all((base + '.' + s) in keys for s in ('weight_packed', 'weight_scale'))
+        if not (has_bf16 or has_gptq or has_ct):
+            missing.append(base + '.weight')
     if missing:
-        raise ValueError(f'missing mtp parameters: {missing}')
+        raise ValueError(f'missing mtp parameters: {sorted(missing)}')
 
 
 class _MtpLayer:
@@ -98,17 +111,54 @@ class _MtpLayer:
         return self.reader.pt(self._key(name))
 
 
-def _deploy(folder, name, module, weights):
+def mtp_pre_qtable_lines(meta: dict) -> list[str]:
+    """Return BF16 quantize-table lines for `qwen38_mtp_pre` (`mt_fc` + any float linear ops)."""
+    return ['mt_fc BF16\n', *dense.bf16_qtable_lines(meta, prequantized=True)]
+
+
+_MTP_POST_BF16_KEYS = (
+    'mtp.layers.0.self_attn.o_proj.weight',
+    'mtp.layers.0.mlp.gate_proj.weight',
+    'mtp.layers.0.mlp.up_proj.weight',
+    'mtp.layers.0.mlp.down_proj.weight',
+)
+_MTP_POST_BF16_QTABLE = (
+    'mtp.o_proj BF16\n',
+    'mtp.mlp_gate BF16\n',
+    'mtp.mlp_up BF16\n',
+    'mtp.mlp_down BF16\n',
+)
+
+
+def mtp_post_is_bf16(keys) -> bool:
+    """True when all four post-FA MTP linear layers are native float `.weight` tensors."""
+    return all(k in keys for k in _MTP_POST_BF16_KEYS)
+
+
+def mtp_post_qtable_lines(meta: dict, *, bf16_rt: bool = False) -> list[str]:
+    """Return BF16 quantize-table lines for `qwen38_mtp_post`."""
+    if bf16_rt:
+        return list(_MTP_POST_BF16_QTABLE)
+    return dense.bf16_qtable_lines(meta, prequantized=True)
+
+
+def _deploy(folder, name, module, weights, qtable_lines=None):
     folder.mkdir(exist_ok=True, parents=True)
     (folder / (name + '.mlir')).write_text(module)
     if weights:
         np.savez(folder / 'w.npz', **weights)
+    q_txt = None
+    if qtable_lines:
+        q_txt = folder / 'q.txt'
+        q_txt.write_text(''.join(qtable_lines))
     dst = (folder.parent / (name + '.bmodel')).resolve()
     cmd = ['model_deploy.py', '--mlir', name + '.mlir', '--chip', 'bm1684x2',
            '--num_core', '4', '--quantize', 'W4BF16' if weights else 'BF16',
            '--quant_input', '--quant_output', '--model', str(dst)]
     if weights:
         cmd += ['--q_group_size', '128', '--q_symmetric']
+    if q_txt is not None:
+        cmd += ['--quantize_table', q_txt.name]
     subprocess.run(cmd, cwd=folder, check=True)
     for npz in folder.glob('*.npz'):
         npz.unlink()
@@ -143,9 +193,10 @@ def build_aux(ckpt, out):
     name = 'qwen38_mtp_pre'
     weights, meta = {}, {}
     dense.add_attn_pre_weights(weights, meta, mtp, 0, cfg)
-    weights['mt_fc.weight'] = np.ascontiguousarray(r.f32('mtp.fc.weight').T)
+    weights['mt_fc.weight'] = np.ascontiguousarray(r.f32('mtp.fc.weight'))
+    pre_plat = platform.LLM_QUANTIZED if any(v[0] == 'w4' for v in meta.values()) else platform.LLM
     with importer([hidden, hidden, rot, rot], [hidden, q, kv, kv, gate], name,
-                  platform.LLM_QUANTIZED, ['F32'] * 4, weight_file='w.npz') as m:
+                  pre_plat, ['F32'] * 4, weight_file='w.npz') as m:
         T, ip = m.get_tensor_type, m.insert_point
         xs = []
         for i, tag in enumerate(('embedding', 'hidden')):
@@ -155,30 +206,63 @@ def build_aux(ckpt, out):
                                     m.create_weight_op(norm, [5120]), eps=eps,
                                     loc=loc(tag + '_norm'), ip=ip).output)
         cat = top.ConcatOp(T([1, 1, 10240]), xs, axis=2, loc=loc('fc_cat'), ip=ip).output
-        x = top.MatMulOp(T(hidden), cat, m.create_weight_op('mt_fc.weight', [10240, 5120]),
-                         m.none_op, loc=loc('mt_fc'), ip=ip).output
+        x = top.MatMulOp(T(hidden), cat, m.create_weight_op('mt_fc.weight', [5120, 10240]),
+                         m.none_op, right_transpose=True, loc=loc('mt_fc'), ip=ip).output
         cos, sin = [m.create_input_op(loc(n), i) for i, n in enumerate(['cos', 'sin'], 2)]
         m.create_return_op([x, *dense.emit_attn_pre_L(m, 0, x, cos, sin, meta, cfg, 1)])
-        parts.append(_deploy(out / name, name, m.print_module(), weights))
+        parts.append(_deploy(out / name, name, m.print_module(), weights,
+                             qtable_lines=mtp_pre_qtable_lines(meta)))
 
     name = 'qwen38_mtp_post'
     weights, meta = {}, {}
-    dense.add_attn_post_weights(weights, meta, mtp, 0, cfg)
+    use_bf16_rt = mtp_post_is_bf16(r.weight_map)
+    if use_bf16_rt:
+        # Row-major [N, K] with right_transpose=True avoids 2D strided GDMA on large BF16 MatMuls
+        # (cuts qwen38_mtp_post from ~18.3 ms to ~2.3 ms at 130% DDR BW utilization).
+        weights['mtp.o_proj.weight'] = np.ascontiguousarray(r.f32('mtp.layers.0.self_attn.o_proj.weight'))
+        weights['mtp.post_ln.weight'] = 1 + r.f32('mtp.layers.0.post_attention_layernorm.weight')
+        weights['mtp.mlp_gate.weight'] = np.ascontiguousarray(r.f32('mtp.layers.0.mlp.gate_proj.weight'))
+        weights['mtp.mlp_up.weight'] = np.ascontiguousarray(r.f32('mtp.layers.0.mlp.up_proj.weight'))
+        weights['mtp.mlp_down.weight'] = np.ascontiguousarray(r.f32('mtp.layers.0.mlp.down_proj.weight'))
+        post_plat = platform.LLM
+    else:
+        dense.add_attn_post_weights(weights, meta, mtp, 0, cfg)
+        post_plat = platform.LLM_QUANTIZED if any(v[0] == 'w4' for v in meta.values()) else platform.LLM
     weights['mtp.gain'] = shared_head_gain(r.f32('model.language_model.norm.weight'),
                                            r.f32('mtp.norm.weight')).reshape(hidden)
     weights['mtp.norm'] = 1 + r.f32('mtp.norm.weight')
-    with importer([hidden, gate, gate], [hidden, hidden], name, platform.LLM_QUANTIZED,
+    inter = [1, 1, int(cfg['text_config']['intermediate_size'])]
+    with importer([hidden, gate, gate], [hidden, hidden], name, post_plat,
                   ['F32'] * 3, weight_file='w.npz') as m:
         T, ip = m.get_tensor_type, m.insert_point
         xs = [m.create_input_op(loc(n), i) for i, n in enumerate(['res', 'attn', 'gate'])]
         xs[2] = top.MulConstOp(T(gate), xs[2], const_val=1.0, loc=loc("gate_bf16"), ip=ip).output
-        x = dense.emit_attn_post_L(m, 0, *xs, meta, cfg, 1)
+        if use_bf16_rt:
+            gsig = top.SigmoidOp(T(gate), xs[2], loc=loc('mtp.g_sig'), ip=ip).output
+            fag = top.MulOp(T(gate), [xs[1], gsig], loc=loc('mtp.fag'), ip=ip).output
+            o = top.MatMulOp(T(hidden), fag, m.create_weight_op('mtp.o_proj.weight', [5120, 6144]),
+                             m.none_op, right_transpose=True, loc=loc('mtp.o_proj'), ip=ip).output
+            res = top.AddOp(T(hidden), [xs[0], o], loc=loc('mtp.attn_add'), ip=ip).output
+            ln = top.RMSNormOp(T(hidden), res, m.create_weight_op('mtp.post_ln.weight', [5120]),
+                               eps=eps, loc=loc('mtp.post_ln'), ip=ip).output
+            mg = top.MatMulOp(T(inter), ln, m.create_weight_op('mtp.mlp_gate.weight', [inter[-1], 5120]),
+                              m.none_op, right_transpose=True, loc=loc('mtp.mlp_gate'), ip=ip).output
+            mu = top.MatMulOp(T(inter), ln, m.create_weight_op('mtp.mlp_up.weight', [inter[-1], 5120]),
+                              m.none_op, right_transpose=True, loc=loc('mtp.mlp_up'), ip=ip).output
+            act = top.MulOp(T(inter), [top.SiLUOp(T(inter), mg, loc=loc('mtp.silu'), ip=ip).output, mu],
+                            loc=loc('mtp.swiglu'), ip=ip).output
+            md = top.MatMulOp(T(hidden), act, m.create_weight_op('mtp.mlp_down.weight', [5120, inter[-1]]),
+                              m.none_op, right_transpose=True, loc=loc('mtp.mlp_down'), ip=ip).output
+            x = top.AddOp(T(hidden), [res, md], loc=loc('mtp.mlp_add'), ip=ip).output
+        else:
+            x = dense.emit_attn_post_L(m, 0, *xs, meta, cfg, 1)
         for_head = top.MulOp(T(hidden), [x, m.create_weight_op('mtp.gain', hidden)],
                              loc=loc('for_head'), ip=ip).output
         next_hidden = top.RMSNormOp(T(hidden), x, m.create_weight_op('mtp.norm', [5120]),
                                     eps=eps, loc=loc('draft_hidden'), ip=ip).output
         m.create_return_op([for_head, next_hidden])
-        parts.append(_deploy(out / name, name, m.print_module(), weights))
+        parts.append(_deploy(out / name, name, m.print_module(), weights,
+                             qtable_lines=mtp_post_qtable_lines(meta, bf16_rt=use_bf16_rt)))
     dest = out / 'qwen38_aux.bmodel'
     subprocess.run(['model_tool', '--combine', *map(str, parts), '-o', str(dest)], check=True)
     validate_aux_info(subprocess.check_output(["model_tool", "--info", str(dest)], text=True))

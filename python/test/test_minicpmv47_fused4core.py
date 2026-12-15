@@ -438,5 +438,89 @@ class DecodeBatchTest(unittest.TestCase):
             self.assertEqual(graph.count('"top.Mlp"'), b)
 
 
+    def test_non_routed_bf16_qtable_alignment_all_paths(self):
+        """All 14 upstream-BF16 non-routed linear classes must emit BF16 qtable entries across Decode/Prefill/CB."""
+        cfg = _make_mini_config(num_layers=8, num_experts=16, hidden=256, inter=128, vocab=1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ckpt = _make_synthetic_ckpt(tmp_path, cfg, use_compressed_tensors=True)
+            out = tmp_path / "qt_out"
+
+            mc47.build_shift_head(ckpt, out, prefill_lens=(4,), only_mlir=True)
+            mc47.build_shift_stage(0, ckpt, out, windows=(64, 2304), prefill_lens=(4,), only_mlir=True)
+            mc47.build_shift_tail(ckpt, out, windows=(64, 2304), prefill_lens=(4,), only_mlir=True)
+
+            head_q = set((out / "shift_head" / "q.txt").read_text().splitlines())
+            stage_q = set((out / "shift_stage_0" / "q.txt").read_text().splitlines())
+            tail_q = set((out / "shift_tail" / "q.txt").read_text().splitlines())
+
+            lin_ops = (
+                "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj",
+                "shared_gate", "se_gu", "se_down", "router",
+            )
+            attn_pre_ops = ("q_proj", "kv_proj")
+            attn_post_ops = ("o_proj", "shared_gate", "se_gu", "se_down", "router")
+
+            for lid in (0, 1, 2):
+                for op in lin_ops:
+                    self.assertIn(f"L{lid:02d}.{op} BF16", head_q)
+            for op in attn_pre_ops:
+                self.assertIn(f"L03.{op} BF16", head_q)
+            for op in attn_post_ops:
+                self.assertIn(f"L03.{op} BF16", stage_q)
+            for lid in (4, 5, 6):
+                for op in lin_ops:
+                    self.assertIn(f"L{lid:02d}.{op} BF16", stage_q)
+            for op in attn_pre_ops:
+                self.assertIn(f"L07.{op} BF16", stage_q)
+            for op in attn_post_ops:
+                self.assertIn(f"L07.{op} BF16", tail_q)
+
+            # No W8BF16 fallback on kv_proj and no routed expert ops in qtable.
+            all_q = head_q | stage_q | tail_q
+            self.assertFalse(any("W8BF16" in ln for ln in all_q))
+            self.assertFalse(any("exp_s0" in ln for ln in all_q))
+
+            # Verify CB build_batch_layer writes identical BF16 qtable entries for GDN, attn pre, and attn post.
+            from unittest import mock
+            with mock.patch("llm.MiniCPMV4_7Fused4Core.subprocess.run") as run_mock:
+                cb_work = out / "cb"
+                for lid, pre, want in (
+                    (0, False, [f"L00.{op} BF16" for op in lin_ops]),
+                    (3, True, [f"L03.{op} BF16" for op in attn_pre_ops]),
+                    (3, False, [f"L03.{op} BF16" for op in attn_post_ops]),
+                ):
+                    mc47.build_batch_layer(ckpt, cb_work, lid, 2, pre=pre)
+                    name = f"minicpmv47_cb_L{lid}{'_pre' if pre else ''}_b2"
+                    cb_q = set((cb_work / name / "q.txt").read_text().splitlines())
+                    for entry in want:
+                        self.assertIn(entry, cb_q)
+                    self.assertFalse(any("W8BF16" in ln for ln in cb_q))
+                    cmd = run_mock.call_args.args[0]
+                    self.assertIn("--quantize_table", cmd)
+
+    def test_dedup_chunked_bf16_weights_merges_cloned_weight_ssa(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "pf_final.mlir"
+            p.write_text(
+                'module {\n'
+                '  %8 = "top.Weight"() {path = "tpu.MatMul.weight"} : () -> tensor<1x2048x4096xbf16, 1000 : i64> loc(#loc1)\n'
+                '  %9 = "top.Weight"() {path = "tpu.MatMul.weight"} : () -> tensor<1x2048x4096xbf16, 2000 : i64> loc(#loc2)\n'
+                '  %20 = "tpu.MatMul"(%1, %8) : (tensor<1x256x4096xbf16, 3000 : i64>, tensor<1x2048x4096xbf16, 1000 : i64>) -> tensor<1x256x2048xbf16, 4000 : i64> loc(#loc3)\n'
+                '  %21 = "tpu.MatMul"(%2, %9) : (tensor<1x256x4096xbf16, 5000 : i64>, tensor<1x2048x4096xbf16, 2000 : i64>) -> tensor<1x256x2048xbf16, 6000 : i64> loc(#loc4)\n'
+                '}\n'
+                '#loc1 = loc("L00.out_proj.weight_bf16")\n'
+                '#loc2 = loc("L00.out_proj_c1L00.out_proj.weight_bf16")\n'
+                '#loc3 = loc("L00.out_proj")\n'
+                '#loc4 = loc("L00.out_proj_c1")\n'
+            )
+            mc47._dedup_chunked_bf16_weights(p)
+            out = p.read_text()
+            self.assertEqual(out.count('"top.Weight"()'), 1)
+            self.assertNotIn("%9", out)
+            self.assertNotIn("2000 : i64", out)
+            self.assertIn('"tpu.MatMul"(%2, %8) : (tensor<1x256x4096xbf16, 5000 : i64>, tensor<1x2048x4096xbf16, 1000 : i64>)', out)
+
+
 if __name__ == "__main__":
     unittest.main()
