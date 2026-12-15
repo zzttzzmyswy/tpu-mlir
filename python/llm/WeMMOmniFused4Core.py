@@ -21,9 +21,11 @@ from pathlib import Path
 import numpy as np
 
 if __package__:
+    from . import AuxGdnPpl as aux_ppl
     from . import Qwen3RerankerFused4Core as rank
     from .ValenFused4Core import masks
 else:
+    import AuxGdnPpl as aux_ppl
     import Qwen3RerankerFused4Core as rank
     from ValenFused4Core import masks
 
@@ -95,17 +97,23 @@ def linear_post(m, i, x, core, z, meta, cfg, n, eps):
     return dense.emit_dense_mlp_L(m, p, res, meta, cfg, n)
 
 
-def group(reader, cfg, directory, start, length, count=4, quant="BF16"):
+def group(reader, cfg, directory, start, length, count=4, quant="BF16", *, use_ppl=True):
     loc, _, top, importer, platform = dense._mlir_env()
     name = f"omni_group_{start // 4}"
     weights = {}
     meta = {}
     for i in range(start, start + count):
         if i % 4 != 3:
-            dense.add_lin_layer_weights(weights, meta, reader, i, cfg)
+            if use_ppl:
+                aux_ppl.add_aux_lin_weights(weights, meta, reader, i, cfg)
+            else:
+                dense.add_lin_layer_weights(weights, meta, reader, i, cfg)
         else:
-            dense.add_attn_pre_weights(weights, meta, reader, i, cfg)
-            dense.add_attn_post_weights(weights, meta, reader, i, cfg)
+            if use_ppl:
+                aux_ppl.add_aux_attn_weights(weights, meta, reader, i, cfg)
+            else:
+                dense.add_attn_pre_weights(weights, meta, reader, i, cfg)
+                dense.add_attn_post_weights(weights, meta, reader, i, cfg)
     last = start + count == 24
     if last:
         weights["final_norm.weight"] = reader.f32("model.language_model.norm.weight") + 1
@@ -125,36 +133,47 @@ def group(reader, cfg, directory, start, length, count=4, quant="BF16"):
                           for j, key in enumerate(("tri_t", "lower", "schur", "eye")))
         for i in range(start, start + count):
             if i % 4 != 3:
-                q, k, v, g, beta, z, _ = dense.emit_lin_pre_L(m, i, x, conv, meta, cfg, length)
                 scale, eps = gdn_precision(quant, cfg["text_config"]["rms_norm_eps"])
-                if scale != 1:
-                    v = top.MulConstOp(m.get_tensor_type([1, length, 16, 128]), v, const_val=float(scale),
-                                       loc=loc(f"gdn{i}.scale_v"), ip=m.insert_point).output
-                core, _ = dense.emit_static_chunk_gdn(m, q, k, v, g, beta, rec, constants,
-                                                      length, kh=16, vh=16, prefix=f"gdn{i}.")
-                x = linear_post(m, i, x, core, z, meta, cfg, length, eps)
+                if use_ppl:
+                    q, k, v, g, beta, z = aux_ppl.emit_aux_lin_pre_ppl(m, i, x, conv, meta, cfg, length)
+                    if scale != 1:
+                        v = top.MulConstOp(m.get_tensor_type([1, length, 16, 128]), v, const_val=float(scale),
+                                           loc=loc(f"gdn{i}.scale_v"), ip=m.insert_point).output
+                    core = aux_ppl.emit_aux_gdn_ppl(m, q, k, v, g, beta, rec, constants, length, f"gdn{i}.")
+                    x = aux_ppl.emit_aux_lin_post_ppl(m, i, x, core, z, meta, cfg, length, eps)
+                else:
+                    q, k, v, g, beta, z, _ = dense.emit_lin_pre_L(m, i, x, conv, meta, cfg, length)
+                    if scale != 1:
+                        v = top.MulConstOp(m.get_tensor_type([1, length, 16, 128]), v, const_val=float(scale),
+                                           loc=loc(f"gdn{i}.scale_v"), ip=m.insert_point).output
+                    core, _ = dense.emit_static_chunk_gdn(m, q, k, v, g, beta, rec, constants,
+                                                          length, kh=16, vh=16, prefix=f"gdn{i}.")
+                    x = linear_post(m, i, x, core, z, meta, cfg, length, eps)
             else:
                 cos, sin, mask = attn
-                q, k, v, gate = dense.emit_attn_pre_L(m, i, x, cos, sin, meta, cfg, length)
-                # Duplicate each KV head next to itself. FA partitions KV heads
-                # across cores; the two distinct heads alone leave two cores idle.
-                def duplicate(kv, tag):
-                    shape = [1, length * 2, 1, 256]
-                    flat = top.ReshapeOp(m.get_tensor_type(shape), kv, shape=shape,
-                                         loc=loc(f"{i}.{tag}_flat"), ip=m.insert_point).output
-                    tiled = top.ConcatOp(m.get_tensor_type([1, length * 2, 2, 256]),
-                                         [flat, flat], axis=2, loc=loc(f"{i}.{tag}_pairs"),
-                                         ip=m.insert_point).output
-                    shape = [1, length, 4, 256]
-                    return top.ReshapeOp(m.get_tensor_type(shape), tiled, shape=shape,
-                                         loc=loc(f"{i}.{tag}_4"), ip=m.insert_point).output
+                if use_ppl:
+                    x = aux_ppl.emit_aux_attn_layer_ppl(m, i, x, cos, sin, mask, meta, cfg, length)
+                else:
+                    q, k, v, gate = dense.emit_attn_pre_L(m, i, x, cos, sin, meta, cfg, length)
+                    # Duplicate each KV head next to itself. FA partitions KV heads
+                    # across cores; the two distinct heads alone leave two cores idle.
+                    def duplicate(kv, tag):
+                        shape = [1, length * 2, 1, 256]
+                        flat = top.ReshapeOp(m.get_tensor_type(shape), kv, shape=shape,
+                                             loc=loc(f"{i}.{tag}_flat"), ip=m.insert_point).output
+                        tiled = top.ConcatOp(m.get_tensor_type([1, length * 2, 2, 256]),
+                                             [flat, flat], axis=2, loc=loc(f"{i}.{tag}_pairs"),
+                                             ip=m.insert_point).output
+                        shape = [1, length, 4, 256]
+                        return top.ReshapeOp(m.get_tensor_type(shape), tiled, shape=shape,
+                                             loc=loc(f"{i}.{tag}_4"), ip=m.insert_point).output
 
-                k, v = duplicate(k, "k"), duplicate(v, "v")
-                fa = top.FAttentionOp(m.get_tensor_type([1, length, 2048]), q, k, v, mask, m.none_op,
-                                      scale=256**-0.5, batch=1, q_head=8, kv_head=4, dim=256,
-                                      mq=length, mk=length, keep_dims=False, mask_size=0,
-                                      loc=loc(f"L{i}.fa"), ip=m.insert_point).output
-                x = dense.emit_attn_post_L(m, i, x, fa, gate, meta, cfg, length)
+                    k, v = duplicate(k, "k"), duplicate(v, "v")
+                    fa = top.FAttentionOp(m.get_tensor_type([1, length, 2048]), q, k, v, mask, m.none_op,
+                                          scale=256**-0.5, batch=1, q_head=8, kv_head=4, dim=256,
+                                          mq=length, mk=length, keep_dims=False, mask_size=0,
+                                          loc=loc(f"L{i}.fa"), ip=m.insert_point).output
+                    x = dense.emit_attn_post_L(m, i, x, fa, gate, meta, cfg, length)
         if last:
             x = top.RMSNormOp(m.get_tensor_type(hidden), x, m.create_weight_op("final_norm.weight", [width]),
                               eps=1e-6, loc=loc("final_norm"), ip=m.insert_point).output
@@ -164,11 +183,16 @@ def group(reader, cfg, directory, start, length, count=4, quant="BF16"):
 
 def vision(root, folder, n, depth):
     """Specialize the stock ViT, adding a real padding mask to all FA ops."""
-    graph = dense.build_vit(root, folder, max_pixels=n * 256, only_mlir=True)
-    text = graph.read_text().replace("vit_top_weights.npz", "vit/vit_top_weights.npz")
+    graph = dense.build_vit(root, folder, max_pixels=n * 256, vit_buckets=(n,), only_mlir=True)
+    if isinstance(graph, (list, tuple)):
+        graph = graph[0]
+        path = graph.parent.parent / "vit_top_weights.npz"
+        text = graph.read_text().replace("../vit_top_weights.npz", "vit_static/vit_top_weights.npz")
+    else:
+        path = graph.with_name("vit_top_weights.npz")
+        text = graph.read_text().replace("vit_top_weights.npz", "vit/vit_top_weights.npz")
     # model_tool shares identical coefficient regions. Keep the two small
     # rotary tables at the same extent even for a shorter patch sequence.
-    path = graph.with_name("vit_top_weights.npz")
     with np.load(path) as src:
         weights = dict(src)
     cos, sin = dense._vision_rotary_cos_sin(32, max(VISION))
@@ -179,12 +203,27 @@ def vision(root, folder, n, depth):
 
 
 def mask_vision_ir(text, n, depth):
-    """Check the upstream IR layout before installing the extra input."""
+    """Check the upstream IR layout before installing the [1,1,n,n] padding mask."""
     table = f"tensor<{n}x16xf32>"
     if text.count(table) != 4:
         raise ValueError("unexpected ViT rotary table layout")
     text = text.replace(table, f"tensor<{max(VISION)}x16xf32>")
     typ = f"tensor<1x1x{n}x{n}xf32>"
+    row_typ = f"tensor<1x1x1x{n}xf32>"
+    if f"%arg4: {row_typ}" in text:
+        # Qwen3_5StaticVit emits a 1D [1,1,1,n] mask tiled to [1,1,n,n]; accept [1,1,n,n] directly.
+        text = text.replace(f"%arg4: {row_typ}", f"%arg4: {typ}", 1)
+        text, n_in = re.subn(
+            rf'%\d+ = "top\.Input"\(%arg4\) \{{do_preprocess = false\}} : \({re.escape(row_typ)}\) -> {re.escape(row_typ)} (loc\([^\n]+\))\n'
+            rf'\s*(%\d+) = "top\.Tile"\(%\d+\) \{{tile = \[1, 1, {n}, 1\]\}} : \({re.escape(row_typ)}\) -> {re.escape(typ)} loc\([^\n]+\)',
+            rf'\2 = "top.Input"(%arg4) {{do_preprocess = false}} : ({typ}) -> {typ} \1',
+            text,
+            count=1,
+        )
+        fa_cnt = text.count(f', {typ}, none) ->')
+        if n_in != 1 or fa_cnt != depth:
+            raise ValueError(f"unexpected static vision IR (n_in={n_in}, fa={fa_cnt}, depth={depth})")
+        return text
     text, signatures = re.subn(r"(%arg3: [^\n]+? loc\(unknown\))\) ->",
                                rf"\1, %arg4: {typ} loc(unknown)) ->", text)
     input_op = (f'    %pad = "top.Input"(%arg4) {{do_preprocess = false}} : '
@@ -224,6 +263,9 @@ def deploy_vision(folder, quant, depth):
     deploy(folder, vision_table(depth), quant_input=False, bf16_output=quant != "F16")
 
 
+_PPL_ENV: dict[str, str] | None = None
+
+
 def build_part(root, folder, job, quant):
     cfg = json.loads((root / "config.json").read_text())
     validate(cfg)
@@ -232,8 +274,11 @@ def build_part(root, folder, job, quant):
         vision(root, folder, job, depth)
         deploy_vision(folder, quant, depth)
     else:
-        group(dense.SafetensorsReader(root), cfg, folder, *job, quant=quant)
-        if quant == "F16":
+        use_ppl = quant in ("BF16", "F16") and _PPL_ENV is not None
+        group(dense.SafetensorsReader(root), cfg, folder, *job, quant=quant, use_ppl=use_ppl)
+        if use_ppl:
+            aux_ppl.deploy_with_aux_ppl(folder, quant, _PPL_ENV)
+        elif quant == "F16":
             deploy(folder, l2_table(job[0]))
         else:
             aux.deploy(folder, quant)
@@ -262,10 +307,13 @@ def precision(quant, width):
 
 
 def build(args):
+    global _PPL_ENV
     root = args.checkpoint
     width = validate(json.loads((root / "config.json").read_text()))
     args.quantize = precision(args.quantize, width)
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.quantize in ("BF16", "F16"):
+        _PPL_ENV = aux_ppl.build_aux_ppl_env(args.output / "_ppl_env")
     table = dense.SafetensorsReader(root).pt("model.language_model.embed_tokens.weight")
     rank.export_tokens(table, args.output / "tokens.bf16", 248078, width)
     rank.write_config(root, args.output, runtime_config(width))
