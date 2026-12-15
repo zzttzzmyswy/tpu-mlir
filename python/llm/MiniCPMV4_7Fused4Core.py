@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -323,11 +324,133 @@ def _add_shared_moe_weights(wd, r: SafetensorsReader, prefix: str, p: str, ne: i
     se_g = r.f32(prefix + "mlp.shared_expert.gate_proj.weight")
     se_u = r.f32(prefix + "mlp.shared_expert.up_proj.weight")
     wd[f"{p}se_gu.weight"] = np.ascontiguousarray(np.concatenate([se_g, se_u], axis=0).T)
-    wd[f"{p}se_down.weight"] = np.ascontiguousarray(r.f32(prefix + "mlp.shared_expert.down_proj.weight").T)
-    wd[f"{p}router.weight"] = np.ascontiguousarray(r.f32(prefix + "mlp.gate.weight").T)
+    wd[f"{p}se_down.weight"] = np.ascontiguousarray(r.f32(prefix + "mlp.shared_expert.down_proj.weight"))
+    wd[f"{p}router.weight"] = np.ascontiguousarray(r.f32(prefix + "mlp.gate.weight"))
     wd[f"{p}topk_idx256"] = np.arange(ne, dtype=np.float32).reshape(1, 1, ne)
     wd[f"{p}topk_neginf"] = np.array([-1e4], dtype=np.float32).reshape(1, 1, 1)
     add_minicpm_expert_weights(wd, r, prefix, p, ne, hidden, mi, lanes)
+
+
+LIN_BF16_QTABLE_OPS = (
+    "in_proj_qkv",
+    *(f"in_proj_qkv_c{i}" for i in range(1, 4)),
+    "in_proj_z",
+    *(f"in_proj_z_c{i}" for i in range(1, 4)),
+    "in_proj_a",
+    *(f"in_proj_a_c{i}" for i in range(1, 4)),
+    "in_proj_b",
+    *(f"in_proj_b_c{i}" for i in range(1, 4)),
+    "out_proj",
+    *(f"out_proj_c{i}" for i in range(1, 8)),
+    "shared_gate",
+    "se_gu",
+    "se_down",
+    "router",
+)
+ATTN_PRE_BF16_QTABLE_OPS = ("q_proj", *(f"q_proj_c{i}" for i in range(1, 4)), "kv_proj")
+ATTN_POST_BF16_QTABLE_OPS = (
+    "o_proj",
+    *(f"o_proj_c{i}" for i in range(1, 8)),
+    "shared_gate",
+    "se_gu",
+    "se_down",
+    "router",
+)
+
+
+def _emit_bf16_rt_matmul_L(m, x, wname: str, n_out: int, k_in: int, L: int, op_name: str,
+                           bias_op=None, chunk_l: int | None = None):
+    """Emit BF16 right_transpose=True MatMul along sequence axis L.
+
+    In tpu-mlir 1.30.2-38, multi-core global BF16 MatMul with right_transpose=True
+    hits `nodechip_batch_matmul_float_local_v2: Assertion "!add_result"` when
+    M * K > 1,048,576 (e.g. M=512,K=4096 or M=1024,K=2048) due to K-tiling.
+    Chunking M along L so M_chunk * K <= 1,048,576 reuses the exact same top.Weight
+    op (deduplicated before stage remapping for zero extra coeff_mem).
+    """
+    loc, _, top, _, _ = _mlir_env()
+    T, ip = m.get_tensor_type, m.insert_point
+    w = m.create_weight_op(wname, [n_out, k_in])
+    b = m.none_op if bias_op is None else bias_op
+    if chunk_l is None:
+        chunk_l = max(1, (1024 * 1024) // k_in)
+    if L <= chunk_l:
+        return top.MatMulOp(T([1, L, n_out]), x, w, b, right_transpose=True, loc=loc(op_name), ip=ip).output
+    parts = []
+    for idx, start in enumerate(range(0, L, chunk_l)):
+        end = min(L, start + chunk_l)
+        cl = end - start
+        xs = _sl(m, top, loc, [1, cl, k_in], x, [0, start, 0], [1, end, k_in], f"{op_name}_s{idx}")
+        sub_name = op_name if idx == 0 else f"{op_name}_c{idx}"
+        parts.append(
+            top.MatMulOp(T([1, cl, n_out]), xs, w, b, right_transpose=True, loc=loc(sub_name), ip=ip).output
+        )
+    return top.ConcatOp(T([1, L, n_out]), parts, axis=1, loc=loc(f"{op_name}_cat"), ip=ip).output
+
+
+def _dedup_chunked_bf16_weights(pf_final: Path) -> None:
+    """Merge cloned weight/bias copies emitted for chunked `_c{i}` MatMuls back into the primary weight SSA."""
+    txt = pf_final.read_text()
+    locs = dict(re.findall(r'(#loc\d+)\s*=\s*loc\("([^"]+)"\)', txt))
+    weights = {}
+    for ln in txt.splitlines():
+        if '"top.Weight"()' not in ln:
+            continue
+        m = re.search(r'^\s*(%\d+)\s*=\s*"top\.Weight"\(\).*->\s*tensor<([^,]+),\s*(\d+)\s*:\s*i64>\s*loc\((#loc\d+)\)', ln)
+        if m:
+            weights[locs[m.group(4)]] = (m.group(1), m.group(2), m.group(3), ln)
+    drop_lines = set()
+    replacements = []
+    for name, (ssa, shape, addr, ln) in weights.items():
+        m = re.match(r'^(.+)_c\d+(.+\.(?:weight|bias)(?:_bf16)?)$', name)
+        if not m:
+            continue
+        base_name = m.group(2)
+        if base_name not in weights:
+            alt = m.group(1) + base_name
+            base_name = alt if alt in weights else base_name
+        if base_name not in weights:
+            continue
+        b_ssa, b_shape, b_addr, _ = weights[base_name]
+        if b_shape != shape:
+            raise ValueError(f"Chunked weight shape mismatch: {name} ({shape}) vs {base_name} ({b_shape})")
+        drop_lines.add(ln)
+        replacements.append((ssa, b_ssa, addr, b_addr))
+    if not replacements:
+        return
+    new_lines = [ln for ln in txt.splitlines() if ln not in drop_lines]
+    out = "\n".join(new_lines) + "\n"
+    for old_ssa, new_ssa, old_addr, new_addr in replacements:
+        out = re.sub(rf'(?<![%\d]){re.escape(old_ssa)}(?!\d)', new_ssa, out)
+        out = re.sub(rf'(,\s*){re.escape(old_addr)}(\s*:\s*i64>)', rf'\g<1>{new_addr}\2', out)
+    pf_final.write_text(out)
+
+
+def _deploy_and_remap_mc47(sub: Path, mlir_text: str, net_name: str, qfile: Path,
+                           stage_final: Path, stage_npz_abs: str, out_bm: Path, target: str) -> Path:
+    """Deploy, deduplicate any chunked BF16 weight clones, remap to stage coeff_mem, and codegen."""
+    from Qwen4BatchedPrefill import remap_final_mlir_to_stage
+
+    sub.mkdir(parents=True, exist_ok=True)
+    (sub / f"{net_name}.mlir").write_text(mlir_text)
+    tmp_bm = sub / f"{net_name}_raw.bmodel"
+    subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+                    "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric",
+                    "--quantize_table", str(qfile.resolve()), "--quant_input", "--quant_output",
+                    "--model", str(tmp_bm.resolve())], cwd=sub, check=True)
+    tmp_bm.unlink(missing_ok=True)
+    pf_final = sub / f"{net_name}_{target}_w4bf16_final.mlir"
+    _dedup_chunked_bf16_weights(pf_final)
+    rm_mlir = sub / f"{net_name}_remapped.mlir"
+    remap_final_mlir_to_stage(pf_final, stage_final, stage_npz_abs, rm_mlir)
+    subprocess.run([
+        "tpuc-opt", str(rm_mlir.resolve()),
+        f"--codegen=model_file={out_bm.resolve()} embed_debug_info=False model_version=latest bmodel_only=False gdma_check=False rvti=False",
+        "-o", "/dev/null",
+    ], cwd=sub, check=True)
+    for npz in sub.glob("*.npz"):
+        npz.unlink(missing_ok=True)
+    return out_bm
 
 
 def _add_lin_layer_weights(wd: dict, q_lines: list, r: SafetensorsReader, lid: int, cfg: dict, lanes: int):
@@ -336,8 +459,8 @@ def _add_lin_layer_weights(wd: dict, q_lines: list, r: SafetensorsReader, lid: i
     ck = tc["linear_conv_kernel_dim"]
     prefix, p = f"model.language_model.layers.{lid}.", f"L{lid:02d}."
     wd[f"{p}input_ln.weight"] = (1.0 + r.f32(prefix + "input_layernorm.weight")).astype(np.float32)
-    wd[f"{p}in_proj_qkv.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.in_proj_qkv.weight").T)
-    wd[f"{p}in_proj_z.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.in_proj_z.weight").T)
+    wd[f"{p}in_proj_qkv.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.in_proj_qkv.weight"))
+    wd[f"{p}in_proj_z.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.in_proj_z.weight"))
     wd[f"{p}in_proj_a_t.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.in_proj_a.weight"))
     wd[f"{p}in_proj_a.bias"] = r.f32(prefix + "linear_attn.dt_bias").reshape(1, 1, -1)
     wd[f"{p}in_proj_b_t.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.in_proj_b.weight"))
@@ -347,31 +470,32 @@ def _add_lin_layer_weights(wd: dict, q_lines: list, r: SafetensorsReader, lid: i
     wd[f"{p}A_log.weight"] = (-np.exp(r.f32(prefix + "linear_attn.A_log"))).reshape(1, 1, -1).astype(np.float32)
     # Qwen3.5 GDN linear_attn.norm is standard (NOT zero-centered) RMSNormGated.
     wd[f"{p}linear_norm.weight"] = r.f32(prefix + "linear_attn.norm.weight").astype(np.float32)
-    wd[f"{p}out_proj.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.out_proj.weight").T)
+    wd[f"{p}out_proj.weight"] = np.ascontiguousarray(r.f32(prefix + "linear_attn.out_proj.weight"))
     _add_shared_moe_weights(wd, r, prefix, p, ne, hidden, mi, lanes)
-    for op, tp in (("in_proj_a", "BF16"), ("in_proj_b", "BF16"), ("shared_gate", "BF16"), ("router", "BF16")):
-        q_lines.append(f"L{lid:02d}.{op} {tp}\n")
+    for op in LIN_BF16_QTABLE_OPS:
+        q_lines.append(f"L{lid:02d}.{op} BF16\n")
 
 
 def _add_attn_pre_weights(wd: dict, q_lines: list, r: SafetensorsReader, alid: int, cfg: dict):
     aprefix, ap = f"model.language_model.layers.{alid}.", f"L{alid:02d}."
     wd[f"{ap}input_ln.weight"] = (1.0 + r.f32(aprefix + "input_layernorm.weight")).astype(np.float32)
-    wd[f"{ap}q_proj.weight"] = np.ascontiguousarray(r.f32(aprefix + "self_attn.q_proj.weight").T)
+    wd[f"{ap}q_proj.weight"] = np.ascontiguousarray(r.f32(aprefix + "self_attn.q_proj.weight"))
     w_k, w_v = r.f32(aprefix + "self_attn.k_proj.weight"), r.f32(aprefix + "self_attn.v_proj.weight")
     wd[f"{ap}kv_proj.weight"] = np.ascontiguousarray(np.concatenate([w_k, w_v], axis=0).T)
     wd[f"{ap}q_norm.weight"] = (1.0 + r.f32(aprefix + "self_attn.q_norm.weight")).astype(np.float32)
     wd[f"{ap}k_norm.weight"] = (1.0 + r.f32(aprefix + "self_attn.k_norm.weight")).astype(np.float32)
-    q_lines.append(f"L{alid:02d}.kv_proj W8BF16\n")
+    for op in ATTN_PRE_BF16_QTABLE_OPS:
+        q_lines.append(f"L{alid:02d}.{op} BF16\n")
 
 
 def _add_attn_post_weights(wd: dict, q_lines: list, r: SafetensorsReader, alid: int, cfg: dict, lanes: int):
     tc = cfg["text_config"]
     hidden, ne, mi = tc["hidden_size"], tc["num_experts"], tc["moe_intermediate_size"]
     aprefix, ap = f"model.language_model.layers.{alid}.", f"L{alid:02d}."
-    wd[f"{ap}o_proj.weight"] = np.ascontiguousarray(r.f32(aprefix + "self_attn.o_proj.weight").T)
+    wd[f"{ap}o_proj.weight"] = np.ascontiguousarray(r.f32(aprefix + "self_attn.o_proj.weight"))
     _add_shared_moe_weights(wd, r, aprefix, ap, ne, hidden, mi, lanes)
-    for op, tp in (("shared_gate", "BF16"), ("router", "BF16")):
-        q_lines.append(f"L{alid:02d}.{op} {tp}\n")
+    for op in ATTN_POST_BF16_QTABLE_OPS:
+        q_lines.append(f"L{alid:02d}.{op} BF16\n")
     q_lines.extend(splitk_fa_qtable_lines(alid))
 
 
@@ -403,14 +527,14 @@ def emit_fused_moe_unsplit(m, p, mm_op, hidden, si, mi, ne, top_k, lanes):
     se_d = top.MatMulOp(
         T([1, 1, hidden]),
         top.MulOp(T([1, 1, si]), [se_g, se_u], loc=loc(f"{p}se_mul"), ip=ip).output,
-        m.create_weight_op(f"{p}se_down.weight", [si, hidden]),
-        m.none_op, loc=loc(f"{p}se_down"), ip=ip,
+        m.create_weight_op(f"{p}se_down.weight", [hidden, si]),
+        m.none_op, right_transpose=True, loc=loc(f"{p}se_down"), ip=ip,
     ).output
     shared_out = top.MulOp(T([1, 1, hidden]), [se_d, sg], loc=loc(f"{p}shared_out"), ip=ip).output
 
     logits = top.MatMulOp(
-        T([1, 1, ne]), mm_op, m.create_weight_op(f"{p}router.weight", [hidden, ne]),
-        m.none_op, loc=loc(f"{p}router"), ip=ip,
+        T([1, 1, ne]), mm_op, m.create_weight_op(f"{p}router.weight", [ne, hidden]),
+        m.none_op, right_transpose=True, loc=loc(f"{p}router"), ip=ip,
     ).output
     probs = top.SoftmaxOp(T([1, 1, ne]), logits, axis=2, loc=loc(f"{p}router_sm"), ip=ip).output
     tk_vals, tk_idxs = emit_iter_topk_L(m, p, probs, ne, top_k, 1)
@@ -482,14 +606,14 @@ def emit_shared_router_L(m, p, mm_op, hidden, si, ne, top_k, L):
     se_d = top.MatMulOp(
         T([1, L, hidden]),
         top.MulOp(T([1, L, si]), [se_g, se_u], loc=loc(f"{p}se_mul"), ip=ip).output,
-        m.create_weight_op(f"{p}se_down.weight", [si, hidden]),
-        m.none_op, loc=loc(f"{p}se_down"), ip=ip,
+        m.create_weight_op(f"{p}se_down.weight", [hidden, si]),
+        m.none_op, right_transpose=True, loc=loc(f"{p}se_down"), ip=ip,
     ).output
     shared_out = top.MulOp(T([1, L, hidden]), [se_d, sg], loc=loc(f"{p}shared_out"), ip=ip).output
 
     logits = top.MatMulOp(
-        T([1, L, ne]), mm_op, m.create_weight_op(f"{p}router.weight", [hidden, ne]),
-        m.none_op, loc=loc(f"{p}router"), ip=ip,
+        T([1, L, ne]), mm_op, m.create_weight_op(f"{p}router.weight", [ne, hidden]),
+        m.none_op, right_transpose=True, loc=loc(f"{p}router"), ip=ip,
     ).output
     probs = top.SoftmaxOp(T([1, L, ne]), logits, axis=2, loc=loc(f"{p}router_sm"), ip=ip).output
     tk_vals, tk_idxs = emit_iter_topk_L(m, p, probs, ne, top_k, L)
@@ -520,8 +644,8 @@ def emit_lin_layer_decode(m, lid, in0, in_conv, in_rec, cfg, lanes):
         T([1, B, hidden]), in0, m.create_weight_op(f"{p}input_ln.weight", [hidden]),
         eps=eps, loc=loc(f"{p}input_ln"), ip=ip,
     ).output
-    qkv = top.MatMulOp(T([1, B, cdim]), xn, m.create_weight_op(f"{p}in_proj_qkv.weight", [hidden, cdim]), m.none_op, loc=loc(f"{p}in_proj_qkv"), ip=ip).output
-    z = top.MatMulOp(T([1, B, vdim]), xn, m.create_weight_op(f"{p}in_proj_z.weight", [hidden, vdim]), m.none_op, loc=loc(f"{p}in_proj_z"), ip=ip).output
+    qkv = top.MatMulOp(T([1, B, cdim]), xn, m.create_weight_op(f"{p}in_proj_qkv.weight", [cdim, hidden]), m.none_op, right_transpose=True, loc=loc(f"{p}in_proj_qkv"), ip=ip).output
+    z = top.MatMulOp(T([1, B, vdim]), xn, m.create_weight_op(f"{p}in_proj_z.weight", [vdim, hidden]), m.none_op, right_transpose=True, loc=loc(f"{p}in_proj_z"), ip=ip).output
     a = top.MatMulOp(T([1, B, vh]), xn, m.create_weight_op(f"{p}in_proj_a_t.weight", [vh, hidden]), m.create_weight_op(f"{p}in_proj_a.bias", [1, 1, vh]), right_transpose=True, loc=loc(f"{p}in_proj_a"), ip=ip).output
     b = top.MatMulOp(T([1, B, vh]), xn, m.create_weight_op(f"{p}in_proj_b_t.weight", [vh, hidden]), m.none_op, right_transpose=True, loc=loc(f"{p}in_proj_b"), ip=ip).output
 
@@ -553,7 +677,7 @@ def emit_lin_layer_decode(m, lid, in0, in_conv, in_rec, cfg, lanes):
         [top.ReshapeOp(T([1, 1, vdim]), core, shape=[1, 1, vdim], loc=loc(f"{p}gdn_flat"), ip=ip).output, z_act],
         loc=loc(f"{p}ggate"), ip=ip,
     ).output
-    o = top.MatMulOp(T([1, 1, hidden]), core, m.create_weight_op(f"{p}out_proj.weight", [vdim, hidden]), m.none_op, loc=loc(f"{p}out_proj"), ip=ip).output
+    o = top.MatMulOp(T([1, 1, hidden]), core, m.create_weight_op(f"{p}out_proj.weight", [hidden, vdim]), m.none_op, right_transpose=True, loc=loc(f"{p}out_proj"), ip=ip).output
     res = top.AddOp(T([1, 1, hidden]), [in0, o], loc=loc(f"{p}attn_add"), ip=ip).output
     mm = top.RMSNormOp(
         T([1, 1, hidden]), res, m.create_weight_op(f"{p}post_attn_ln.weight", [hidden]),
@@ -614,10 +738,13 @@ def emit_lin_pre_L(m, lid, in0, in_conv, cfg, L):
         T([1, L, hidden]), in0, m.create_weight_op(f"{p}input_ln.weight", [hidden]),
         eps=eps, loc=loc(f"{p}input_ln"), ip=ip,
     ).output
-    qkv = top.MatMulOp(T([1, L, cdim]), xn, m.create_weight_op(f"{p}in_proj_qkv.weight", [hidden, cdim]), m.none_op, loc=loc(f"{p}in_proj_qkv"), ip=ip).output
-    z = top.MatMulOp(T([1, L, vdim]), xn, m.create_weight_op(f"{p}in_proj_z.weight", [hidden, vdim]), m.none_op, loc=loc(f"{p}in_proj_z"), ip=ip).output
-    a = top.MatMulOp(T([1, L, vh]), xn, m.create_weight_op(f"{p}in_proj_a_t.weight", [vh, hidden]), m.create_weight_op(f"{p}in_proj_a.bias", [1, 1, vh]), right_transpose=True, loc=loc(f"{p}in_proj_a"), ip=ip).output
-    b = top.MatMulOp(T([1, L, vh]), xn, m.create_weight_op(f"{p}in_proj_b_t.weight", [vh, hidden]), m.none_op, right_transpose=True, loc=loc(f"{p}in_proj_b"), ip=ip).output
+    qkv = _emit_bf16_rt_matmul_L(m, xn, f"{p}in_proj_qkv.weight", cdim, hidden, L, f"{p}in_proj_qkv")
+    z = _emit_bf16_rt_matmul_L(m, xn, f"{p}in_proj_z.weight", vdim, hidden, L, f"{p}in_proj_z")
+    a = _emit_bf16_rt_matmul_L(
+        m, xn, f"{p}in_proj_a_t.weight", vh, hidden, L, f"{p}in_proj_a",
+        bias_op=m.create_weight_op(f"{p}in_proj_a.bias", [1, 1, vh]),
+    )
+    b = _emit_bf16_rt_matmul_L(m, xn, f"{p}in_proj_b_t.weight", vh, hidden, L, f"{p}in_proj_b")
 
     # Materialize prev3 into neuron memory so Concat(prev3, qkv) lowers to zero-copy only_merge=true.
     prev3 = top.MulConstOp(
@@ -668,7 +795,7 @@ def emit_lin_mid_L(m, lid, res_in, core_in, z_act, cfg, L, *, separate=False):
         [top.ReshapeOp(T([1, L, vdim]), core, shape=[1, L, vdim], loc=loc(f"{p}gdn_flat"), ip=ip).output, z_act],
         loc=loc(f"{p}ggate"), ip=ip,
     ).output
-    o = top.MatMulOp(T([1, L, hidden]), core, m.create_weight_op(f"{p}out_proj.weight", [vdim, hidden]), m.none_op, loc=loc(f"{p}out_proj"), ip=ip).output
+    o = _emit_bf16_rt_matmul_L(m, core, f"{p}out_proj.weight", hidden, vdim, L, f"{p}out_proj")
     res = top.AddOp(T([1, L, hidden]), [res_in, o], loc=loc(f"{p}attn_add"), ip=ip).output
     mm = top.RMSNormOp(
         T([1, L, hidden]), res, m.create_weight_op(f"{p}post_attn_ln.weight", [hidden]),
@@ -697,7 +824,7 @@ def emit_attn_pre_L(m, lid, in0, cos, sin, cfg, L, *, decode_batch=False):
     ).output
     qg = top.ReshapeOp(
         T([1, L, qh, 2 * hd]),
-        top.MatMulOp(T([1, L, 2 * qdim]), xn, m.create_weight_op(f"{p}q_proj.weight", [hidden, 2 * qdim]), m.none_op, loc=loc(f"{p}q_proj"), ip=ip).output,
+        _emit_bf16_rt_matmul_L(m, xn, f"{p}q_proj.weight", 2 * qdim, hidden, L, f"{p}q_proj"),
         shape=[1, L, qh, 2 * hd], loc=loc(f"{p}qg_r"), ip=ip,
     ).output
     q = _sl(m, top, loc, [1, L, qh, hd], qg, [0, 0, 0, 0], [1, L, qh, hd], f"{p}q_s")
@@ -764,7 +891,7 @@ def emit_attn_post_decode(m, lid, res_in, fa_out, gate_raw, cfg, lanes):
 
     gate = top.SigmoidOp(T([1, 1, qdim]), gate_raw, loc=loc(f"{p}g_sig"), ip=ip).output
     fa_g = top.MulOp(T([1, 1, qdim]), [fa_out, gate], loc=loc(f"{p}fag"), ip=ip).output
-    o = top.MatMulOp(T([1, 1, hidden]), fa_g, m.create_weight_op(f"{p}o_proj.weight", [qdim, hidden]), m.none_op, loc=loc(f"{p}o_proj"), ip=ip).output
+    o = top.MatMulOp(T([1, 1, hidden]), fa_g, m.create_weight_op(f"{p}o_proj.weight", [hidden, qdim]), m.none_op, right_transpose=True, loc=loc(f"{p}o_proj"), ip=ip).output
     res = top.AddOp(T([1, 1, hidden]), [res_in, o], loc=loc(f"{p}attn_add"), ip=ip).output
     mm = top.RMSNormOp(
         T([1, 1, hidden]), res, m.create_weight_op(f"{p}post_attn_ln.weight", [hidden]),
@@ -786,7 +913,7 @@ def emit_attn_mid_L(m, lid, res_in, fa_out, gate_raw, cfg, L, *, separate=False)
 
     gate = top.SigmoidOp(T([1, L, qdim]), gate_raw, loc=loc(f"{p}g_sig"), ip=ip).output
     fa_g = top.MulOp(T([1, L, qdim]), [fa_out, gate], loc=loc(f"{p}fag"), ip=ip).output
-    o = top.MatMulOp(T([1, L, hidden]), fa_g, m.create_weight_op(f"{p}o_proj.weight", [qdim, hidden]), m.none_op, loc=loc(f"{p}o_proj"), ip=ip).output
+    o = _emit_bf16_rt_matmul_L(m, fa_g, f"{p}o_proj.weight", hidden, qdim, L, f"{p}o_proj")
     res = top.AddOp(T([1, L, hidden]), [res_in, o], loc=loc(f"{p}attn_add"), ip=ip).output
     mm = top.RMSNormOp(
         T([1, L, hidden]), res, m.create_weight_op(f"{p}post_attn_ln.weight", [hidden]),
@@ -830,8 +957,8 @@ def _build_and_fold_lin_prefill(
             mp.write_text(mlir_txt)
             mlirs.append(mp)
         if not only_mlir:
-            bm = _deploy_and_remap(sub_pre, mlir_txt, pf_pre, q_txt, stage_final, stage_npz,
-                                   sub_pre / f"{pf_pre}.bmodel", target)
+            bm = _deploy_and_remap_mc47(sub_pre, mlir_txt, pf_pre, q_txt, stage_final, stage_npz,
+                                        sub_pre / f"{pf_pre}.bmodel", target)
             _fold_bmodel(acc_bm, bm, sdir)
 
         sub_mid = sdir / f"pf_L{lid}_mid_n{L}"
@@ -849,8 +976,8 @@ def _build_and_fold_lin_prefill(
             mp.write_text(mlir_txt)
             mlirs.append(mp)
         if not only_mlir:
-            bm = _deploy_and_remap(sub_mid, mlir_txt, pf_mid, q_txt, stage_final, stage_npz,
-                                   sub_mid / f"{pf_mid}.bmodel", target)
+            bm = _deploy_and_remap_mc47(sub_mid, mlir_txt, pf_mid, q_txt, stage_final, stage_npz,
+                                        sub_mid / f"{pf_mid}.bmodel", target)
             _fold_bmodel(acc_bm, bm, sdir)
 
 
@@ -881,8 +1008,8 @@ def _build_and_fold_attn_pre_prefill(
             mp.write_text(mlir_txt)
             mlirs.append(mp)
         if not only_mlir:
-            bm = _deploy_and_remap(sub_pre, mlir_txt, pf_pre, q_txt, stage_final, stage_npz,
-                                   sub_pre / f"{pf_pre}.bmodel", target)
+            bm = _deploy_and_remap_mc47(sub_pre, mlir_txt, pf_pre, q_txt, stage_final, stage_npz,
+                                        sub_pre / f"{pf_pre}.bmodel", target)
             _fold_bmodel(acc_bm, bm, sdir)
 
 
@@ -913,8 +1040,8 @@ def _build_and_fold_attn_mid_prefill(
             mp.write_text(mlir_txt)
             mlirs.append(mp)
         if not only_mlir:
-            bm = _deploy_and_remap(sub_mid, mlir_txt, pf_mid, q_txt, stage_final, stage_npz,
-                                   sub_mid / f"{pf_mid}.bmodel", target)
+            bm = _deploy_and_remap_mc47(sub_mid, mlir_txt, pf_mid, q_txt, stage_final, stage_npz,
+                                        sub_mid / f"{pf_mid}.bmodel", target)
             _fold_bmodel(acc_bm, bm, sdir)
 
 

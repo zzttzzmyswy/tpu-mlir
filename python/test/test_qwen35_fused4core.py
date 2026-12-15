@@ -42,6 +42,8 @@ from llm.Qwen3_5Fused4Core import (
     add_attn_post_weights,
     add_attn_pre_weights,
     add_lin_layer_weights,
+    bf16_qtable_lines,
+    build_batch_stage,
     build_lm_head,
     build_manifest,
     build_pf_fa,
@@ -63,6 +65,7 @@ from llm.Qwen3_5Fused4Core import (
     remap_final_mlir_to_stage,
     stage_bmodel_names,
     stage_windows,
+    unpack_compressed_tensors_int4,
     unpack_embed_w8_rows,
     unpack_gptq_int4,
 )
@@ -247,6 +250,115 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
         fused = fuse_linear_specs([("w4", *w1_a16), ("w4", *w2_a16)])
         self.assertEqual(fused[0], "w4")
         np.testing.assert_allclose(_dequant_a16(*fused[1:]), np.concatenate([ref1, ref2], axis=0), rtol=0, atol=1e-6)
+
+    def test_unpack_compressed_tensors_int4_bit_exact_and_load_linear_spec(self):
+        rng = np.random.default_rng(2026)
+        K, N1, N2 = 256, 32, 64
+        c1 = rng.integers(0, 16, size=(N1, K), dtype=np.int32)
+        c2 = rng.integers(0, 16, size=(N2, K), dtype=np.int32)
+        s1 = (rng.uniform(0.005, 0.05, size=(N1, K // 128))).astype(np.float32)
+        s2 = (rng.uniform(0.005, 0.05, size=(N2, K // 128))).astype(np.float32)
+
+        def pack_ct(codes):
+            n, k = codes.shape
+            c8 = codes.reshape(n, k // 8, 8)
+            packed = np.zeros((n, k // 8), dtype=np.int32)
+            for i in range(8):
+                packed |= (c8[:, :, i] & 0xF) << (4 * i)
+            return torch.from_numpy(packed)
+
+        wp1, ws1 = pack_ct(c1), torch.from_numpy(s1).bfloat16()
+        wp2, ws2 = pack_ct(c2), torch.from_numpy(s2).bfloat16()
+        w1 = unpack_compressed_tensors_int4(wp1, ws1, torch.tensor([N1, K], dtype=torch.int64))
+        w2 = unpack_compressed_tensors_int4(wp2, ws2, torch.tensor([N2, K], dtype=torch.int64))
+        ref1 = (c1.astype(np.float32) - 8.0) * np.repeat(ws1.float().numpy(), 128, axis=1)
+        ref2 = (c2.astype(np.float32) - 8.0) * np.repeat(ws2.float().numpy(), 128, axis=1)
+        np.testing.assert_allclose(_dequant_a16(*w1), ref1, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(_dequant_a16(*w2), ref2, rtol=0, atol=1e-6)
+        self.assertTrue(np.all(w1[2] == 8))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            save_file({
+                "a.weight_packed": wp1,
+                "a.weight_scale": ws1,
+                "a.weight_shape": torch.tensor([N1, K], dtype=torch.int64),
+                "b.weight_packed": wp2,
+                "b.weight_scale": ws2,
+                "b.weight_shape": torch.tensor([N2, K], dtype=torch.int64),
+                "bad_gidx.weight_packed": wp1.clone(),
+                "bad_gidx.weight_scale": ws1.clone(),
+                "bad_gidx.weight_g_idx": torch.zeros(K, dtype=torch.int32),
+                "bad_zp.weight_packed": wp1.clone(),
+                "bad_zp.weight_scale": ws1.clone(),
+                "bad_zp.weight_zero_point": torch.zeros((N1, K // 128), dtype=torch.int32),
+            }, str(root / "model.safetensors"))
+            reader = SafetensorsReader(root)
+            sa = load_linear_spec(reader, "a")
+            sb = load_linear_spec(reader, "b")
+            self.assertEqual(sa[0], "w4")
+            fused = fuse_linear_specs([sa, sb])
+            np.testing.assert_allclose(_dequant_a16(*fused[1:]), np.concatenate([ref1, ref2], axis=0), rtol=0, atol=1e-6)
+            with self.assertRaisesRegex(ValueError, "g_idx"):
+                load_linear_spec(reader, "bad_gidx")
+            with self.assertRaisesRegex(ValueError, "zero_point"):
+                load_linear_spec(reader, "bad_zp")
+
+    def test_bf16_qtable_for_float_projections_and_zero_regression_for_all_int4(self):
+        """Mixed INT4+BF16 checkpoints (Qwen3.8 in_proj_ab) emit BF16 qtable; all-INT4 Qwen3.5 emits none."""
+        try:
+            import tpu_mlir  # noqa: F401
+        except ImportError:
+            self.skipTest("tpu_mlir not installed")
+
+        # 1. All-INT4 checkpoint (Qwen3.5-9B/4B style: vh=8 divisible by 8 -> in_proj_a/b quantized)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt, out = root / "ckpt_int4", root / "out_int4"
+            ckpt.mkdir()
+            out.mkdir()
+            cfg = _make_synthetic_ckpt(ckpt, num_layers=8, quantized=True, with_vit=False)
+            # Upgrade vh=4 in_proj_a/b to quantized INT4 so every linear projection is w4 (like Qwen3.5-9B/4B)
+            r = SafetensorsReader(ckpt)
+            sd = {k: r.pt(k) for k in r.weight_map}
+            rng = torch.Generator().manual_seed(99)
+            for lid in (0, 1, 2, 4, 5, 6):
+                for ab in ("in_proj_a", "in_proj_b"):
+                    key = f"model.language_model.layers.{lid}.linear_attn.{ab}"
+                    sd.pop(key + ".weight")
+                    codes = torch.randint(0, 16, (256, 8), generator=rng, dtype=torch.int32)
+                    zeros = torch.full((2, 8), 8, dtype=torch.int32)
+                    scales = torch.full((2, 8), 0.01, dtype=torch.float16)
+                    qw, qz = _pack_gptq_int4(codes, zeros, zero_offset=1)
+                    sd[key + ".qweight"] = qw[:, :4]
+                    sd[key + ".qzeros"] = qz[:, :1]
+                    sd[key + ".scales"] = scales[:, :4]
+            # Wait: check pure helper contract directly with all-w4 meta + synthetic mixed checkpoint
+            self.assertEqual(bf16_qtable_lines({"L00.in_proj_qkvz": ("w4", 256, 256, 128), "L00.in_proj_ab": ("w4", 256, 8, 128)}, prequantized=True), [])
+            self.assertEqual(bf16_qtable_lines({"L00.in_proj_ab": ("f32", 256, 8, 128)}, prequantized=False), [])
+            self.assertEqual(
+                bf16_qtable_lines({"L00.in_proj_qkvz": ("w4", 256, 256, 128), "L00.in_proj_ab": ("f32", 256, 8, 128)}, prequantized=True),
+                ["L00.in_proj_ab BF16\n"],
+            )
+
+            # In default _make_synthetic_ckpt (vh=4 not divisible by 8), in_proj_a/b are BF16 while all other linear ops are w4 (exact Qwen3.8 layout!)
+            build_shift_head(ckpt, out, prefill_lens=(4,), only_mlir=True)
+            build_shift_stage(0, ckpt, out, windows=(64,), prefill_lens=(4,), only_mlir=True)
+            build_shift_tail(ckpt, out, windows=(64,), prefill_lens=(4,), only_mlir=True)
+            build_batch_stage(ckpt, out, 0, 2, only_mlir=True)
+            build_batch_stage(ckpt, out, 1, 2, only_mlir=True)
+            build_batch_stage(ckpt, out, 2, 2, only_mlir=True)
+
+            self.assertEqual((out / "shift_head" / "q.txt").read_text().splitlines(),
+                             ["L00.in_proj_ab BF16", "L01.in_proj_ab BF16", "L02.in_proj_ab BF16"])
+            self.assertEqual((out / "shift_stage_0" / "q.txt").read_text().splitlines(),
+                             ["L04.in_proj_ab BF16", "L05.in_proj_ab BF16", "L06.in_proj_ab BF16"])
+            self.assertFalse((out / "shift_tail" / "q.txt").exists())
+            self.assertEqual((out / "qwen35_cb_0_b2" / "q.txt").read_text().splitlines(),
+                             ["L00.in_proj_ab BF16", "L01.in_proj_ab BF16", "L02.in_proj_ab BF16"])
+            self.assertEqual((out / "qwen35_cb_1_b2" / "q.txt").read_text().splitlines(),
+                             ["L04.in_proj_ab BF16", "L05.in_proj_ab BF16", "L06.in_proj_ab BF16"])
+            self.assertFalse((out / "qwen35_cb_2_b2" / "q.txt").exists())
 
     def test_embed_bf16_binary_export_embf_v1_bit_exact(self):
         """Verify EMBF v1 64B header protocol and bit-exact BF16 rows across vocab/hidden sizes."""

@@ -47,6 +47,19 @@ class ExportTest(unittest.TestCase):
         for key, value in [('group_size', 32), ('bits', 8), ('packing_format', 'auto_round:auto_awq')]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.q.validate(dict(self.cfg, quantization_config=dict(self.cfg['quantization_config'], **{key: value})))
+        ct_qcfg = dict(
+            quant_method='compressed-tensors',
+            format='pack-quantized',
+            config_groups=dict(group_0=dict(weights=dict(
+                num_bits=4, group_size=128, symmetric=True, type='int', strategy='group',
+            ))),
+        )
+        self.q.validate(dict(self.cfg, quantization_config=ct_qcfg))
+        for key, bad_val in [('num_bits', 8), ('group_size', 64), ('symmetric', False)]:
+            bad_w = dict(ct_qcfg['config_groups']['group_0']['weights'], **{key: bad_val})
+            bad_q = dict(ct_qcfg, config_groups=dict(group_0=dict(weights=bad_w)))
+            with self.subTest(ct_key=key), self.assertRaises(ValueError):
+                self.q.validate(dict(self.cfg, quantization_config=bad_q))
 
     def test_mtp_head_reuses_vocab_without_applying_main_norm_twice(self):
         import numpy as np
@@ -58,6 +71,47 @@ class ExportTest(unittest.TestCase):
     def test_mtp_rejects_missing_norm_or_unquantized_projection(self):
         with self.assertRaisesRegex(ValueError, 'mtp'):
             self.q.validate_mtp_keys(set())
+        base_keys = {
+            'mtp.norm.weight', 'mtp.pre_fc_norm_hidden.weight',
+            'mtp.pre_fc_norm_embedding.weight', 'mtp.fc.weight',
+            'mtp.layers.0.input_layernorm.weight', 'mtp.layers.0.post_attention_layernorm.weight',
+            'mtp.layers.0.self_attn.k_norm.weight', 'mtp.layers.0.self_attn.q_norm.weight',
+        }
+        projs = ['mlp.gate_proj', 'mlp.up_proj', 'mlp.down_proj',
+                 'self_attn.q_proj', 'self_attn.k_proj', 'self_attn.v_proj', 'self_attn.o_proj']
+        # RedHatAI native BF16 MTP keys accepted
+        self.q.validate_mtp_keys(base_keys | {f'mtp.layers.0.{p}.weight' for p in projs})
+        # AutoRound GPTQ INT4 MTP keys accepted
+        self.q.validate_mtp_keys(base_keys | {f'mtp.layers.0.{p}.{s}' for p in projs for s in ('qweight', 'scales', 'qzeros')})
+        # Missing one projection fails
+        with self.assertRaisesRegex(ValueError, 'missing mtp'):
+            self.q.validate_mtp_keys(base_keys | {f'mtp.layers.0.{p}.weight' for p in projs[:-1]})
+
+    def test_mtp_qtable_preserves_mt_fc_and_bf16_mtp_projections(self):
+        self.assertEqual(
+            self.q.mtp_pre_qtable_lines({'L00.qkv_proj': ('w4', 5120, 14336, 128)}),
+            ['mt_fc BF16\n'],
+        )
+        self.assertEqual(
+            self.q.mtp_pre_qtable_lines({'L00.qkv_proj': ('f32', 5120, 14336, 128)}),
+            ['mt_fc BF16\n', 'L00.qkv_proj BF16\n'],
+        )
+        bf16_post_keys = {
+            'mtp.layers.0.self_attn.o_proj.weight',
+            'mtp.layers.0.mlp.gate_proj.weight',
+            'mtp.layers.0.mlp.up_proj.weight',
+            'mtp.layers.0.mlp.down_proj.weight',
+        }
+        self.assertTrue(self.q.mtp_post_is_bf16(bf16_post_keys))
+        self.assertFalse(self.q.mtp_post_is_bf16({'mtp.layers.0.self_attn.o_proj.qweight'}))
+        self.assertEqual(
+            self.q.mtp_post_qtable_lines({}, bf16_rt=True),
+            ['mtp.o_proj BF16\n', 'mtp.mlp_gate BF16\n', 'mtp.mlp_up BF16\n', 'mtp.mlp_down BF16\n'],
+        )
+        self.assertEqual(
+            self.q.mtp_post_qtable_lines({'L00.o_proj': ('w4', 6144, 5120, 128)}, bf16_rt=False),
+            [],
+        )
 
     def test_compiled_mtp_handoff_needs_bf16_gate(self):
         with self.assertRaisesRegex(ValueError, "gate"):
