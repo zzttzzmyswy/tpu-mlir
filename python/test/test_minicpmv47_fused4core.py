@@ -404,7 +404,7 @@ class DecodeBatchTest(unittest.TestCase):
 
     def test_attention_batch_contract(self):
         cfg = _make_mini_config()
-        for b in (2, 4):
+        for b in (2, 3, 4, 5, 6, 7, 8):
             pre = mc47.batch_layer_mlir(cfg, 3, b, pre=True)
             for lane in range(b):
                 self.assertIn(f'loc("k_{lane}")', pre)
@@ -416,7 +416,7 @@ class DecodeBatchTest(unittest.TestCase):
             self.assertIn('loc("g_bf16")', post)
             self.assertEqual(post.count('"top.Mlp"'), b)
             self.assertEqual(post.count('loc("L03.router")'), 1)
-        for lid, batch, pre in [(0, 2, True), (0, 3, False), (40, 4, False)]:
+        for lid, batch, pre in [(0, 2, True), (0, 9, False), (40, 4, False)]:
             with self.assertRaises(ValueError):
                 mc47.batch_layer_mlir(cfg, lid, batch, pre)
 
