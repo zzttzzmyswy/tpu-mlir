@@ -442,8 +442,8 @@ def build_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=DEFAULT_WINDO
 
 def build_lm_head(ckpt: Path, out_dir: Path, chip="cv84x6", only_mlir=False, *, batch=1, quantize="BF16"):
     """Share the four vocab slabs while keeping one ArgMax per lane and slab."""
-    if batch not in (1, 2, 4):
-        raise ValueError("Qwen4 decode uses static widths 1, 2 and 4")
+    if batch not in range(1, 9):
+        raise ValueError("Qwen4 static decode widths must be in [1, 8]")
     q_up = quantize.upper()
     if q_up not in ("BF16", "W8BF16", "W4BF16"):
         raise ValueError(f"Unsupported lm_head quantize mode: {quantize}")
