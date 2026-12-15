@@ -163,7 +163,7 @@ def emit_iter_topk_L(m, p, probs, ne, top_k, L):
     return vcat, icat
 
 
-def emit_fused_moe_unsplit(m, p, mixed_op, hidden, si, mi, ne, top_k, lanes):
+def emit_fused_moe_unsplit(m, p, mixed_op, hidden, si, mi, ne, top_k, lanes, *, router_topk=emit_iter_topk_L):
     """Unsplit mi=512 single-MlpOp Decode MoE emitter for L=1 (preserves >=39.4 tok/s Decode speed
     and exposes contiguous [256, 512, 1024] / [256, 2048, 256] weights in stage coeff_mem for
     zero-copy Prefill `qwen4_pf_expert_mlp`)."""
@@ -177,7 +177,7 @@ def emit_fused_moe_unsplit(m, p, mixed_op, hidden, si, mi, ne, top_k, lanes):
     shared_out = top.MulOp(T([1, 1, hidden]), [se_d, sg], loc=loc(f"{p}shared_out"), ip=ip).output
     logits = top.MatMulOp(T([1, 1, ne]), mixed_op, m.create_weight_op(f"{p}router.weight", [hidden, ne]), m.none_op, loc=loc(f"{p}router"), ip=ip).output
     probs = top.SoftmaxOp(T([1, 1, ne]), logits, axis=2, loc=loc(f"{p}router_sm"), ip=ip).output
-    tk_vals, tk_idxs = emit_iter_topk_L(m, p, probs, ne, top_k, 1)
+    tk_vals, tk_idxs = router_topk(m, p, probs, ne, top_k, 1)
     ssum = top.ReduceOp(T([1, 1, 1]), tk_vals, axes=[2], keepdims=True, mode=StringAttr.get("ReduceSum"), loc=loc(f"{p}rsum"), ip=ip).output
     s_norm = top.DivOp(T([1, 1, top_k]), [tk_vals, ssum], loc=loc(f"{p}rdiv"), ip=ip).output
     b = f"{p}exp_s0"
@@ -278,7 +278,7 @@ def emit_fused_moe_split2(m, p, mixed_op, hidden, si, mi, ne, top_k, lanes, L):
     return acc
 
 
-def emit_shared_router_L(m, p, mixed_op, hidden, si, ne, top_k, L):
+def emit_shared_router_L(m, p, mixed_op, hidden, si, ne, top_k, L, *, router_topk=emit_iter_topk_L):
     """Shared expert + router TopK(8) only (100% TPU_STATIC, separated from dynamic MlpOp)."""
     loc, StringAttr, top, _, _ = _mlir_env()
     T, ip = m.get_tensor_type, m.insert_point
@@ -290,7 +290,7 @@ def emit_shared_router_L(m, p, mixed_op, hidden, si, ne, top_k, L):
     shared_out = top.MulOp(T([1, L, hidden]), [se_d, sg], loc=loc(f"{p}shared_out"), ip=ip).output
     logits = top.MatMulOp(T([1, L, ne]), mixed_op, m.create_weight_op(f"{p}router.weight", [hidden, ne]), m.none_op, loc=loc(f"{p}router"), ip=ip).output
     probs = top.SoftmaxOp(T([1, L, ne]), logits, axis=2, loc=loc(f"{p}router_sm"), ip=ip).output
-    tk_vals, tk_idxs = emit_iter_topk_L(m, p, probs, ne, top_k, L)
+    tk_vals, tk_idxs = router_topk(m, p, probs, ne, top_k, L)
     ssum = top.ReduceOp(T([1, L, 1]), tk_vals, axes=[2], keepdims=True, mode=StringAttr.get("ReduceSum"), loc=loc(f"{p}rsum"), ip=ip).output
     s_norm = top.DivOp(T([1, L, top_k]), [tk_vals, ssum], loc=loc(f"{p}rdiv"), ip=ip).output
     return shared_out, tk_idxs, s_norm
@@ -489,7 +489,8 @@ def emit_rope_explicit_L(m, tag, x, cos, sin, L, heads, rot_dim):
 
 
 def emit_lin_layer_unified(m, lid, in0, in_conv, in_rec, cfg, lanes, L,
-                           ple_emb=None, ple_hist=None, gdn_consts=None, C=64):
+                           ple_emb=None, ple_hist=None, gdn_consts=None, C=64, *,
+                           router_topk=emit_iter_topk_L, decode_conv=None):
     """Unified linear-attention layer for Decode (L=1) and Prefill (L>=64) with identical coeff_mem."""
     loc, StringAttr, top, _, _ = _mlir_env()
     tc = cfg["text_config"]
@@ -510,18 +511,22 @@ def emit_lin_layer_unified(m, lid, in0, in_conv, in_rec, cfg, lanes, L,
     a = top.MatMulOp(T([1, L, vh]), mixed, m.create_weight_op(f"{p}in_proj_a_t.weight", [vh, hidden]), m.create_weight_op(f"{p}in_proj_a.bias", [1, 1, vh]), right_transpose=True, loc=loc(f"{p}in_proj_a"), ip=ip).output
     b = top.MatMulOp(T([1, L, vh]), mixed, m.create_weight_op(f"{p}in_proj_b_t.weight", [vh, hidden]), m.none_op, right_transpose=True, loc=loc(f"{p}in_proj_b"), ip=ip).output
 
-    prev3 = _sl(m, top, loc, [1, ck - 1, cdim], in_conv, [0, 1, 0], [1, ck, cdim], f"{p}prev3")
-    cseq = top.ConcatOp(T([1, L + ck - 1, cdim]), [prev3, qkv], axis=1, loc=loc(f"{p}cseq"), ip=ip).output
-    conv_out = cseq if L == 1 else _sl(m, top, loc, [1, ck, cdim], cseq, [0, L - 1, 0], [1, L + ck - 1, cdim], f"{p}conv_out")
-    acc = None
-    for k in range(ck):
-        tap = _sl(m, top, loc, [1, L, cdim], cseq, [0, k, 0], [1, k + L, cdim], f"{p}ct{k}")
-        wk = m.create_weight_op(f"{p}conv1d_k{k}.weight", [1, 1, cdim])
-        prod = top.MulOp(T([1, L, cdim]), [tap, wk], loc=loc(f"{p}cm{k}"), ip=ip).output
-        acc = prod if acc is None else top.AddOp(T([1, L, cdim]), [acc, prod], loc=loc(f"{p}ca{k}"), ip=ip).output
+    if L == 1 and decode_conv is not None:
+        conv_out, cr = decode_conv(m, p, p, in_conv, qkv)
+    else:
+        prev3 = _sl(m, top, loc, [1, ck - 1, cdim], in_conv, [0, 1, 0], [1, ck, cdim], f"{p}prev3")
+        cseq = top.ConcatOp(T([1, L + ck - 1, cdim]), [prev3, qkv], axis=1, loc=loc(f"{p}cseq"), ip=ip).output
+        conv_out = cseq if L == 1 else _sl(m, top, loc, [1, ck, cdim], cseq, [0, L - 1, 0], [1, L + ck - 1, cdim], f"{p}conv_out")
+        acc = None
+        for k in range(ck):
+            tap = _sl(m, top, loc, [1, L, cdim], cseq, [0, k, 0], [1, k + L, cdim], f"{p}ct{k}")
+            wk = m.create_weight_op(f"{p}conv1d_k{k}.weight", [1, 1, cdim])
+            prod = top.MulOp(T([1, L, cdim]), [tap, wk], loc=loc(f"{p}cm{k}"), ip=ip).output
+            acc = prod if acc is None else top.AddOp(T([1, L, cdim]), [acc, prod], loc=loc(f"{p}ca{k}"), ip=ip).output
 
     if L == 1:
-        cr = top.SiLUOp(T([1, cdim]), top.ReshapeOp(T([1, cdim]), acc, shape=[1, cdim], loc=loc(f"{p}cr_r"), ip=ip).output, loc=loc(f"{p}csilu"), ip=ip).output
+        if decode_conv is None:
+            cr = top.SiLUOp(T([1, cdim]), top.ReshapeOp(T([1, cdim]), acc, shape=[1, cdim], loc=loc(f"{p}cr_r"), ip=ip).output, loc=loc(f"{p}csilu"), ip=ip).output
         q = _sl(m, top, loc, [1, kdim], cr, [0, 0], [1, kdim], f"{p}qs")
         k_t = _sl(m, top, loc, [1, kdim], cr, [0, kdim], [1, 2 * kdim], f"{p}ks")
         v = _sl(m, top, loc, [1, vdim], cr, [0, 2 * kdim], [1, cdim], f"{p}vs")
@@ -544,7 +549,7 @@ def emit_lin_layer_unified(m, lid, in0, in_conv, in_rec, cfg, lanes, L,
     res = emit_hc_add_L(m, f"{p}attn_add", in0, o, a_inj, hidden, hc, L)
     mm, minj = emit_hc_L(m, f"{p}mlp_hc", res, hc, hidden, hc_lr, eps, L)
     if L == 1:
-        moe = emit_fused_moe_unsplit(m, p, mm, hidden, si, mi, ne, top_k, lanes)
+        moe = emit_fused_moe_unsplit(m, p, mm, hidden, si, mi, ne, top_k, lanes, router_topk=router_topk)
     else:
         moe = emit_fused_moe_split2(m, p, mm, hidden, si, mi, ne, top_k, lanes, L)
     return emit_hc_add_L(m, f"{p}mlp_add", res, moe, minj, hidden, hc, L), conv_out, rec_out, ple_hist_out
@@ -579,7 +584,7 @@ def emit_attn_pre_L(m, lid, in0, cos, sin, cfg, L):
     return q, k_cat, v, gate_raw, a_inj, mixed
 
 
-def emit_lin_pre_L(m, lid, in0, in_conv, cfg, L, ple_emb=None, ple_hist=None):
+def emit_lin_pre_L(m, lid, in0, in_conv, cfg, L, ple_emb=None, ple_hist=None, *, prefill_conv=None):
     """Linear-attention pre-GDN subgraph (100% TPU_STATIC): optional PLE + attn_hc + qkvz/ab + conv1d."""
     loc, _, top, _, _ = _mlir_env()
     tc = cfg["text_config"]
@@ -600,29 +605,32 @@ def emit_lin_pre_L(m, lid, in0, in_conv, cfg, L, ple_emb=None, ple_hist=None):
     a = top.MatMulOp(T([1, L, vh]), mixed, m.create_weight_op(f"{p}in_proj_a_t.weight", [vh, hidden]), m.create_weight_op(f"{p}in_proj_a.bias", [1, 1, vh]), right_transpose=True, loc=loc(f"{p}in_proj_a"), ip=ip).output
     b = top.MatMulOp(T([1, L, vh]), mixed, m.create_weight_op(f"{p}in_proj_b_t.weight", [vh, hidden]), m.none_op, right_transpose=True, loc=loc(f"{p}in_proj_b"), ip=ip).output
 
-    # Materialize prev3 (48 KB) into neuron memory so Concat(prev3, qkv) lowers to zero-copy only_merge=true
-    # (eliminates 33.6 MB S2S copy at L=2048; -0.785 ms/layer = -23.6 ms/2K verified on 10160).
-    prev3 = top.MulConstOp(T([1, ck - 1, cdim]), _sl(m, top, loc, [1, ck - 1, cdim], in_conv, [0, 1, 0], [1, ck, cdim], f"{p}prev3"), const_val=1.0, loc=loc(f"{p}prev3_m"), ip=ip).output
-    cseq = top.ConcatOp(T([1, L + ck - 1, cdim]), [prev3, qkv], axis=1, loc=loc(f"{p}cseq"), ip=ip).output
-    conv_out = _sl(m, top, loc, [1, ck, cdim], cseq, [0, L - 1, 0], [1, L + ck - 1, cdim], f"{p}conv_out")
-    acc = None
-    for k in range(ck):
-        tap = _sl(m, top, loc, [1, L, cdim], cseq, [0, k, 0], [1, k + L, cdim], f"{p}ct{k}")
-        wk = m.create_weight_op(f"{p}conv1d_k{k}.weight", [1, 1, cdim])
-        prod = top.MulOp(T([1, L, cdim]), [tap, wk], loc=loc(f"{p}cm{k}"), ip=ip).output
-        acc = prod if acc is None else top.AddOp(T([1, L, cdim]), [acc, prod], loc=loc(f"{p}ca{k}"), ip=ip).output
+    if prefill_conv is not None:
+        q, k_t, v, conv_out = prefill_conv(m, p, qkv, in_conv, L)
+    else:
+        # Materialize prev3 (48 KB) into neuron memory so Concat(prev3, qkv) lowers to zero-copy only_merge=true
+        # (eliminates 33.6 MB S2S copy at L=2048; -0.785 ms/layer = -23.6 ms/2K verified on 10160).
+        prev3 = top.MulConstOp(T([1, ck - 1, cdim]), _sl(m, top, loc, [1, ck - 1, cdim], in_conv, [0, 1, 0], [1, ck, cdim], f"{p}prev3"), const_val=1.0, loc=loc(f"{p}prev3_m"), ip=ip).output
+        cseq = top.ConcatOp(T([1, L + ck - 1, cdim]), [prev3, qkv], axis=1, loc=loc(f"{p}cseq"), ip=ip).output
+        conv_out = _sl(m, top, loc, [1, ck, cdim], cseq, [0, L - 1, 0], [1, L + ck - 1, cdim], f"{p}conv_out")
+        acc = None
+        for k in range(ck):
+            tap = _sl(m, top, loc, [1, L, cdim], cseq, [0, k, 0], [1, k + L, cdim], f"{p}ct{k}")
+            wk = m.create_weight_op(f"{p}conv1d_k{k}.weight", [1, 1, cdim])
+            prod = top.MulOp(T([1, L, cdim]), [tap, wk], loc=loc(f"{p}cm{k}"), ip=ip).output
+            acc = prod if acc is None else top.AddOp(T([1, L, cdim]), [acc, prod], loc=loc(f"{p}ca{k}"), ip=ip).output
 
-    cr = top.SiLUOp(T([1, L, cdim]), acc, loc=loc(f"{p}csilu"), ip=ip).output
-    q = top.ReshapeOp(T([1, L, kh, hd]), _sl(m, top, loc, [1, L, kdim], cr, [0, 0, 0], [1, L, kdim], f"{p}qs"), shape=[1, L, kh, hd], loc=loc(f"{p}qr"), ip=ip).output
-    k_t = top.ReshapeOp(T([1, L, kh, hd]), _sl(m, top, loc, [1, L, kdim], cr, [0, 0, kdim], [1, L, 2 * kdim], f"{p}ks"), shape=[1, L, kh, hd], loc=loc(f"{p}kr"), ip=ip).output
-    v = top.ReshapeOp(T([1, L, vh, hd]), _sl(m, top, loc, [1, L, vdim], cr, [0, 0, 2 * kdim], [1, L, cdim], f"{p}vs"), shape=[1, L, vh, hd], loc=loc(f"{p}vr"), ip=ip).output
+        cr = top.SiLUOp(T([1, L, cdim]), acc, loc=loc(f"{p}csilu"), ip=ip).output
+        q = top.ReshapeOp(T([1, L, kh, hd]), _sl(m, top, loc, [1, L, kdim], cr, [0, 0, 0], [1, L, kdim], f"{p}qs"), shape=[1, L, kh, hd], loc=loc(f"{p}qr"), ip=ip).output
+        k_t = top.ReshapeOp(T([1, L, kh, hd]), _sl(m, top, loc, [1, L, kdim], cr, [0, 0, kdim], [1, L, 2 * kdim], f"{p}ks"), shape=[1, L, kh, hd], loc=loc(f"{p}kr"), ip=ip).output
+        v = top.ReshapeOp(T([1, L, vh, hd]), _sl(m, top, loc, [1, L, vdim], cr, [0, 0, 2 * kdim], [1, L, cdim], f"{p}vs"), shape=[1, L, vh, hd], loc=loc(f"{p}vr"), ip=ip).output
     beta = top.MulConstOp(T([1, L, vh]), top.SigmoidOp(T([1, L, vh]), b, loc=loc(f"{p}bsig"), ip=ip).output, const_val=1.0, loc=loc(f"{p}beta_bf16"), ip=ip).output
     z_sig = top.MulConstOp(T([1, L, vdim]), top.SigmoidOp(T([1, L, vdim]), z, loc=loc(f"{p}zsig"), ip=ip).output, const_val=1.0, loc=loc(f"{p}zsig_bf16"), ip=ip).output
     g = top.MulOp(T([1, L, vh]), [top.SoftplusOp(T([1, L, vh]), a, loc=loc(f"{p}asp"), ip=ip).output, m.create_weight_op(f"{p}A_log.weight", [1, 1, vh])], loc=loc(f"{p}gmul"), ip=ip).output
     return q, k_t, v, g, beta, z_sig, a_inj, conv_out, ple_hist_out, x_ple
 
 
-def emit_lin_mid_L(m, lid, res_in, core_in, z_in, a_inj, cfg, L):
+def emit_lin_mid_L(m, lid, res_in, core_in, z_in, a_inj, cfg, L, *, router_topk=emit_iter_topk_L):
     """Linear-attention post-GDN pre-MoE subgraph (100% TPU_STATIC): norm+gate+o_proj+hc+shared+router."""
     loc, _, top, _, _ = _mlir_env()
     tc = cfg["text_config"]
@@ -637,12 +645,12 @@ def emit_lin_mid_L(m, lid, res_in, core_in, z_in, a_inj, cfg, L):
     o = top.MatMulOp(T([1, L, hidden]), core, m.create_weight_op(f"{p}out_proj.weight", [vdim, hidden]), m.none_op, loc=loc(f"{p}out_proj"), ip=ip).output
     res = emit_hc_add_L(m, f"{p}attn_add", res_in, o, a_inj, hidden, hc, L)
     mm, minj = emit_hc_L(m, f"{p}mlp_hc", res, hc, hidden, hc_lr, eps, L)
-    shared_out, tk_idxs, s_norm = emit_shared_router_L(m, p, mm, hidden, si, ne, top_k, L)
+    shared_out, tk_idxs, s_norm = emit_shared_router_L(m, p, mm, hidden, si, ne, top_k, L, router_topk=router_topk)
     res_shared = emit_hc_add_L(m, f"{p}mlp_add", res, shared_out, minj, hidden, hc, L)
     return res_shared, mm, minj, tk_idxs, s_norm
 
 
-def emit_attn_mid_L(m, lid, res_in, fa_out, gate_raw, a_inj, cfg, L):
+def emit_attn_mid_L(m, lid, res_in, fa_out, gate_raw, a_inj, cfg, L, *, router_topk=emit_iter_topk_L):
     """Full-attention post-FA pre-MoE subgraph (100% TPU_STATIC): gate+o_proj+hc+shared+router."""
     loc, _, top, _, _ = _mlir_env()
     tc = cfg["text_config"]
@@ -657,12 +665,12 @@ def emit_attn_mid_L(m, lid, res_in, fa_out, gate_raw, a_inj, cfg, L):
     o = top.MatMulOp(T([1, L, hidden]), fa_g, m.create_weight_op(f"{p}o_proj.weight", [qdim, hidden]), m.none_op, loc=loc(f"{p}o_proj"), ip=ip).output
     res = emit_hc_add_L(m, f"{p}attn_add", res_in, o, a_inj, hidden, hc, L)
     mm, minj = emit_hc_L(m, f"{p}mlp_hc", res, hc, hidden, hc_lr, eps, L)
-    shared_out, tk_idxs, s_norm = emit_shared_router_L(m, p, mm, hidden, si, ne, top_k, L)
+    shared_out, tk_idxs, s_norm = emit_shared_router_L(m, p, mm, hidden, si, ne, top_k, L, router_topk=router_topk)
     res_shared = emit_hc_add_L(m, f"{p}mlp_add", res, shared_out, minj, hidden, hc, L)
     return res_shared, mm, minj, tk_idxs, s_norm
 
 
-def emit_attn_post_L(m, lid, res_in, fa_out, gate_raw, a_inj, cfg, lanes, L):
+def emit_attn_post_L(m, lid, res_in, fa_out, gate_raw, a_inj, cfg, lanes, L, *, router_topk=emit_iter_topk_L):
     """Full-attention post-FA subgraph: sigmoid(gate) + gate_mul + o_proj + attn_add + mlp_hc + Split-2 MoE + mlp_add."""
     loc, _, top, _, _ = _mlir_env()
     tc = cfg["text_config"]
@@ -678,7 +686,7 @@ def emit_attn_post_L(m, lid, res_in, fa_out, gate_raw, a_inj, cfg, lanes, L):
     res = emit_hc_add_L(m, f"{p}attn_add", res_in, o, a_inj, hidden, hc, L)
     mm, minj = emit_hc_L(m, f"{p}mlp_hc", res, hc, hidden, hc_lr, eps, L)
     if L == 1:
-        moe = emit_fused_moe_unsplit(m, p, mm, hidden, si, mi, ne, top_k, lanes)
+        moe = emit_fused_moe_unsplit(m, p, mm, hidden, si, mi, ne, top_k, lanes, router_topk=router_topk)
     else:
         moe = emit_fused_moe_split2(m, p, mm, hidden, si, mi, ne, top_k, lanes, L)
     return emit_hc_add_L(m, f"{p}mlp_add", res, moe, minj, hidden, hc, L)
@@ -2076,7 +2084,8 @@ def _fold_bmodel(acc_bm: Path, bm_path: Path, work_dir: Path):
 
 
 def _build_and_fold_lin_prefill(lid: int, sdir: Path, q_txt: Path, stage_final: Path, stage_npz: str,
-                                acc_bm: Path, cfg: dict, prefill_lens, target: str, only_mlir: bool, mlirs: list):
+                                acc_bm: Path, cfg: dict, prefill_lens, target: str, only_mlir: bool, mlirs: list, *,
+                                router_topk=emit_iter_topk_L, prefill_conv=None):
     loc, _, top, MLIRImporter, Platform = _mlir_env()
     has_ple = (lid == 1)
     pf_pre, pf_mid = f"qwen4_pf_L{lid}_pre", f"qwen4_pf_L{lid}_mid"
@@ -2093,7 +2102,7 @@ def _build_and_fold_lin_prefill(lid: int, sdir: Path, q_txt: Path, stage_final: 
             ple_emb = m.create_input_op(loc("ple_embed"), 2) if has_ple else None
             ple_hist = m.create_input_op(loc("ple_hist"), 3) if has_ple else None
             q_o, k_o, v_o, g_o, b_o, z_o, a_o, co, pho, x_ple = emit_lin_pre_L(
-                m, lid, x, c_in, cfg, L, ple_emb=ple_emb, ple_hist=ple_hist)
+                m, lid, x, c_in, cfg, L, ple_emb=ple_emb, ple_hist=ple_hist, prefill_conv=prefill_conv)
             m.create_return_op([q_o, k_o, v_o, g_o, b_o, z_o, a_o, co] + ([pho, x_ple] if has_ple else []))
             mlir_txt = m.print_module()
             mp = sub_pre / f"{pf_pre}.mlir"
@@ -2113,7 +2122,7 @@ def _build_and_fold_lin_prefill(lid: int, sdir: Path, q_txt: Path, stage_final: 
             core_in = m.create_input_op(loc("core"), 1)
             z_in = m.create_input_op(loc("z"), 2)
             a_in = m.create_input_op(loc("a_inj"), 3)
-            rs, mm, minj, tidx, sw = emit_lin_mid_L(m, lid, res_in, core_in, z_in, a_in, cfg, L)
+            rs, mm, minj, tidx, sw = emit_lin_mid_L(m, lid, res_in, core_in, z_in, a_in, cfg, L, router_topk=router_topk)
             m.create_return_op([rs, mm, minj, tidx, sw])
             mlir_txt = m.print_module()
             mp = sub_mid / f"{pf_mid}.mlir"
@@ -2150,7 +2159,8 @@ def _build_and_fold_attn_pre_prefill(alid: int, sdir: Path, q_txt: Path, stage_f
 
 
 def _build_and_fold_attn_mid_prefill(alid: int, sdir: Path, q_txt: Path, stage_final: Path, stage_npz: str,
-                                     acc_bm: Path, cfg: dict, prefill_lens, target: str, only_mlir: bool, mlirs: list):
+                                     acc_bm: Path, cfg: dict, prefill_lens, target: str, only_mlir: bool, mlirs: list, *,
+                                     router_topk=emit_iter_topk_L):
     loc, _, top, MLIRImporter, Platform = _mlir_env()
     pf_mid = f"qwen4_pf_L{alid}_mid"
     for L in prefill_lens:
@@ -2163,7 +2173,7 @@ def _build_and_fold_attn_mid_prefill(alid: int, sdir: Path, q_txt: Path, stage_f
             fa_in = m.create_input_op(loc("fa"), 1)
             g_in = top.MulConstOp(m.get_tensor_type([1, L, 4096]), m.create_input_op(loc("gate"), 2), const_val=1.0, loc=loc("g_bf16"), ip=m.insert_point).output
             a_in = m.create_input_op(loc("a_inj"), 3)
-            rs, mm, minj, tidx, sw = emit_attn_mid_L(m, alid, res_in, fa_in, g_in, a_in, cfg, L)
+            rs, mm, minj, tidx, sw = emit_attn_mid_L(m, alid, res_in, fa_in, g_in, a_in, cfg, L, router_topk=router_topk)
             m.create_return_op([rs, mm, minj, tidx, sw])
             mlir_txt = m.print_module()
             mp = sub_mid / f"{pf_mid}.mlir"
@@ -2176,7 +2186,8 @@ def _build_and_fold_attn_mid_prefill(alid: int, sdir: Path, q_txt: Path, stage_f
 
 
 def build_shift_head(ckpt: Path, out_dir: Path, prefill_lens=DEFAULT_PREFILL_LENS,
-                     w8hc_stages=(0, 9), chip="cv84x6", only_mlir=False):
+                     w8hc_stages=(0, 9), chip="cv84x6", only_mlir=False, *,
+                     router_topk=emit_iter_topk_L, decode_conv=None):
     """Build O6 half-layer shifted Head (`qwen4_shift_head.bmodel`): L0..L2 linear + L3_PreFA.
 
     Single Decode stage (no KV window, 17 IOs <= 26 IO_TAG), plus 7 zero-copy bundled Prefill nets
@@ -2227,9 +2238,9 @@ def build_shift_head(ckpt: Path, out_dir: Path, prefill_lens=DEFAULT_PREFILL_LEN
         c0 = _sl(m, top, loc, [1, 4, 8192], c_all, [0, 0, 0], [1, 4, 8192], "c0_sl")
         c1 = _sl(m, top, loc, [1, 4, 8192], c_all, [1, 0, 0], [2, 4, 8192], "c1_sl")
         c2 = _sl(m, top, loc, [1, 4, 8192], c_all, [2, 0, 0], [3, 4, 8192], "c2_sl")
-        x, c0_o, _, _ = emit_lin_layer_unified(m, 0, x, c0, r0, cfg, lanes, 1)
-        x, c1_o, _, ple_ho = emit_lin_layer_unified(m, 1, x, c1, r1, cfg, lanes, 1, ple_emb=ple_emb, ple_hist=ple_hist)
-        x, c2_o, _, _ = emit_lin_layer_unified(m, 2, x, c2, r2, cfg, lanes, 1)
+        x, c0_o, _, _ = emit_lin_layer_unified(m, 0, x, c0, r0, cfg, lanes, 1, router_topk=router_topk, decode_conv=decode_conv)
+        x, c1_o, _, ple_ho = emit_lin_layer_unified(m, 1, x, c1, r1, cfg, lanes, 1, ple_emb=ple_emb, ple_hist=ple_hist, router_topk=router_topk, decode_conv=decode_conv)
+        x, c2_o, _, _ = emit_lin_layer_unified(m, 2, x, c2, r2, cfg, lanes, 1, router_topk=router_topk, decode_conv=decode_conv)
         c_out = top.ConcatOp(T([3, 4, 8192]), [c0_o, c1_o, c2_o], axis=0, loc=loc("c012_out"), ip=ip).output
         q3, k3, v3, g3, a3, mx3 = emit_attn_pre_L(m, 3, x, cos, sin, cfg, 1)
         q3f = top.ReshapeOp(T([1, 1, qdim]), q3, shape=[1, 1, qdim], loc=loc("q3f"), ip=ip).output
@@ -2261,7 +2272,8 @@ def build_shift_head(ckpt: Path, out_dir: Path, prefill_lens=DEFAULT_PREFILL_LEN
 
 
 def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 128, 512, 2304),
-                      prefill_lens=DEFAULT_PREFILL_LENS, w8hc_stages=(0, 9), chip="cv84x6", only_mlir=False):
+                      prefill_lens=DEFAULT_PREFILL_LENS, w8hc_stages=(0, 9), chip="cv84x6", only_mlir=False, *,
+                      router_topk=emit_iter_topk_L, decode_conv=None):
     """Build O6+O9 half-layer shifted stage `qwen4_shift_stage_{s}.bmodel` (s=0..8).
 
     Fuses L(4s+3)_FA_Post (zero-Concat mk=win) + L(4s+4..4s+6) linear + L(4s+7)_PreFA in 19 IOs
@@ -2327,14 +2339,14 @@ def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 12
             fa = top.FAttentionOp(T([1, 1, qdim]), q_in, hk, hv, mask, m.none_op, scale=ahd**-0.5,
                                   batch=1, q_head=qh, kv_head=kvh, dim=ahd, mq=1, mk=win,
                                   keep_dims=False, mask_size=0, loc=loc(f"L{alid:02d}.fa"), ip=ip).output
-            x = emit_attn_post_L(m, alid, res_in, fa, gate_in, ainj_in, cfg, lanes, 1)
+            x = emit_attn_post_L(m, alid, res_in, fa, gate_in, ainj_in, cfg, lanes, 1, router_topk=router_topk)
 
             c0 = _sl(m, top, loc, [1, 4, 8192], c_all, [0, 0, 0], [1, 4, 8192], "c0_sl")
             c1 = _sl(m, top, loc, [1, 4, 8192], c_all, [1, 0, 0], [2, 4, 8192], "c1_sl")
             c2 = _sl(m, top, loc, [1, 4, 8192], c_all, [2, 0, 0], [3, 4, 8192], "c2_sl")
-            x, c0_o, _, _ = emit_lin_layer_unified(m, lin_lids[0], x, c0, r0, cfg, lanes, 1)
-            x, c1_o, _, _ = emit_lin_layer_unified(m, lin_lids[1], x, c1, r1, cfg, lanes, 1)
-            x, c2_o, _, _ = emit_lin_layer_unified(m, lin_lids[2], x, c2, r2, cfg, lanes, 1)
+            x, c0_o, _, _ = emit_lin_layer_unified(m, lin_lids[0], x, c0, r0, cfg, lanes, 1, router_topk=router_topk, decode_conv=decode_conv)
+            x, c1_o, _, _ = emit_lin_layer_unified(m, lin_lids[1], x, c1, r1, cfg, lanes, 1, router_topk=router_topk, decode_conv=decode_conv)
+            x, c2_o, _, _ = emit_lin_layer_unified(m, lin_lids[2], x, c2, r2, cfg, lanes, 1, router_topk=router_topk, decode_conv=decode_conv)
             c_out = top.ConcatOp(T([3, 4, 8192]), [c0_o, c1_o, c2_o], axis=0, loc=loc("c012_out"), ip=ip).output
 
             qn, kn, vn, gn, an, mxn = emit_attn_pre_L(m, next_alid, x, cos, sin, cfg, 1)
@@ -2371,7 +2383,8 @@ def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 12
 
 
 def build_shift_tail(ckpt: Path, out_dir: Path, windows=(64, 128, 512, 2304),
-                     prefill_lens=DEFAULT_PREFILL_LENS, w8hc_stages=(0, 9), chip="cv84x6", only_mlir=False):
+                     prefill_lens=DEFAULT_PREFILL_LENS, w8hc_stages=(0, 9), chip="cv84x6", only_mlir=False, *,
+                     router_topk=emit_iter_topk_L):
     """Build O6+O9 half-layer shifted Tail (`qwen4_shift_tail.bmodel`): L39_FA_Post (zero-Concat mk=win).
 
     7 IOs (<= 26 IO_TAG), plus 1 zero-copy bundled Prefill net (`qwen4_pf_L39_mid`). Expert coeff order: [39].
@@ -2420,7 +2433,7 @@ def build_shift_tail(ckpt: Path, out_dir: Path, windows=(64, 128, 512, 2304),
             fa = top.FAttentionOp(T([1, 1, qdim]), q_in, hk, hv, mask, m.none_op, scale=ahd**-0.5,
                                   batch=1, q_head=qh, kv_head=kvh, dim=ahd, mq=1, mk=win,
                                   keep_dims=False, mask_size=0, loc=loc(f"L{alid:02d}.fa"), ip=ip).output
-            x = emit_attn_post_L(m, alid, res_in, fa, gate_in, ainj_in, cfg, lanes, 1)
+            x = emit_attn_post_L(m, alid, res_in, fa, gate_in, ainj_in, cfg, lanes, 1, router_topk=router_topk)
             m.create_return_op([x])
             mp = sub / f"{net_name}.mlir"
             mp.write_text(m.print_module())
@@ -2455,14 +2468,15 @@ def render_shift_batch(src: str, batch: int) -> str:
     buffers, including the in-place recurrent inputs. Weights stay at their
     original offsets. Keep expert kernels, reductions and FA single-row.
     """
-    if batch not in (2, 4) or 'module.addr_mode = "io_tag"' not in src or 'TPU_STATIC' not in src:
-        raise ValueError("expected an addressed static shift graph and B=2 or 4")
+    if batch not in range(2, 9) or 'module.addr_mode = "io_tag"' not in src or 'TPU_STATIC' not in src:
+        raise ValueError("expected an addressed static shift graph and a batch from 2 through 8")
     net = re.search(r'module @(qwen4_shift_(?:head|stage_\d+|tail)) ', src)[1]
     src = src.replace('@' + net, '@qwen4_cb_' + net[6:] + f'_b{batch}')
     base = int(re.search(r'module.neuron_addr = (\d+)', src)[1])
     stride = int(re.search(r'module.neuron_size = (\d+)', src)[1])
     scratch = base + stride * batch
-    src = re.sub(r'module.neuron_size = \d+', f'module.neuron_size = {stride*batch + 2*65536}', src)
+    projection_bytes = max(65536, batch * 8192 * 2)
+    src = re.sub(r'module.neuron_size = \d+', f'module.neuron_size = {stride*batch + 2*projection_bytes}', src)
     prefix, rest = src.split('    func.func @subfunc_0(', 1)
     sig, rest = rest.split('\n', 1)
     body, end = rest.split('      return ', 1)
@@ -2526,7 +2540,9 @@ def render_shift_batch(src: str, batch: int) -> str:
         if count != 1:
             raise ValueError("expected a single FA")
     # KV and mixed rows are bound directly to per-slot write positions.
-    split = {3, 4, len(outputs) - 1} if len(outputs) > 1 else set()
+    # B>4 would exceed 26 IO tags. Return three packed tensors and
+    # scatter their rows to the slot archives before running attention.
+    split = {3, 4, len(outputs) - 1} if len(outputs) > 1 and batch <= 4 else set()
     used = {int(inputs[j][1]) >> 40 for j in keep} | {int(a) >> 40 for _, a in outputs}
     free = iter(sorted(set(range(4, 30)) - used))
     offsets = {}
@@ -2589,7 +2605,7 @@ def render_shift_batch(src: str, batch: int) -> str:
         k, n = int(a[0].split('x')[-1]), int(z[0].split('x')[-1])
         if a[0] != f'1x1x{k}' or z[0] != f'1x1x{n}' or max(k, n) > 8192:
             raise ValueError(f"unsupported projection {dst}")
-        x, y = ty(f'1x{batch}x{k}', scratch), ty(f'1x{batch}x{n}', scratch + 65536)
+        x, y = ty(f'1x{batch}x{k}', scratch), ty(f'1x{batch}x{n}', scratch + projection_bytes)
         args = ', '.join(lane(mm[1], i) for i in range(batch))
         types = ', '.join(lane(ty(*a), i) for i in range(batch))
         out.append(

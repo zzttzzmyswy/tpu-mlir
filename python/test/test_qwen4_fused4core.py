@@ -126,7 +126,7 @@ class Qwen4Fused4CoreTest(unittest.TestCase):
                       root / "model.safetensors")
             single = build_lm_head(root, root, only_mlir=True)
             self.assertIn("right_transpose = true", single.read_text())
-            for b in (2, 4):
+            for b in (2, 3, 4, 5, 8):
                 graph = build_lm_head(root, root, only_mlir=True, batch=b)
                 self.assertNotEqual(single, graph)
                 ir = graph.read_text()
@@ -140,7 +140,7 @@ class Qwen4Fused4CoreTest(unittest.TestCase):
                     for key in one.files:
                         np.testing.assert_array_equal(one[key], many[key])
             with self.assertRaises(ValueError):
-                build_lm_head(root, root, only_mlir=True, batch=3)
+                build_lm_head(root, root, only_mlir=True, batch=9)
             with self.assertRaises(ValueError):
                 build_lm_head(root, root, only_mlir=True, quantize="INT8")
 
