@@ -43,7 +43,7 @@ extern "C" int backend_api_qwen4_gdn_global(void *, int, tensor_spec_t *in,
   ppl_set_node(node);
   int rc = qwen4_gdn(in[0].addr, in[1].addr, in[2].addr, in[3].addr, in[4].addr,
                      in[5].addr, in[6].addr, in[7].addr, in[8].addr, in[9].addr,
-                     out[0].addr, out[1].addr, n, 4, c, steps);
+                     out[0].addr, out[1].addr, n, CV84X6_NUM_CORES, c, steps);
   if (rc) {
     std::fprintf(stderr, "Qwen4 GDN codegen failed with status %d\n", rc);
     std::abort();

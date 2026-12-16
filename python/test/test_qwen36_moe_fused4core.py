@@ -6,7 +6,6 @@ import math
 import subprocess
 import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,16 +14,10 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
-_PY_ROOT = Path(__file__).resolve().parents[1]
-if str(_PY_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PY_ROOT))
-if "llm" not in sys.modules:
-    try:
-        import llm  # noqa: F401
-    except ModuleNotFoundError:
-        _pkg = types.ModuleType("llm")
-        _pkg.__path__ = [str(_PY_ROOT / "llm")]
-        sys.modules["llm"] = _pkg
+if __package__:
+    from .cv84x6_test_env import PY_ROOT as _PY_ROOT
+else:
+    from cv84x6_test_env import PY_ROOT as _PY_ROOT
 
 from llm import Qwen3_6MoeFused4Core as q36
 from llm.Qwen3_5Fused4Core import (
@@ -40,8 +33,8 @@ from llm.Qwen4BatchedPrefill import (
 
 def _has_tpu_mlir() -> bool:
     try:
-        import tpu_mlir  # noqa: F401
         import mlir.dialects.top  # noqa: F401
+        import tpu_mlir  # noqa: F401
         return True
     except Exception:
         return False
@@ -667,6 +660,7 @@ class TestLosslessUpgrade(unittest.TestCase):
 
     def test_routed_requires_all_zero_points(self):
         from unittest.mock import patch
+
         from llm import Qwen3_6MoeUpgrade as upgrade
         length = 1 << 20
         data = np.full(length, 0x88, dtype=np.uint8)
@@ -790,8 +784,9 @@ class TestLosslessUpgrade(unittest.TestCase):
                     upgrade._check_expert_layout(layout[:i] + [span] + layout[i+1:], end, "test", 2)
 
     def test_completed_kv_pages(self):
-        from llm import Qwen3_6MoeUpgrade as upgrade
         from unittest.mock import patch
+
+        from llm import Qwen3_6MoeUpgrade as upgrade
 
         windows = list(upgrade.q.DEFAULT_WINDOWS)
         with tempfile.TemporaryDirectory() as tmp:
@@ -803,7 +798,7 @@ class TestLosslessUpgrade(unittest.TestCase):
             self.assertEqual(len(windows), len(expected))
             for prev, count in zip([0]+windows, expected):
                 self.assertEqual(count, prev // 4096 if prev >= 8192 else 0)
-            with patch.object(upgrade, "_custom_stage", side_effect=RuntimeError("stop")) as build:
+            with patch.object(upgrade.build_kernels, "custom_stage", side_effect=RuntimeError("stop")) as build:
                 with self.assertRaisesRegex(RuntimeError, "stop"):
                     upgrade.kv_graphs(Path(tmp), {"windows": windows}, {})
             _, name, mlir, kernel, inputs, outputs, _ = build.call_args.args
@@ -812,6 +807,7 @@ class TestLosslessUpgrade(unittest.TestCase):
 
     def test_row_gather_stages(self):
         from unittest.mock import Mock, patch
+
         from llm import Qwen3_6MoeUpgrade as upgrade
         name = "qwen36_pf_row_gather"
         net = Mock()
@@ -821,8 +817,9 @@ class TestLosslessUpgrade(unittest.TestCase):
         manifest = {}
         with (patch.object(q36, "build_pf_row_gather", return_value="rows") as build,
               patch.object(upgrade, "_inventory", return_value={name: net}),
-              patch.object(upgrade, "_key", return_value=None),
-              patch.object(upgrade, "_io") as io, patch.object(upgrade, "compile_profile")):
+              patch.object(upgrade.bm, "coefficient_key", return_value=None),
+              patch.object(upgrade.bm, "tensor_layout") as io,
+              patch.object(upgrade.build_kernels, "compile_profile")):
             io.side_effect = lambda r: [(8, [2048, 2048]), (6, [r]), (8, [r, 2048])]
             paths, profiles = upgrade.row_graphs("checkpoint", Path("work"), manifest)
             self.assertEqual(paths, ["rows"])
@@ -901,8 +898,9 @@ class TestLosslessUpgrade(unittest.TestCase):
             self.assertFalse(q36._global_gdn(path))
 
     def test_segment_archive_includes_pre_only_for_merged_widths(self):
-        from llm import Qwen3_6MoeUpgrade as upgrade
         from unittest.mock import Mock, patch
+
+        from llm import Qwen3_6MoeUpgrade as upgrade
 
         class ArchiveReady(Exception):
             pass

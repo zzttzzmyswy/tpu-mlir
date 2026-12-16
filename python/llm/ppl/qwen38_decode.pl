@@ -1,243 +1,7 @@
 // CV84X6 Qwen3.8-27B Decode FA (qh=24, kvh=4, d=256) with 2048-row KV page
 // contiguous reads and 8-tile mask caching. Bit-exact FP32 online softmax.
-#include "ppl.h"
-#include "ppl_wrapper_func.h"
-using namespace ppl;
-
-template <typename T>
-void flash_attention_v2_q38(T *ptr_out, T *ptr_q, T *ptr_k, T *ptr_v,
-                            T *ptr_mask, int b, int qm, int kvm, int q_head,
-                            int kv_head, float sqrt_d, int has_mask,
-                            const int core_num, const int d, const int keep_dim,
-                            const int block_m, const int block_k,
-                            const int block_qh, const int block_kh) {
-  const bool is_bf16 = std::is_same_v<T, bf16>;
-  const float neg_inf = is_bf16 ? -1.5e10f : -15000.0f;
-  int head_rep = q_head / kv_head;
-  // Completed 2048-row pages guaranteed by the previous decode window.
-  int prefix = 0;
-  if (kvm == 12544) prefix = 8192;
-  if (kvm == 16640) prefix = 12288;
-  if (kvm == 24832) prefix = 16384;
-  if (kvm == 33024) prefix = 24576;
-  if (kvm == 49408) prefix = 32768;
-  if (kvm == 65792) prefix = 49152;
-  if (kvm == 98560) prefix = 65536;
-  if (kvm == 131072) prefix = 98304;
-
-  int core_index = get_core_index();
-  if (core_index >= core_num)
-    return;
-
-  int kv_head_per_core = div_up(kv_head, core_num);
-  int q_head_per_core = kv_head_per_core * head_rep;
-  int q_head_start = core_index * q_head_per_core;
-  int q_head_end = min(q_head_start + q_head_per_core, q_head);
-
-  dim4 q_shape = {block_m, block_qh, 1, d};
-  dim4 kv_shape = {block_kh, block_k, 1, d};
-  dim4 qk_shape = {block_m, block_qh, 1, block_k};
-  dim4 mask_shape = {block_m, 1, 1, block_k};
-  dim4 mi_shape = {block_m, block_qh, 1, 1};
-  dim4 li_shape = {block_m, block_qh, 1, 1};
-  dim4 acc_shape = {block_m, block_qh, 1, d};
-
-  dim4 qo_global_shape = {b, qm, q_head, d};
-  auto q_global_tensor = gtensor<T>(qo_global_shape, GLOBAL, ptr_q);
-  auto out_global_tensor = gtensor<T>(qo_global_shape, GLOBAL, ptr_out);
-  dim4 kv_global_shape = {b, kvm, kv_head, d};
-  auto k_global_tensor = gtensor<T>(kv_global_shape, GLOBAL, ptr_k);
-  auto v_global_tensor = gtensor<T>(kv_global_shape, GLOBAL, ptr_v);
-  dim4 mask_global_shape = {b, qm, 1, kvm};
-  auto mask_global_tensor = gtensor<T>(mask_global_shape, GLOBAL, ptr_mask);
-
-  for (int _b = 0; _b < b; _b += 1) {
-    dim4 q_sub_shape = {1, qm, q_head, d};
-    dim4 q_sub_reshape = {qm, q_head, 1, d};
-    dim4 kv_sub_shape = {1, kvm, kv_head, d};
-    dim4 flat_shape = {1, kvm * kv_head, 1, d};
-    dim4 kv_sub_reshape = {kvm, kv_head, 1, d};
-    dim4 sub_offset = {_b, 0, 0, 0};
-    auto q_sub_global =
-        q_global_tensor.sub_view(q_sub_shape, sub_offset).view(q_sub_reshape);
-    auto k_sub_global =
-        k_global_tensor.sub_view(kv_sub_shape, sub_offset).view(kv_sub_reshape);
-    auto v_sub_global =
-        v_global_tensor.sub_view(kv_sub_shape, sub_offset).view(kv_sub_reshape);
-    auto k_flat =
-        k_global_tensor.sub_view(kv_sub_shape, sub_offset).view(flat_shape);
-    auto v_flat =
-        v_global_tensor.sub_view(kv_sub_shape, sub_offset).view(flat_shape);
-    auto out_sub_global =
-        out_global_tensor.sub_view(q_sub_shape, sub_offset).view(q_sub_reshape);
-
-    auto qi_tensor_buf = make_tensor<T>(q_shape, q_shape);
-    for (int _h = q_head_start; _h < q_head_end; _h += block_qh) {
-      int real_q_h = min(block_qh, q_head_end - _h);
-      int real_kv_h = real_q_h / head_rep;
-      for (int _m = 0; _m < qm; _m += block_m) {
-        int real_m = min(block_m, qm - _m);
-        dim4 qi_real_local_shape = {real_m, real_q_h, 1, d};
-        dim4 qi_real_global_shape = {real_m, real_q_h, 1, d};
-        dim4 qi_offset = {_m, _h, 0, 0};
-        auto qi_tensor = qi_tensor_buf.view(qi_real_local_shape);
-        dma::load(qi_tensor,
-                  q_sub_global.sub_view(qi_real_global_shape, qi_offset));
-        dim4 mi_real_shape = {real_m, real_q_h, 1, 1};
-        dim4 li_real_shape = {real_m, real_q_h, 1, 1};
-        dim4 acc_real_shape = {real_m, real_q_h, 1, d};
-        auto mi_sub_tensor = make_tensor<fp32>(mi_shape, mi_real_shape);
-        auto li_sub_tensor = make_tensor<fp32>(li_shape, li_real_shape);
-        auto acc_sub_tensor = make_tensor<fp32>(acc_shape, acc_real_shape);
-        tiu::fill(mi_sub_tensor, neg_inf);
-        tiu::zero(li_sub_tensor);
-        tiu::zero(acc_sub_tensor);
-
-        auto ki_tensor_buf = make_tensor<T>(kv_shape, kv_shape);
-        bool k_prefetched = false;
-        int mask_span = 8 * block_k;
-        dim4 storage_shape = {1, 1, 1, mask_span};
-        auto cached = make_tensor<T>(storage_shape, storage_shape);
-
-        for (int _k = 0; _k < kvm; _k += block_k) {
-          int real_k = min(block_k, kvm - _k);
-          dim4 kvi_real_local_shape = {real_kv_h, real_k, 1, d};
-          dim4 kvi_real_global_shape = {real_k, real_kv_h, 1, d};
-          dim4 kvi_offset = {_k, _h / head_rep, 0, 0};
-          dim4 qk_real_shape = {real_m, real_q_h, 1, real_k};
-          dim4 mask_real_shape = {real_m, 1, 1, real_k};
-          dim4 mask_offset = {_b, _m, 0, _k};
-
-          auto ki_tensor = ki_tensor_buf.view(kvi_real_local_shape);
-          auto vi_tensor = make_tensor<T>(kv_shape, kvi_real_local_shape);
-          if (!k_prefetched) {
-            if (_k < prefix) {
-              dim4 at = {0, (_k / 2048) * 8192 + (_h / head_rep) * 2048 + _k % 2048, 0, 0};
-              dma::load(ki_tensor, k_flat.sub_view(kvi_real_local_shape, at));
-            } else {
-              dma::load_transpose_nc(
-                  ki_tensor,
-                  k_sub_global.sub_view(kvi_real_global_shape, kvi_offset));
-            }
-          }
-          k_prefetched = false;
-          ppl::parallel_start();
-          if (_k < prefix) {
-            dim4 at = {0, (_k / 2048) * 8192 + (_h / head_rep) * 2048 + _k % 2048, 0, 0};
-            dma::load(vi_tensor, v_flat.sub_view(kvi_real_local_shape, at));
-          } else {
-            dma::load_transpose_nc(
-                vi_tensor,
-                v_sub_global.sub_view(kvi_real_global_shape, kvi_offset));
-          }
-          auto mask_tensor = make_tensor<T>(mask_shape, mask_real_shape);
-          if (kvm < 4096) {
-            dma::load(mask_tensor,
-                      mask_global_tensor.sub_view(mask_real_shape, mask_offset));
-          } else if (_k % mask_span == 0) {
-            dim4 span = {1, 1, 1, min(mask_span, kvm - _k)};
-            auto view = cached.view(span);
-            dma::load(view, mask_global_tensor.sub_view(span, mask_offset));
-          }
-          auto qk_sub_tensor = make_tensor<fp32>(qk_shape, qk_real_shape);
-          for (int i = 0; i < real_kv_h; i++) {
-            int cur_rep = min(head_rep, real_q_h - i * head_rep);
-            dim4 qk_batch_shape = {real_m, cur_rep, 1, real_k};
-            dim4 qi_batch_shape = {real_m, cur_rep, 1, d};
-            dim4 ki_batch_shape = {1, real_k, 1, d};
-            dim4 batch_q_offset = {0, i * head_rep, 0, 0};
-            dim4 batch_k_offset = {i, 0, 0, 0};
-            auto qk_tensor_batch =
-                qk_sub_tensor.sub_view(qk_batch_shape, batch_q_offset);
-            auto qi_tensor_batch =
-                qi_tensor.sub_view(qi_batch_shape, batch_q_offset);
-            auto ki_tensor_batch =
-                ki_tensor.sub_view(ki_batch_shape, batch_k_offset);
-            tiu::fmm2(qk_tensor_batch, qi_tensor_batch, ki_tensor_batch, false,
-                      true, false);
-          }
-          tiu::fmul(qk_sub_tensor, qk_sub_tensor, sqrt_d);
-          ppl::parallel_end();
-          ppl::parallel_start();
-          if (_k + block_k < kvm) {
-            int next_k = _k + block_k;
-            int next_real_k = min(block_k, kvm - next_k);
-            dim4 kvi_next_local_shape = {real_kv_h, next_real_k, 1, d};
-            dim4 kvi_next_global_shape = {next_real_k, real_kv_h, 1, d};
-            dim4 kvi_next_offset = {next_k, _h / head_rep, 0, 0};
-            auto ki_next_view = ki_tensor_buf.view(kvi_next_local_shape);
-            if (next_k < prefix) {
-              dim4 at = {0, (next_k / 2048) * 8192 + (_h / head_rep) * 2048 + next_k % 2048, 0, 0};
-              dma::load(ki_next_view, k_flat.sub_view(kvi_next_local_shape, at));
-            } else {
-              dma::load_transpose_nc(
-                  ki_next_view,
-                  k_sub_global.sub_view(kvi_next_global_shape, kvi_next_offset));
-            }
-            k_prefetched = true;
-          }
-          if (has_mask) {
-            auto mask_tensor_fp32 =
-                make_tensor<fp32>(mask_shape, mask_real_shape);
-            if (kvm >= 4096) {
-              dim4 at = {0, 0, 0, _k % mask_span};
-              tiu::move(mask_tensor, cached.sub_view(mask_real_shape, at));
-            }
-            tiu::cast(mask_tensor_fp32, mask_tensor);
-            tiu::fadd(qk_sub_tensor, qk_sub_tensor, mask_tensor_fp32);
-          }
-          auto max_out = make_tensor<fp32>(mi_shape, mi_real_shape);
-          auto mi_new_tensor = make_tensor<fp32>(mi_shape, mi_real_shape);
-          quick_pooling(max_out, qk_sub_tensor, &qk_shape, &qk_real_shape,
-                        neg_inf, 0);
-          tiu::fmax(mi_new_tensor, mi_sub_tensor, max_out);
-          auto alpha = make_tensor<fp32>(mi_shape, mi_real_shape);
-          auto sub_out = make_tensor<fp32>(mi_shape, mi_real_shape);
-          auto li_tmp_tensor = make_tensor<fp32>(li_shape, li_real_shape);
-          tiu::fsub(sub_out, mi_sub_tensor, mi_new_tensor);
-          tiu::move(mi_sub_tensor, mi_new_tensor);
-          exp_no_overflow(alpha, sub_out, &mi_shape, &mi_real_shape);
-          tiu::fmul(acc_sub_tensor, acc_sub_tensor, alpha);
-          tiu::fmul(li_tmp_tensor, li_sub_tensor, alpha);
-          auto sub_out1 = make_tensor<fp32>(qk_shape, qk_real_shape);
-          tiu::fsub(sub_out1, qk_sub_tensor, mi_new_tensor);
-          auto p_T = make_tensor<fp32>(qk_shape, qk_real_shape);
-          auto sum = make_tensor<fp32>(li_shape, li_real_shape);
-          exp_no_overflow(p_T, sub_out1, &qk_shape, &qk_real_shape);
-          quick_pooling(sum, p_T, &qk_shape, &qk_real_shape, 0, 1);
-          tiu::fadd(li_sub_tensor, li_tmp_tensor, sum);
-          auto pv_tensor = make_tensor<fp32>(acc_shape, acc_real_shape);
-          auto p_T_a16 = make_tensor<T>(qk_shape, qk_real_shape);
-          tiu::cast(p_T_a16, p_T);
-          for (int i = 0; i < real_kv_h; i++) {
-            int cur_rep = min(head_rep, real_q_h - i * head_rep);
-            dim4 pv_batch_shape = {real_m, cur_rep, 1, d};
-            dim4 p_batch_shape = {real_m, cur_rep, 1, real_k};
-            dim4 vi_batch_shape = {1, real_k, 1, d};
-            dim4 batch_p_offset = {0, i * head_rep, 0, 0};
-            dim4 batch_v_offset = {i, 0, 0, 0};
-            auto pv_tensor_batch =
-                pv_tensor.sub_view(pv_batch_shape, batch_p_offset);
-            auto p_tensor_batch =
-                p_T_a16.sub_view(p_batch_shape, batch_p_offset);
-            auto vi_tensor_batch =
-                vi_tensor.sub_view(vi_batch_shape, batch_v_offset);
-            tiu::fmm2(pv_tensor_batch, p_tensor_batch, vi_tensor_batch);
-          }
-          tiu::fadd(acc_sub_tensor, acc_sub_tensor, pv_tensor);
-          ppl::parallel_end();
-        }
-        auto qkvo_tensor_a16 = make_tensor<T>(acc_shape, acc_real_shape);
-        tiu::fdiv(li_sub_tensor, 1.0f, li_sub_tensor, 3);
-        tiu::fmul(acc_sub_tensor, acc_sub_tensor, li_sub_tensor);
-        tiu::cast(qkvo_tensor_a16, acc_sub_tensor);
-        dim4 qkv_offset = {_m, _h, 0, 0};
-        dma::store(out_sub_global.sub_view(qi_real_global_shape, qkv_offset),
-                   qkvo_tensor_a16);
-      }
-    }
-  }
-}
+#define CV84X6_DECODE_LSE 0
+#include "cv84x6_decode.h"
 
 __KERNEL__ void fattention_decode_bf16(bf16 *ptr_out, bf16 *ptr_q, bf16 *ptr_k,
                                        bf16 *ptr_v, bf16 *ptr_mask, int b, int qm,
@@ -248,11 +12,20 @@ __KERNEL__ void fattention_decode_bf16(bf16 *ptr_out, bf16 *ptr_q, bf16 *ptr_k,
                                        const int block_k, const int block_qh,
                                        const int block_kh) {
   assert(b == 1 && qm == 1 && has_mask && d == 256);
-  assert(q_head == 24 && kv_head == 4 && g_core_num == 4);
+  assert(q_head == 24 && kv_head == 4 && (g_core_num == 1 || g_core_num == 2 || g_core_num == 4));
   assert(block_m == 1 && block_qh == 6 && block_kh == 1);
   assert(kvm < 12544 || (block_k <= 2048 && (2048 % block_k) == 0));
-  flash_attention_v2_q38<bf16>(ptr_out, ptr_q, ptr_k, ptr_v, ptr_mask, b, qm,
-                               kvm, q_head, kv_head, sqrt_d, has_mask,
-                               g_core_num, d, keep_dim, block_m,
-                               block_k, block_qh, block_kh);
+  int prefix = 0;
+  if (kvm == 12544) prefix = 8192;
+  if (kvm == 16640) prefix = 12288;
+  if (kvm == 24832) prefix = 16384;
+  if (kvm == 33024) prefix = 24576;
+  if (kvm == 49408) prefix = 32768;
+  if (kvm == 65792) prefix = 49152;
+  if (kvm == 98560) prefix = 65536;
+  if (kvm == 131072) prefix = 98304;
+  decode_attention<bf16>(ptr_out, ptr_q, ptr_k, ptr_v, ptr_mask, b, qm, kvm,
+                         q_head, kv_head, sqrt_d, has_mask, g_core_num, d,
+                         keep_dim, block_m, block_k, block_qh, block_kh,
+                         prefix);
 }

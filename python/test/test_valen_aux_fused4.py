@@ -55,9 +55,11 @@ class ValenGraphs(unittest.TestCase):
             (root / "config.json").write_text("{}")
             with mock.patch.object(v, "validate"), mock.patch.object(v, "vision"), \
                     mock.patch.object(v.dense, "SafetensorsReader"), \
-                    mock.patch.object(v.aux.subprocess, "run") as run:
+                    mock.patch.object(v.aux.cv, "resolve_chip", return_value="bm1684x2"), \
+                    v.cv.target(2), mock.patch.object(v.aux.subprocess, "run") as run:
                 v.build_part(root, root, 256, "W8BF16")
             cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--num_core") + 1], "2")
             self.assertEqual(cmd[cmd.index("--quantize") + 1], "F16")
             self.assertIn("--quant_output_bf16", cmd)
             self.assertNotIn("--quant_output", cmd)

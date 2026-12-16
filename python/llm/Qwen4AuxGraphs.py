@@ -4,7 +4,6 @@ import os
 import re
 import struct
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,21 +12,9 @@ import torch
 from safetensors import safe_open
 from torch import nn
 
+from llm import cv84x6 as cv
+from llm.cv84x6 import resolve_chip
 from llm.Qwen4Vision import vision_positions
-
-
-def resolve_chip(chip: str) -> str:
-    """Resolve cv84x6/bm1684x2 alias against the active tpu-mlir runtime."""
-    from utils.tpu_info import get_tpu_info
-    try:
-        get_tpu_info(chip)
-        return chip
-    except KeyError:
-        alt = {"cv84x6": "bm1684x2", "bm1684x2": "cv84x6"}.get(chip)
-        if alt is not None:
-            get_tpu_info(alt)
-            return alt
-        raise
 
 
 class SafetensorsReader:
@@ -69,10 +56,10 @@ def _load_configs(ckpt: Path):
     return SimpleNamespace(**raw["text_config"]), SimpleNamespace(**raw["vision_config"]), raw
 
 
-def _mlir_header(name: str, weight_file: str, chip: str, cores: int = 1) -> str:
+def _mlir_header(name: str, weight_file: str, chip: str, cores: int | None = None) -> str:
     return (
         f'module @{name} attributes {{module.FLOPs = 1024 : i64, module.addr_mode = "io_tag", '
-        f'module.asymmetric = false, module.chip = "{chip}", module.cores = {cores} : i64, '
+        f'module.asymmetric = false, module.chip = "{chip}", module.cores = {cv.num_core() if cores is None else cv.check_count(cores)} : i64, '
         f'module.devices = 1 : i64, module.high_precision = false, module.mode = "F32", '
         f'module.platform = "LLM", module.q_group_size = 0 : i64, module.q_symmetric = false, '
         f'module.state = "TPU_LOWERED", module.top_run_mode = "STATIC", '
@@ -95,7 +82,7 @@ def _compile_tpu_mlir(mlir_path: Path, bmodel_path: Path, cleanup_npz: Path = No
 
 
 def compile_onnx_subgraph(name, net, sample_args, input_names, output_names, out_dir: Path, *,
-                          chip="cv84x6", precision="F32", cores=1, opset=13, only_mlir=False,
+                          chip="cv84x6", precision="F32", cores=None, opset=13, only_mlir=False,
                           bf16_matmul=False):
     """Export a PyTorch module to ONNX -> TOP MLIR -> optional CV84X6 BModel."""
     folder = Path(out_dir) / name
@@ -110,7 +97,7 @@ def compile_onnx_subgraph(name, net, sample_args, input_names, output_names, out
     if only_mlir:
         return mlir_path
     cmd = ["model_deploy.py", "--mlir", mlir_path.name, "--chip", resolve_chip(chip),
-           "--num_core", str(cores), "--quantize", precision, "--model", str(bmodel_path.resolve())]
+           "--num_core", str(cv.num_core() if cores is None else cv.check_count(cores)), "--quantize", precision, "--model", str(bmodel_path.resolve())]
     if bf16_matmul:
         mlir_txt = mlir_path.read_text()
         q_lines = []
@@ -270,7 +257,7 @@ def export_ple_w4_bin(ckpt: Path, out_path: Path, *, fit_scale=True, reader: Saf
     with open(tmp_path, "wb") as f:
         f.write(hdr)
         written = 0
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        with cv.workers(max_workers) as pool:
             for key, first, rows in ctrl.extents:
                 if first >= total_rows:
                     break
@@ -459,8 +446,8 @@ def pack_ple_head_from_ckpt(ckpt: Path, start: int, count: int, *, bits=4, fit_s
 
 
 def render_ple_quad_mlir(name, head_base, counts, rows_n, *, preceding_quads=0, bits=4,
-                         chip="cv84x6", cores=4, weight_file=None):
-    """Merge 4 PLE heads into one 4-core static TPU MLIR graph outputting BF16 directly."""
+                         chip="cv84x6", cores=None, weight_file=None):
+    """Merge 4 PLE heads into one static TPU MLIR graph outputting BF16 directly."""
     if bits not in (3, 4) or len(counts) != 4:
         raise ValueError("Expected 4 PLE heads with 3 or 4 lexical bit planes")
     dt = "bf16"
@@ -511,14 +498,14 @@ def render_ple_quad_mlir(name, head_base, counts, rows_n, *, preceding_quads=0, 
     return "".join(lines)
 
 
-def export_ple_ids(ckpt: Path, out_dir: Path, chip="cv84x6", only_mlir=False, two_stage=True, cores=4):
+def export_ple_ids(ckpt: Path, out_dir: Path, chip="cv84x6", only_mlir=False, two_stage=True, cores=None):
     text, _, _ = _load_configs(ckpt)
     ctrl = load_ple_controls(ckpt)
     eos = text.eos_token_id[0] if isinstance(text.eos_token_id, list) else text.eos_token_id
     net = RowIndices(ctrl.multipliers, ctrl.widths, eos, text.vocab_size)
     if only_mlir or not two_stage:
         return compile_onnx_subgraph("ple_ids", net, torch.zeros(8, 3, dtype=torch.int32),
-                                     ["window"], ["row_ids"], out_dir, chip=chip, cores=1, only_mlir=only_mlir)
+                                     ["window"], ["row_ids"], out_dir, chip=chip, cores=cores, only_mlir=only_mlir)
     bms = []
     for rn in (1, 8):
         sub = Path(out_dir) / f"ple_ids_r{rn}"
@@ -531,7 +518,7 @@ def export_ple_ids(ckpt: Path, out_dir: Path, chip="cv84x6", only_mlir=False, tw
 
 
 def export_ple_quad(ckpt: Path, quad_idx: int, out_dir: Path, *, bits=4, fit_scale=True,
-                    chip="cv84x6", cores=4, only_mlir=False):
+                    chip="cv84x6", cores=None, only_mlir=False):
     reader = SafetensorsReader(ckpt)
     ctrl = load_ple_controls(ckpt, reader)
     name = f"ple_quad_{quad_idx}"
@@ -611,7 +598,7 @@ def pack_embedding_groups(rows, bits):
 
 
 def render_embedding_mlir(vocab: int, width: int, *, bits=8, chip="cv84x6",
-                          rows_n=8, bf16_tiled=False, cores=1, weight_file="token_embedding.npz"):
+                          rows_n=8, bf16_tiled=False, cores=None, weight_file="token_embedding.npz"):
     hdr = _mlir_header("token_embedding", weight_file, chip, cores=cores)
     if bits == 16:
         return hdr + (
@@ -656,7 +643,7 @@ def render_embedding_mlir(vocab: int, width: int, *, bits=8, chip="cv84x6",
 
 
 def export_token_embedding(ckpt: Path, out_dir: Path, *, bits=8, chip="cv84x6", only_mlir=False,
-                           bf16_tiled=True, cores=4):
+                           bf16_tiled=True, cores=None):
     text, _, _ = _load_configs(ckpt)
     vocab, width = text.vocab_size, text.hidden_size
     folder = Path(out_dir) / "token_embedding"
@@ -683,7 +670,7 @@ def export_token_embedding(ckpt: Path, out_dir: Path, *, bits=8, chip="cv84x6", 
         mlir_path.write_text(render_embedding_mlir(vocab, width, bits=bits, chip=target,
                                                    rows_n=1 if bf16_tiled and bits != 16 else 8,
                                                    bf16_tiled=(bf16_tiled and bits != 16),
-                                                   cores=cores if bf16_tiled and bits != 16 else 1))
+                                                   cores=cores))
         return mlir_path if only_mlir else _compile_tpu_mlir(mlir_path, Path(out_dir) / "token_embedding.bmodel", npz_path)
     bms = []
     for rn in (1, 8):
@@ -701,8 +688,8 @@ def export_token_embedding(ckpt: Path, out_dir: Path, *, bits=8, chip="cv84x6", 
     return out_bm
 
 
-def export_decode_rope_prep(ckpt: Path, out_dir: Path, *, capacity=2304, chip="cv84x6", cores=4, only_mlir=False):
-    """4-core 1-token text RoPE Gather table outputting BF16 stage inputs + FP32 QSA history."""
+def export_decode_rope_prep(ckpt: Path, out_dir: Path, *, capacity=2304, chip="cv84x6", cores=None, only_mlir=False):
+    """Single-token text RoPE Gather table outputting BF16 stage inputs + FP32 QSA history."""
     text, _, _ = _load_configs(ckpt)
     tp = TextPositions(text, capacity)
     cos_tbl = torch.cat([tp.cos, tp.cos], dim=-1).numpy().astype(np.float32)

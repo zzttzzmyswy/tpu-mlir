@@ -1,9 +1,9 @@
-"""Compile Qwen3.6-35B-A3B (128K MoE + Vision) into a 4-core static fused CV84X6 BModel.
+"""Compile Qwen3.6-35B-A3B (128K MoE + Vision) into a static fused CV84X6 BModel.
 
-Architecture highlights (zero double-quantization, 4/4 cores balanced, host_mem=0):
-1. Half-layer shifted 4-core static Decode (`qwen36_shift_head`, `qwen36_shift_stage_{0..8}`,
+Architecture highlights (zero double-quantization, balanced logical cores, host_mem=0):
+1. Half-layer shifted static Decode (`qwen36_shift_head`, `qwen36_shift_stage_{0..8}`,
    `qwen36_shift_tail`):
-   - **Even/Odd 4-core Split-K FlashDecoding** via `top.FAttentionLseOp`: zero-copy reshapes
+   - **Even/Odd Split-K FlashDecoding** via `top.FAttentionLseOp`: zero-copy reshapes
      `[1, W, 2, 256]` KV cache into `[1, W/2, 4, 256]` (`kv_head=4, q_head=32`) so all 4
      CV84X6 cores read K/V in parallel (~92.6 GB/s effective silicon BW vs 2-core ~46 GB/s),
      paired with a zero-Tile 1-token current-position (`pos=2m`) FP32 online-softmax merge.
@@ -17,21 +17,35 @@ Architecture highlights (zero double-quantization, 4/4 cores balanced, host_mem=
    - Zero-centered RMSNorm (`1+w`) for `input_layernorm`, `post_attention_layernorm`, `q_norm`,
      `k_norm`, and `model.language_model.norm`; standard RMSNorm + `SiLU(z)` gating for GDN
      `linear_attn.norm`.
-2. Zero-copy weight-shared 4-core static Batched Prefill (`qwen36_pf_L{0..39}_{pre,mid}`
+2. Zero-copy weight-shared static Batched Prefill (`qwen36_pf_L{0..39}_{pre,mid}`
    remapped onto their owning shift stage's `coeff_mem` for 0 extra weight bytes), paired with
-   shared weight-free 3D Schur-Apply `qwen36_pf_gdn` (`L=4..512`, `C=min(L,32)`), 4-core
+   shared weight-free 3D Schur-Apply `qwen36_pf_gdn` (`L=4..512`, `C=min(L,32)`),
    M-tiled causal `qwen36_pf_fa_causal` (`mask_size=128`, up to 64K with zero runtime mask
    upload), explicit-mask `qwen36_pf_fa` (up to 128K), 18-IO 4x/2x/1x pre-interleaved packed
    `tpu.A16MatMul` MoE (`qwen36_pf_expert_mlp{,_2x,_4x}`), TPU `qwen36_pf_row_gather`, and
    `qwen36_pf_res_add`.
-3. 4-core native BF16 `qwen36_lm_head` (`right_transpose=True` by default) with
-   final zero-centered RMSNorm and 4x62080 chunked TPU ArgMax.
-4. Static multi-bucket 4-core BF16 Qwen3.5 Vision Tower (`vit`, `max_pixels=(768, 768)`,
+3. Native BF16 `qwen36_lm_head` (`right_transpose=True` by default) with
+   final zero-centered RMSNorm and one TPU ArgMax pair per logical core.
+4. Static multi-bucket BF16 Qwen3.5 Vision Tower (`vit`, `max_pixels=(768, 768)`,
    6 shared-weight buckets up to 2304 patches, `addr_mode=2`, `host_mem=0`).
 5. Standalone lossless CPU native BF16 token embedding (`embed_bf16.bin`, `EMBF` v1 64B header,
    ~970 MiB Host RAM, 0 NPU ION).
 """
 from __future__ import annotations
+
+from llm import cv84x6 as cv
+from llm import cv84x6_gdn as gdn
+from llm.cv84x6_graph import (
+    parse_final_mlir_weights,
+    mlir_with_location as _mlir_env,
+    slice_tensor as _sl,
+    emit_attn_pre_L,
+    text_config as _text_cfg,
+    rotary_dim as _rotary_dim,
+    emit_linear,
+)
+from llm import cv84x6_ops as ops
+from llm import cv84x6_bmodel as bmodel
 
 import argparse
 from bisect import bisect_right
@@ -58,11 +72,7 @@ from llm.Qwen3_5Fused4Core import (
     DEFAULT_MAX_PIXELS,
     SafetensorsReader,
     _emit_gdn_row,
-    _rotary_dim,
-    _text_cfg,
     build_fused4_lm_head,
-    emit_linear,
-    emit_static_chunk_gdn,
     export_embed_bf16_bin,
     export_embed_w8_bin,
     fuse_linear_specs,
@@ -81,8 +91,6 @@ from llm.Qwen4BatchedPrefill import (
     _compile_tpu_io_tag_bmodel,
     _render_pf_expert_mlp_packed_mlir,
     emit_iter_topk_L,
-    emit_rope_explicit_L,
-    parse_final_mlir_weights,
     remap_final_mlir_to_stage,
     verify_shift_stage_expert_coeff_order,
 )
@@ -94,12 +102,12 @@ from llm.Qwen3_5StaticVit import (
 from llm.Qwen4Fused4Core import pack_expert_w4
 
 DEFAULT_CAPACITY = 131072
-# All windows are multiples of 64 (so W/2 is a multiple of 32 for Even/Odd 4-core Split-K FA)
+# All windows are multiples of 64 (so W/2 is a multiple of 32 for Even/Odd Split-K FA)
 # and include +256 headroom at 1K/2K/4K/8K/12K/16K/24K/32K/48K/64K/96K (zero Step-0 spikes).
 DEFAULT_WINDOWS = (
     64, 256, 1280, 2304, 4352, 8448, 12544, 16640, 24832, 33024, 49408, 65792, 98560, 131072,
 )
-# 4-core M-tiled causal FA (`mask_size=128`): covers all cold/2K-aligned chunks up to 16K
+# M-tiled causal FA (`mask_size=128`): covers all cold/2K-aligned chunks up to 16K
 # with zero runtime mask transfer (~200 MiB instruction footprint; >16K tiles seamlessly via
 # `qwen36_pf_fa` to keep static NPU ION well under 20.2 GiB).
 DEFAULT_FA_CAUSAL_CONFIGS = (
@@ -154,30 +162,6 @@ def _is_prequantized(reader: SafetensorsReader) -> bool:
     )
 
 
-def _mlir_env():
-    import tpu_mlir  # noqa: F401 - initializes libppl_host.so
-    from mlir.ir import Location, StringAttr
-    import mlir.dialects.top as top
-    from transform.MLIRImporter import MLIRImporter, Platform
-    return Location, Location.name, StringAttr, top, MLIRImporter, Platform
-
-
-def _sl(m, top, loc, shape, x, offset, ends, name, steps=None):
-    st = steps or [1] * len(offset)
-    return top.SliceOp(
-        m.get_tensor_type(shape),
-        x,
-        m.none_op,
-        m.none_op,
-        m.none_op,
-        offset=offset,
-        steps=st,
-        ends=ends,
-        loc=loc(name),
-        ip=m.insert_point,
-    ).output
-
-
 def _emit_recurrent_gdn(m, q, k, v, g, beta, in_rec, kh, vh, hd, scale, loc_name):
     """Emit `top.RecurrentGatedDeltaRuleOp` compatible with both 1-result and 2-result bindings."""
     _, loc, _, top, _, _ = _mlir_env()
@@ -217,22 +201,6 @@ def unpack_autoround_expert_w4(qweight: torch.Tensor, qzeros: torch.Tensor,
     return qw, sc
 
 
-def _store_expert_proj(wd: dict, p: str, proj: str, packed: np.ndarray, scales: np.ndarray,
-                       ne: int, od: int, idim: int, lanes: int):
-    zeros = np.full((ne, od, idim // 256), 0x88, dtype=np.uint8)
-    if proj == "down":
-        scales = np.ascontiguousarray(scales.transpose(0, 2, 1))
-        zeros = np.ascontiguousarray(zeros.transpose(0, 2, 1))
-    else:
-        def _reorder(x):
-            return np.ascontiguousarray(
-                x.reshape(ne, -1, lanes, x.shape[-1]).transpose(0, 2, 1, 3).reshape(ne, lanes, -1)
-            )
-        scales, zeros = _reorder(scales), _reorder(zeros)
-    b = f"{p}exp_s0_{proj}"
-    wd[b + ".qweight"], wd[b + ".scales"], wd[b + ".qzeros"] = packed, scales, zeros
-
-
 def add_autoround_expert_weights(wd: dict, r: SafetensorsReader, prefix: str, p: str,
                                  ne: int, hidden: int, inter: int, lanes: int,
                                  quant_cfg: dict | None = None):
@@ -244,26 +212,19 @@ def add_autoround_expert_weights(wd: dict, r: SafetensorsReader, prefix: str, p:
         packing = str(qcfg.get("packing_format", "auto_round:auto_gptq"))
         qmethod = str(qcfg.get("quant_method", "auto-round"))
         zero_off = 1 if ("gptq" in packing or qmethod in ("gptq", "auto-round")) else 0
-        for proj, od, idim in [("gate", inter, hidden), ("up", inter, hidden), ("down", hidden, inter)]:
-            packed = np.empty((ne, od, idim // 2), dtype=np.uint8)
-            scales = np.empty((ne, od, idim // 128), dtype=np.float32)
-            for e in range(ne):
-                kp = f"{prefix}mlp.experts.{e}.{proj}_proj"
-                packed[e], scales[e] = unpack_autoround_expert_w4(
-                    r.pt(kp + ".qweight"), r.pt(kp + ".qzeros"), r.pt(kp + ".scales"),
-                    zero_offset=zero_off,
-                )
-            _store_expert_proj(wd, p, proj, packed, scales, ne, od, idim, lanes)
+
+        def read(e, proj):
+            key = f"{prefix}mlp.experts.{e}.{proj}_proj"
+            return unpack_autoround_expert_w4(
+                r.pt(key + ".qweight"), r.pt(key + ".qzeros"), r.pt(key + ".scales"),
+                zero_offset=zero_off,
+            )
     elif r.exists(bf16_key):
-        for proj, od, idim in [("gate", inter, hidden), ("up", inter, hidden), ("down", hidden, inter)]:
-            packed = np.empty((ne, od, idim // 2), dtype=np.uint8)
-            scales = np.empty((ne, od, idim // 128), dtype=np.float32)
-            for e in range(ne):
-                mat = r.pt(f"{prefix}mlp.experts.{e}.{proj}_proj.weight")
-                packed[e], scales[e] = pack_expert_w4(mat)
-            _store_expert_proj(wd, p, proj, packed, scales, ne, od, idim, lanes)
+        def read(e, proj):
+            return pack_expert_w4(r.pt(f"{prefix}mlp.experts.{e}.{proj}_proj.weight"))
     else:
         raise KeyError(f"Cannot locate routed expert weights under prefix {prefix!r}")
+    ops.pack_experts(wd, p, ne, hidden, inter, lanes, read)
 
 
 # ---------------------------------------------------------------------------
@@ -345,12 +306,12 @@ def _add_attn_post_weights(wd: dict, meta: dict, q_lines: list, r: SafetensorsRe
 
 
 # ---------------------------------------------------------------------------
-# Even/Odd 4-Core Split-K FlashDecoding (`top.FAttentionLseOp`) + FP32 Merge
+# Even/Odd Split-K FlashDecoding (`top.FAttentionLseOp`) + FP32 Merge
 # ---------------------------------------------------------------------------
 
 def emit_evenodd_splitk_fa(m, p: str, q_in, hk, hv, mask_half, k_cur, v_cur, cur_mask,
                            win: int, qh: int, kvh: int, ahd: int):
-    """Emit Even/Odd 4-core Split-K Decode FA (`kv_head=2 -> 4`, `q_head=16 -> 32`) +
+    """Emit Even/Odd Split-K Decode FA (`kv_head=2 -> 4`, `q_head=16 -> 32`) +
     zero-Tile 3-way FP32 online-softmax merge for exact coverage of both even and odd `pos`.
     """
     Location, loc, StringAttr, top, _, _ = _mlir_env()
@@ -671,64 +632,6 @@ def emit_lin_mid_L(m, lid: int, res_in, core_in, z_act, meta: dict, cfg: dict, L
     return res_shared, mm, tk_idxs, s_norm
 
 
-def emit_attn_pre_L(m, lid: int, in0, cos, sin, meta: dict, cfg: dict, L: int):
-    """Full-attention pre-FA subgraph: fused qkv_proj + Q/K norm + partial RoPE."""
-    _, loc, StringAttr, top, _, _ = _mlir_env()
-    tc = _text_cfg(cfg)
-    hidden, eps = int(tc["hidden_size"]), float(tc["rms_norm_eps"])
-    qh, kvh, hd, rot_dim = int(tc["num_attention_heads"]), int(tc["num_key_value_heads"]), int(tc["head_dim"]), _rotary_dim(tc)
-    qdim, kvdim = qh * hd, kvh * hd
-    p, T, ip = f"L{lid:02d}.", m.get_tensor_type, m.insert_point
-
-    xn = top.RMSNormOp(
-        T([1, L, hidden]), in0, m.create_weight_op(f"{p}input_ln.weight", [hidden]),
-        eps=eps, loc=loc(f"{p}input_ln"), ip=ip,
-    ).output
-    qkv = emit_linear(m, f"{p}qkv_proj", xn, [1, L, 2 * qdim + 2 * kvdim], meta)
-    qg = top.ReshapeOp(
-        T([1, L, qh, 2 * hd]),
-        _sl(m, top, loc, [1, L, 2 * qdim], qkv, [0, 0, 0], [1, L, 2 * qdim], f"{p}qg_s"),
-        shape=[1, L, qh, 2 * hd], loc=loc(f"{p}qg_r"), ip=ip,
-    ).output
-    q = _sl(m, top, loc, [1, L, qh, hd], qg, [0, 0, 0, 0], [1, L, qh, hd], f"{p}q_s")
-    gate_raw = top.ReshapeOp(
-        T([1, L, qdim]),
-        _sl(m, top, loc, [1, L, qh, hd], qg, [0, 0, 0, hd], [1, L, qh, 2 * hd], f"{p}g_s"),
-        shape=[1, L, qdim], loc=loc(f"{p}gf"), ip=ip,
-    ).output
-    k = top.ReshapeOp(
-        T([1, L, kvh, hd]),
-        _sl(m, top, loc, [1, L, kvdim], qkv, [0, 0, 2 * qdim], [1, L, 2 * qdim + kvdim], f"{p}k_s"),
-        shape=[1, L, kvh, hd], loc=loc(f"{p}k_r"), ip=ip,
-    ).output
-    v = top.ReshapeOp(
-        T([1, L, kvh, hd]),
-        _sl(m, top, loc, [1, L, kvdim], qkv, [0, 0, 2 * qdim + kvdim], [1, L, 2 * qdim + 2 * kvdim], f"{p}v_s"),
-        shape=[1, L, kvh, hd], loc=loc(f"{p}v_cache"), ip=ip,
-    ).output
-    q = top.RMSNormOp(T([1, L, qh, hd]), q, m.create_weight_op(f"{p}q_norm.weight", [hd]), eps=eps, loc=loc(f"{p}q_norm"), ip=ip).output
-    k = top.RMSNormOp(T([1, L, kvh, hd]), k, m.create_weight_op(f"{p}k_norm.weight", [hd]), eps=eps, loc=loc(f"{p}k_norm"), ip=ip).output
-
-    if L == 1:
-        q_rot = top.RopeOp(
-            T([1, 1, qh, rot_dim]),
-            _sl(m, top, loc, [1, 1, qh, rot_dim], q, [0, 0, 0, 0], [1, 1, qh, rot_dim], f"{p}qr"),
-            sin, cos, rope_mode=StringAttr.get("contiguous_halves"), loc=loc(f"{p}q_rope"), ip=ip,
-        ).output
-        k_rot = top.RopeOp(
-            T([1, 1, kvh, rot_dim]),
-            _sl(m, top, loc, [1, 1, kvh, rot_dim], k, [0, 0, 0, 0], [1, 1, kvh, rot_dim], f"{p}kr"),
-            sin, cos, rope_mode=StringAttr.get("contiguous_halves"), loc=loc(f"{p}k_rope"), ip=ip,
-        ).output
-    else:
-        q_rot = emit_rope_explicit_L(m, f"{p}q_rope", _sl(m, top, loc, [1, L, qh, rot_dim], q, [0, 0, 0, 0], [1, L, qh, rot_dim], f"{p}qr"), cos, sin, L, qh, rot_dim)
-        k_rot = emit_rope_explicit_L(m, f"{p}k_rope", _sl(m, top, loc, [1, L, kvh, rot_dim], k, [0, 0, 0, 0], [1, L, kvh, rot_dim], f"{p}kr"), cos, sin, L, kvh, rot_dim)
-
-    q_out = top.ConcatOp(T([1, L, qh, hd]), [q_rot, _sl(m, top, loc, [1, L, qh, hd - rot_dim], q, [0, 0, 0, rot_dim], [1, L, qh, hd], f"{p}qp")], axis=3, loc=loc(f"{p}q_cat"), ip=ip).output
-    k_out = top.ConcatOp(T([1, L, kvh, hd]), [k_rot, _sl(m, top, loc, [1, L, kvh, hd - rot_dim], k, [0, 0, 0, rot_dim], [1, L, kvh, hd], f"{p}kp")], axis=3, loc=loc(f"{p}k_cache"), ip=ip).output
-    return q_out, k_out, v, gate_raw
-
-
 def emit_attn_post_decode(m, lid: int, res_in, fa_out, gate_raw, meta: dict, cfg: dict, lanes: int):
     _, loc, _, top, _, _ = _mlir_env()
     tc = _text_cfg(cfg)
@@ -786,7 +689,7 @@ def _run_tpuc_w4bf16(sub: Path, net_name: str, q_txt: Path, target: str,
     qt_npz = f"{net_name}_{target}_w4bf16_tpu_qtable_weights.npz"
     subprocess.run([
         "tpuc-opt", f"{net_name}.mlir",
-        f"--processor-assign=chip={target} mode=W4BF16 num_device=1 num_core=4 addr_mode=auto high_precision=False",
+        f"--processor-assign=chip={target} mode=W4BF16 num_device=1 num_core={cv.num_core()} addr_mode=auto high_precision=False",
         "--processor-top-optimize",
         f"--convert-top-to-tpu=qtable={q_txt.resolve()} weightFileName={qt_npz} "
         f"asymmetric=False doWinograd=False q_group_size=128 q_symmetric=True matmul_perchannel=False gelu_mode=normal",
@@ -845,54 +748,8 @@ def _stage_scratch(out_dir: Path, name: str, only_mlir: bool) -> tuple[Path, boo
     return d, False
 
 
-class _StageAccumulator:
-    """Bounded-scratch incremental `model_tool --combine` for coeff-shared stage parts.
-
-    Because every decode window and remapped prefill sub-network shares a byte-identical
-    `coeff_mem` blob (~1.7 GB), folding whenever `len(pending) >= batch` deduplicates
-    weights immediately and caps per-worker scratch below ~11 GB even on tmpfs.
-    """
-
-    def __init__(self, work_dir: Path, batch: int = 3):
-        self.work_dir = Path(work_dir)
-        self.batch = max(2, int(batch))
-        self.pending: list[Path] = []
-        self._seq = 0
-
-    def add(self, bm: Path) -> None:
-        self.pending.append(Path(bm))
-        if len(self.pending) >= self.batch:
-            self._fold()
-
-    def _fold(self) -> None:
-        if len(self.pending) <= 1:
-            return
-        self._seq += 1
-        out = self.work_dir / f"_acc_{self._seq}.bmodel"
-        subprocess.run(["model_tool", "--combine", *[str(p) for p in self.pending], "-o", str(out)], check=True)
-        for p in self.pending:
-            if p != out:
-                p.unlink(missing_ok=True)
-        self.pending = [out]
-
-    def finish(self, final_bm: Path) -> Path:
-        if not self.pending:
-            raise ValueError("No bmodels accumulated for stage")
-        final_bm = Path(final_bm)
-        if len(self.pending) == 1:
-            shutil.move(str(self.pending[0]), str(final_bm))
-            self.pending.clear()
-            return final_bm
-        subprocess.run(["model_tool", "--combine", *[str(p) for p in self.pending], "-o", str(final_bm)], check=True)
-        for p in self.pending:
-            if p != final_bm:
-                p.unlink(missing_ok=True)
-        self.pending.clear()
-        return final_bm
-
-
 def _build_and_fold_lin_prefill(lid: int, sdir: Path, q_txt: Path, stage_final: Path | None,
-                                stage_npz: str | None, acc: _StageAccumulator | None, meta: dict, cfg: dict,
+                                stage_npz: str | None, acc: bmodel.StageAccumulator | None, meta: dict, cfg: dict,
                                 prefill_lens, target: str, platform, only_mlir: bool, mlirs: list):
     _, loc, _, top, MLIRImporter, _ = _mlir_env()
     tc = _text_cfg(cfg)
@@ -943,7 +800,7 @@ def _build_and_fold_lin_prefill(lid: int, sdir: Path, q_txt: Path, stage_final: 
 
 
 def _build_and_fold_attn_pre_prefill(alid: int, sdir: Path, q_txt: Path, stage_final: Path | None,
-                                     stage_npz: str | None, acc: _StageAccumulator | None, meta: dict, cfg: dict,
+                                     stage_npz: str | None, acc: bmodel.StageAccumulator | None, meta: dict, cfg: dict,
                                      prefill_lens, target: str, platform, only_mlir: bool, mlirs: list):
     _, loc, _, top, MLIRImporter, _ = _mlir_env()
     tc = _text_cfg(cfg)
@@ -974,7 +831,7 @@ def _build_and_fold_attn_pre_prefill(alid: int, sdir: Path, q_txt: Path, stage_f
 
 
 def _build_and_fold_attn_mid_prefill(alid: int, sdir: Path, q_txt: Path, stage_final: Path | None,
-                                     stage_npz: str | None, acc: _StageAccumulator | None, meta: dict, cfg: dict,
+                                     stage_npz: str | None, acc: bmodel.StageAccumulator | None, meta: dict, cfg: dict,
                                      prefill_lens, target: str, platform, only_mlir: bool, mlirs: list):
     _, loc, _, top, MLIRImporter, _ = _mlir_env()
     tc = _text_cfg(cfg)
@@ -1044,7 +901,7 @@ def build_shift_head(ckpt: Path, out_dir: Path, prefill_lens=DEFAULT_PREFILL_LEN
     q_txt.write_text("".join(q_lines))
 
     mlirs = []
-    acc = _StageAccumulator(sdir, batch=3) if not only_mlir else None
+    acc = bmodel.StageAccumulator(sdir, batch=3) if not only_mlir else None
     sub = sdir / "dec"
     sub.mkdir(exist_ok=True)
 
@@ -1109,7 +966,7 @@ def build_shift_head(ckpt: Path, out_dir: Path, prefill_lens=DEFAULT_PREFILL_LEN
 def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=DEFAULT_WINDOWS,
                       prefill_lens=DEFAULT_PREFILL_LENS, chip: str = "cv84x6", only_mlir: bool = False,
                       *, router_topk=emit_iter_topk_L, decode_conv=None):
-    """Build Even/Odd 4-core Split-K shifted stage `qwen36_shift_stage_{s}.bmodel` (s=0..8, 19 IOs)."""
+    """Build Even/Odd Split-K shifted stage `qwen36_shift_stage_{s}.bmodel` (s=0..8, 19 IOs)."""
     from utils.tpu_info import get_tpu_info
     _, loc, _, top, MLIRImporter, Platform = _mlir_env()
     target = resolve_chip(chip)
@@ -1146,7 +1003,7 @@ def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=DEFAULT
 
     mlirs = []
     stage_final, stage_npz = None, None
-    acc = _StageAccumulator(sdir, batch=3) if not only_mlir else None
+    acc = bmodel.StageAccumulator(sdir, batch=3) if not only_mlir else None
     for win in windows:
         win = int(win)
         sub = sdir / f"w{win}"
@@ -1241,7 +1098,7 @@ def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=DEFAULT
 def build_shift_tail(ckpt: Path, out_dir: Path, windows=DEFAULT_WINDOWS,
                      prefill_lens=DEFAULT_PREFILL_LENS, chip: str = "cv84x6", only_mlir: bool = False,
                      *, router_topk=emit_iter_topk_L):
-    """Build Even/Odd 4-core Split-K shifted Tail `qwen36_shift_tail.bmodel` (L39_FA_Post + L39_mid)."""
+    """Build Even/Odd Split-K shifted Tail `qwen36_shift_tail.bmodel` (L39_FA_Post + L39_mid)."""
     from utils.tpu_info import get_tpu_info
     _, loc, _, top, MLIRImporter, Platform = _mlir_env()
     target = resolve_chip(chip)
@@ -1270,7 +1127,7 @@ def build_shift_tail(ckpt: Path, out_dir: Path, windows=DEFAULT_WINDOWS,
 
     mlirs = []
     stage_final, stage_npz = None, None
-    acc = _StageAccumulator(sdir, batch=3) if not only_mlir else None
+    acc = bmodel.StageAccumulator(sdir, batch=3) if not only_mlir else None
     for win in windows:
         win = int(win)
         sub = sdir / f"w{win}"
@@ -1544,16 +1401,7 @@ def _lower_cb(ckpt, sub, kind, batch, win=64, *, router_topk=emit_iter_topk_L,
     return final
 
 
-def _cb_header(path):
-    from debugger import bmodel_fbs as fb
-    with path.open("rb") as f:
-        header = bytearray(f.read(64))
-        magic, size, length, binary = struct.unpack_from("<IIIQ", header)
-        if (magic, size) != (0xff55aaee, 64) or size + length + binary != path.stat().st_size:
-            raise ValueError(f"Invalid BModel: {path}")
-        data = bytearray(f.read(length))
-    root = fb.Model.GetRootAsModel(data, 0)
-    return header, data, [root.Net(i) for i in range(root.NetLength())]
+_cb_header = bmodel.read_header
 
 
 def _cb_owner(path, network=None):
@@ -1702,7 +1550,7 @@ def _cb_stages(work, base):
 
 
 def _bind_cb_stage(template, source, output, delta):
-    """Reuse the four-core instruction stream only for identical B=1 layouts.
+    """Reuse instruction streams only for identical B=1 layouts.
 
     The source is an entire shift stage including all prefill graphs. Compare
     every byte after its coefficients with the corresponding prefix in the
@@ -1758,39 +1606,7 @@ def _bind_cb_stage(template, source, output, delta):
 
 
 def _cb_references(path, *, restore):
-    """Let model_tool copy each shift stage's payload once.
-
-    Some model_tool versions re-read the entire 1.7 GB block for every
-    parameter alias (~1.3 TB per model). In temporary stage copies only,
-    leave the first reference intact and omit the repeated Binary structs.
-    Restore their relocated offsets from the combined file by CheckCode.
-    """
-    _, data, nets = _cb_header(path)
-    blocks = {}
-    for net in nets:
-        for j in range(net.ParameterLength()):
-            coeff = net.Parameter(j).CoeffMem()
-            if not coeff:
-                continue
-            key = coeff.CheckCodeAsNumpy().tobytes()
-            block = coeff.BinaryCoeff()
-            pos = block.Start(), block.Size()
-            if not key:
-                raise ValueError(f"No coefficient check code in {path}")
-            if key not in blocks:
-                if not pos[1]:
-                    raise ValueError(f"No owner before alias in {path}")
-                blocks[key] = pos
-            elif restore and not pos[1]:
-                # model_tool relocates the start of empty entries as well.
-                struct.pack_into("<QQ", data, block._tab.Pos, *blocks[key])
-            elif pos != blocks[key]:
-                raise ValueError(f"Coefficient reference mismatch in {path}")
-            elif not restore:
-                struct.pack_into("<QQ", data, block._tab.Pos, 0, 0)
-    with path.open("r+b") as f:
-        f.seek(64)
-        f.write(data)
+    bmodel.bind_references(path, restore=restore, reader=_cb_header)
 
 
 def _combine_cb(work, base, lm_name, out, cfg):
@@ -1846,8 +1662,8 @@ def _verify_cb_model(path, *, batches=(2, 4), packed=(), segmented=(), wide_expe
             raise ValueError(f"Invalid IO_TAG stage inventory for {name}")
         for j in range(net.ParameterLength()):
             p = net.Parameter(j)
-            if p.IsDynamic() or p.CpuMemSize() or p.CoreNum() != 4:
-                raise ValueError(f"Expected static four-core TPU graph {name}")
+            if p.IsDynamic() or p.CpuMemSize() or p.CoreNum() != cv.num_core():
+                raise ValueError(f"Expected static {cv.num_core()}-core TPU graph {name}")
             if owner and block(p) != block(nets[owner].Parameter(0)):
                 raise ValueError(f"Unshared coefficient block in {name}")
             if not owner and p.CoeffMem():
@@ -1881,6 +1697,8 @@ def extend_decode(ckpt, out_dir, base, lm_name, model_name):
             or manifest.get("capacity") != DEFAULT_CAPACITY or not manifest.get("has_vit")
             or lm_q not in ("BF16", "W8BF16", "W4BF16")):
         raise ValueError("Expected a 101-network 128K base with ViT")
+    cv.check_base(manifest)
+    manifest["num_core"] = cv.num_core()
     if base.resolve() == out_dir.resolve():
         raise ValueError("Use a new output directory for batch decode")
     out_dir = out_dir.resolve()
@@ -1904,6 +1722,7 @@ def extend_decode(ckpt, out_dir, base, lm_name, model_name):
     info = subprocess.check_output(["model_tool", "--info", out], text=True)
     (out_dir / f"{out.stem}.log").write_text(info)
     verify_zero_host_mem(info)
+    cv.verify_core_counts(info)
     _verify_cb_model(out)
     copy_config_files(ckpt, out_dir)
     embed_name = manifest.get("embed_file", "embed_bf16.bin")
@@ -1937,58 +1756,18 @@ def build_lm_head(ckpt: Path, out_dir: Path, quantize: str = "BF16",
 
 
 # ---------------------------------------------------------------------------
-# Shared Weight-Free 4-Core Static Prefill Helper Networks
+# Shared Weight-Free Static Prefill Helper Networks
 # ---------------------------------------------------------------------------
 
 def build_pf_gdn(ckpt: Path, out_dir: Path, lens=DEFAULT_GDN_LENS,
                  chunk_size: int = DEFAULT_GDN_CHUNK_SIZE, chip: str = "cv84x6", only_mlir: bool = False):
-    """Build weight-free 4-core static `qwen36_pf_gdn.bmodel` (3D Schur-Apply C=min(L,32))."""
-    final_bm = Path(out_dir) / "qwen36_pf_gdn.bmodel"
-    if not only_mlir and final_bm.exists():
-        return final_bm
-    _, loc, _, _, MLIRImporter, Platform = _mlir_env()
-    tc = _text_cfg(json.loads((Path(ckpt) / "config.json").read_text()))
-    kh, vh, hd = int(tc["linear_num_key_heads"]), int(tc["linear_num_value_heads"]), int(tc["linear_key_head_dim"])
-    target = resolve_chip(chip)
-    gdir = Path(out_dir) / "pf_gdn"
-    gdir.mkdir(parents=True, exist_ok=True)
-    bmodels, mlirs = [], []
-    for L in lens:
-        L = int(L)
-        C = min(L, int(chunk_size))
-        n_steps = int(math.log2(C))
-        stop_step = (n_steps - 1) if C >= 32 else n_steps
-        sub = gdir / f"n{L}"
-        sub.mkdir(exist_ok=True)
-        in_sh = [[1, L, kh, hd], [1, L, kh, hd], [1, L, vh, hd], [1, L, vh], [1, L, vh], [1, vh, hd, hd],
-                 [C, C], [1, 1, C, C], [stop_step, 1, C, C], [1, 1, C, C]]
-        out_sh = [[1, L, vh, hd], [1, vh, hd, hd]]
-        with MLIRImporter(in_sh, out_sh, "qwen36_pf_gdn", Platform.LLM, ["F32"] * 10, weight_file="") as m:
-            q, k, v, g, beta, rec0 = [m.create_input_op(loc(n), i) for i, n in enumerate(["q", "k", "v", "g", "beta", "r0"])]
-            gc = tuple(m.create_input_op(loc(n), 6 + i) for i, n in enumerate(["tril_t", "tril_inc", "block_masks", "eye"]))
-            out, sout = emit_static_chunk_gdn(m, q, k, v, g, beta, rec0, gc, L, kh=kh, vh=vh, d=hd, C=C, prefix="gdn.")
-            m.create_return_op([out, sout])
-            mp = sub / "qwen36_pf_gdn.mlir"
-            mp.write_text(m.print_module())
-            mlirs.append(mp)
-        if not only_mlir:
-            bm = sub / "qwen36_pf_gdn.bmodel"
-            subprocess.run([
-                "model_deploy.py", "--mlir", "qwen36_pf_gdn.mlir", "--chip", target, "--num_core", "4",
-                "--quantize", "BF16", "--quant_input", "--quant_output", "--model", str(bm.resolve()),
-            ], cwd=sub, check=True)
-            bmodels.append(str(bm))
-    if only_mlir:
-        return mlirs
-    subprocess.run(["model_tool", "--combine", *bmodels, "-o", str(final_bm)], check=True)
-    for b in bmodels:
-        Path(b).unlink(missing_ok=True)
-    return final_bm
+    return gdn.build_prefill(ckpt, out_dir, "qwen36_pf_gdn", lens, chip, only_mlir,
+                             layout=gdn.GDN32, chunk_size=chunk_size, quantization=("BF16",))
 
 
 def build_pf_res_add(ckpt: Path, out_dir: Path, lens=DEFAULT_PREFILL_LENS,
                      chip: str = "cv84x6", only_mlir: bool = False):
-    """Build weight-free 4-core static BF16 residual add `qwen36_pf_res_add.bmodel`."""
+    """Build weight-free static BF16 residual add `qwen36_pf_res_add.bmodel`."""
     final_bm = Path(out_dir) / "qwen36_pf_res_add.bmodel"
     if not only_mlir and final_bm.exists():
         return final_bm
@@ -2014,7 +1793,7 @@ def build_pf_res_add(ckpt: Path, out_dir: Path, lens=DEFAULT_PREFILL_LENS,
         if not only_mlir:
             bm = sub / "qwen36_pf_res_add.bmodel"
             subprocess.run([
-                "model_deploy.py", "--mlir", "qwen36_pf_res_add.mlir", "--chip", target, "--num_core", "4",
+                "model_deploy.py", "--mlir", "qwen36_pf_res_add.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                 "--quantize", "BF16", "--quant_input", "--quant_output", "--model", str(bm.resolve()),
             ], cwd=sub, check=True)
             bmodels.append(str(bm))
@@ -2029,7 +1808,7 @@ def build_pf_res_add(ckpt: Path, out_dir: Path, lens=DEFAULT_PREFILL_LENS,
 def build_pf_fa_causal(ckpt: Path, out_dir: Path, configs=DEFAULT_FA_CAUSAL_CONFIGS,
                        mask_size: int = 128, chip: str = "cv84x6", only_mlir: bool = False,
                        *, codegen_env=None):
-    """Build 4-core M-tiled causal `qwen36_pf_fa_causal.bmodel` (`mask_size=128`)."""
+    """Build M-tiled causal `qwen36_pf_fa_causal.bmodel` (`mask_size=128`)."""
     final_bm = Path(out_dir) / "qwen36_pf_fa_causal.bmodel"
     if not only_mlir and final_bm.exists():
         return final_bm
@@ -2067,7 +1846,7 @@ def build_pf_fa_causal(ckpt: Path, out_dir: Path, configs=DEFAULT_FA_CAUSAL_CONF
             bm = sub / "qwen36_pf_fa_causal.bmodel"
             if not (bm.exists() and bm.stat().st_size > 0):
                 subprocess.run([
-                    "model_deploy.py", "--mlir", "qwen36_pf_fa_causal.mlir", "--chip", target, "--num_core", "4",
+                    "model_deploy.py", "--mlir", "qwen36_pf_fa_causal.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                     "--quantize", "BF16", "--quant_input", "--quant_output", "--model", str(bm.resolve()),
                 ], cwd=sub, check=True, env=codegen_env)
             bmodels.append(str(bm))
@@ -2083,7 +1862,7 @@ def build_pf_fa_causal(ckpt: Path, out_dir: Path, configs=DEFAULT_FA_CAUSAL_CONF
 
 def build_pf_fa(ckpt: Path, out_dir: Path, configs=None, windows=DEFAULT_WINDOWS,
                 chip: str = "cv84x6", only_mlir: bool = False, *, codegen_env=None):
-    """Build weight-free 4-core static `qwen36_pf_fa.bmodel` with explicit BF16 mask up to 128K."""
+    """Build weight-free static `qwen36_pf_fa.bmodel` with explicit BF16 mask up to 128K."""
     final_bm = Path(out_dir) / "qwen36_pf_fa.bmodel"
     if not only_mlir and final_bm.exists():
         return final_bm
@@ -2118,7 +1897,7 @@ def build_pf_fa(ckpt: Path, out_dir: Path, configs=None, windows=DEFAULT_WINDOWS
         if not only_mlir:
             bm = sub / "qwen36_pf_fa.bmodel"
             subprocess.run([
-                "model_deploy.py", "--mlir", "qwen36_pf_fa.mlir", "--chip", target, "--num_core", "4",
+                "model_deploy.py", "--mlir", "qwen36_pf_fa.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                 "--quantize", "BF16", "--quant_input", "--quant_output", "--model", str(bm.resolve()),
             ], cwd=sub, check=True, env=codegen_env)
             bmodels.append(str(bm))
@@ -2132,7 +1911,7 @@ def build_pf_fa(ckpt: Path, out_dir: Path, configs=None, windows=DEFAULT_WINDOWS
 
 def build_pf_expert_mlp(ckpt: Path, out_dir: Path, *, count: int = 1, lens=None,
                         chip: str = "cv84x6", only_mlir: bool = False):
-    """Weight-free 4-core static IO_TAG pre-interleaved packed `tpu.A16MatMul` MoE (1x, 2x, 4x)."""
+    """Weight-free static IO_TAG pre-interleaved packed `tpu.A16MatMul` MoE (1x, 2x, 4x)."""
     net_name = "qwen36_pf_expert_mlp" if count == 1 else f"qwen36_pf_expert_mlp_{count}x"
     if lens is None:
         lens = DEFAULT_EXPERT_MLP_LENS if count == 1 else (
@@ -2186,7 +1965,7 @@ def build_pf_row_gather(ckpt: Path, out_dir: Path, lens=DEFAULT_PF_ROW_GATHER_LE
         mp.write_text(
             f'#loc = loc(unknown)\n'
             f'module @qwen36_pf_row_gather attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
-            f'module.asymmetric = false, module.chip = "{target}", module.cores = 4 : i64, '
+            f'module.asymmetric = false, module.chip = "{target}", module.cores = {cv.num_core()} : i64, '
             f'module.devices = 1 : i64, module.high_precision = false, '
             f'module.inputs = ["src", "idx"], module.mode = "BF16", '
             f'module.outputs = ["dst"], module.platform = "LLM", '
@@ -2216,13 +1995,13 @@ def build_pf_row_gather(ckpt: Path, out_dir: Path, lens=DEFAULT_PF_ROW_GATHER_LE
 
 
 # ---------------------------------------------------------------------------
-# Static Multi-Bucket 4-Core BF16 Vision Tower (`vit`, shared Qwen3.5 framework)
+# Static Multi-Bucket BF16 Vision Tower (`vit`, shared Qwen3.5 framework)
 # ---------------------------------------------------------------------------
 
 def build_vit(ckpt: Path, out_dir: Path, max_pixels=DEFAULT_MAX_PIXELS,
               chip: str = "cv84x6", only_mlir: bool = False, vit_buckets=None,
               keep_profiles: bool = False):
-    """Build weight-shared static multi-bucket 4-core BF16 `vit.bmodel` via `Qwen3_5StaticVit`."""
+    """Build weight-shared static multi-bucket BF16 `vit.bmodel` via `Qwen3_5StaticVit`."""
     return build_static_qwen35_vit(
         Path(ckpt),
         Path(out_dir),
@@ -2288,13 +2067,7 @@ def stage_bmodel_names(cfg: dict, include_vit: bool = True, lm_head_stem: str = 
 
 
 def copy_config_files(ckpt: Path, out_dir: Path) -> Path:
-    cfg_dst = Path(out_dir) / "config"
-    cfg_dst.mkdir(parents=True, exist_ok=True)
-    for fn in CONFIG_FILES:
-        src = Path(ckpt) / fn
-        if src.is_file():
-            shutil.copy2(src, cfg_dst / fn)
-    return cfg_dst
+    return cv.copy_config(ckpt, out_dir, CONFIG_FILES, preserve_metadata=True)
 
 
 def build_manifest(cfg: dict, model_name: str, capacity: int, windows,
@@ -2312,6 +2085,7 @@ def build_manifest(cfg: dict, model_name: str, capacity: int, windows,
     has_vit = bool(include_vit and "vision_config" in cfg)
     names = expected_network_names(cfg, include_vit=has_vit)
     return {
+        "num_core": cv.num_core(),
         "schema": "qwen36-moe-fused4-v1",
         "indexer": "qwen36-moe-fused4",
         "model_type": str(cfg.get("model_type", "qwen3_5_moe")),
@@ -2383,12 +2157,13 @@ def combine_all(out_dir: Path, ckpt: Path, capacity: int = DEFAULT_CAPACITY, win
 
     if not model_name:
         tag = ckpt.name.lower().replace("_", "-")
-        model_name = f"{tag}_w4bf16_seq{capacity}_cv84x6_4core_fused4.bmodel"
+        model_name = f"{tag}_w4bf16_seq{capacity}_cv84x6_{cv.num_core()}core_fused4.bmodel"
     final_bm = out_dir / model_name
     subprocess.run(["model_tool", "--combine", *bmodels, "-o", str(final_bm)], check=True)
     info = subprocess.check_output(["model_tool", "--info", str(final_bm)], text=True)
     (out_dir / f"{final_bm.stem}.log").write_text(info)
     verify_zero_host_mem(info)
+    cv.verify_core_counts(info)
     copy_config_files(ckpt, out_dir)
     manifest = build_manifest(
         cfg, model_name, capacity, windows,
@@ -2464,14 +2239,14 @@ def build_all(ckpt: Path, out_dir: Path, capacity: int = DEFAULT_CAPACITY, windo
                 this_file,
                 "-m", str(ckpt), "-o", str(out_dir), "-s", str(capacity), "-c", str(chip),
                 "--part", part_label, "--lm_head_quantize", str(lm_head_quantize),
-                "--max_pixels", max_pix_arg,
+                "--max_pixels", max_pix_arg, "--num_core", str(cv.num_core()),
             ]
             if not has_vit:
                 cmd.append("--llm_only")
             subprocess.run(cmd, check=True)
             return part_label
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=int(workers)) as pool:
+        with cv.workers(int(workers)) as pool:
             futs = {pool.submit(_run_part_subproc, label): label for label, _ in tasks}
             for fut in concurrent.futures.as_completed(futs):
                 label = futs[fut]
@@ -2490,7 +2265,7 @@ def build_all(ckpt: Path, out_dir: Path, capacity: int = DEFAULT_CAPACITY, windo
 
 
 class Qwen3_6MoeFused4CoreConverter:
-    """`llm_convert.py` adapter for Qwen3.6-35B-A3B MoE 4-core static fusion (`--fused4`)."""
+    """`llm_convert.py` adapter for Qwen3.6-35B-A3B MoE static fusion (`--fused4`)."""
 
     def __init__(self, args, config, loader=None):
         self.args = args
@@ -2528,6 +2303,10 @@ class Qwen3_6MoeFused4CoreConverter:
                     raise ValueError(f"max_shape {ms} must be divisible by {pm}*{pm}")
 
     def run(self):
+        with cv.target(cv.converter_cores(self.args)):
+            return self._run()
+
+    def _run(self):
         self.validate()
         seq = int(self.args.seq_length)
         max_shape = tuple(getattr(self.args, "max_shape", DEFAULT_MAX_PIXELS))
@@ -2547,7 +2326,7 @@ class Qwen3_6MoeFused4CoreConverter:
 
 
 def _main():
-    ap = argparse.ArgumentParser(description="Compile Qwen3.6-35B-A3B 128K 4-core static fused BModel")
+    ap = argparse.ArgumentParser(description="Compile Qwen3.6-35B-A3B 128K static fused BModel")
     ap.add_argument("-m", "--model_path", required=True, type=Path)
     ap.add_argument("-o", "--out_dir", required=True, type=Path)
     ap.add_argument("-s", "--seq_length", type=int, default=DEFAULT_CAPACITY)
@@ -2566,67 +2345,69 @@ def _main():
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--model_name", default=None)
     ap.add_argument("--only_mlir", action="store_true")
+    cv.add_core_argument(ap)
     args = ap.parse_args()
+    with cv.target(args.num_core):
 
-    max_pix = tuple(int(x) for x in args.max_pixels.split(","))
-    wins = stage_windows(args.seq_length)
-    fa_c = default_fa_causal_configs(args.seq_length)
-    fa_m = default_fa_mask_configs(wins)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+        max_pix = tuple(int(x) for x in args.max_pixels.split(","))
+        wins = stage_windows(args.seq_length)
+        fa_c = default_fa_causal_configs(args.seq_length)
+        fa_m = default_fa_mask_configs(wins)
+        args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.part == "all":
-        res = build_all(
-            args.model_path, args.out_dir, capacity=args.seq_length, windows=wins,
-            fa_causal_configs=fa_c, fa_configs=fa_m, include_vit=not args.llm_only,
-            max_pixels=max_pix, lm_head_quantize=args.lm_head_quantize,
-            chip=args.chip, workers=args.workers, model_name=args.model_name, only_mlir=args.only_mlir,
-        )
-    elif args.part == "batch":
-        res = extend_decode(args.model_path, args.out_dir, args.base_dir, Path(args.lm_head_name).stem, args.model_name)
-    elif args.part == "embed_bf16":
-        res = export_embed_bf16_bin(args.model_path, args.out_dir / "embed_bf16.bin")
-    elif args.part == "embed_w8":
-        res = export_embed_w8_bin(args.model_path, args.out_dir / "embed_w8.bin")
-    elif args.part == "lm_head":
-        res = build_lm_head(args.model_path, args.out_dir, quantize=args.lm_head_quantize,
-                            chip=args.chip, out_name=args.lm_head_name, only_mlir=args.only_mlir)
-    elif args.part == "pf_gdn":
-        res = build_pf_gdn(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
-    elif args.part == "pf_res_add":
-        res = build_pf_res_add(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
-    elif args.part == "pf_fa_causal":
-        res = build_pf_fa_causal(args.model_path, args.out_dir, configs=fa_c, chip=args.chip, only_mlir=args.only_mlir)
-    elif args.part == "pf_fa":
-        res = build_pf_fa(args.model_path, args.out_dir, configs=fa_m, windows=wins, chip=args.chip, only_mlir=args.only_mlir)
-    elif args.part == "pf_expert_mlp":
-        res = build_pf_expert_mlp(args.model_path, args.out_dir, count=1, chip=args.chip, only_mlir=args.only_mlir)
-    elif args.part == "pf_expert_mlp_2x":
-        res = build_pf_expert_mlp(args.model_path, args.out_dir, count=2, chip=args.chip, only_mlir=args.only_mlir)
-    elif args.part == "pf_expert_mlp_4x":
-        res = build_pf_expert_mlp(args.model_path, args.out_dir, count=4, chip=args.chip, only_mlir=args.only_mlir)
-    elif args.part == "pf_row_gather":
-        res = build_pf_row_gather(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
-    elif args.part == "vit":
-        vb = [int(x) for x in args.vit_buckets.split(",")] if args.vit_buckets else None
-        res = build_vit(args.model_path, args.out_dir, max_pixels=max_pix, chip=args.chip,
-                        only_mlir=args.only_mlir, vit_buckets=vb)
-    elif args.part == "shift_head":
-        res = build_shift_head(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
-    elif args.part == "shift_tail":
-        res = build_shift_tail(args.model_path, args.out_dir, windows=wins, chip=args.chip, only_mlir=args.only_mlir)
-    elif args.part.startswith("shift_stage_"):
-        sidx = int(args.part.split("_")[-1])
-        res = build_shift_stage(sidx, args.model_path, args.out_dir, windows=wins, chip=args.chip, only_mlir=args.only_mlir)
-    elif args.part == "combine":
-        res = combine_all(
-            args.out_dir, args.model_path, capacity=args.seq_length, windows=wins,
-            fa_causal_configs=fa_c, fa_configs=fa_m, include_vit=not args.llm_only,
-            max_pixels=max_pix, lm_head_quantize=args.lm_head_quantize,
-            lm_head_stem=Path(args.lm_head_name).stem, model_name=args.model_name,
-        )
-    else:
-        raise ValueError(f"Unknown --part: {args.part}")
-    print(f"[qwen36_moe_fused4] OK: {res}", flush=True)
+        if args.part == "all":
+            res = build_all(
+                args.model_path, args.out_dir, capacity=args.seq_length, windows=wins,
+                fa_causal_configs=fa_c, fa_configs=fa_m, include_vit=not args.llm_only,
+                max_pixels=max_pix, lm_head_quantize=args.lm_head_quantize,
+                chip=args.chip, workers=args.workers, model_name=args.model_name, only_mlir=args.only_mlir,
+            )
+        elif args.part == "batch":
+            res = extend_decode(args.model_path, args.out_dir, args.base_dir, Path(args.lm_head_name).stem, args.model_name)
+        elif args.part == "embed_bf16":
+            res = export_embed_bf16_bin(args.model_path, args.out_dir / "embed_bf16.bin")
+        elif args.part == "embed_w8":
+            res = export_embed_w8_bin(args.model_path, args.out_dir / "embed_w8.bin")
+        elif args.part == "lm_head":
+            res = build_lm_head(args.model_path, args.out_dir, quantize=args.lm_head_quantize,
+                                chip=args.chip, out_name=args.lm_head_name, only_mlir=args.only_mlir)
+        elif args.part == "pf_gdn":
+            res = build_pf_gdn(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+        elif args.part == "pf_res_add":
+            res = build_pf_res_add(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+        elif args.part == "pf_fa_causal":
+            res = build_pf_fa_causal(args.model_path, args.out_dir, configs=fa_c, chip=args.chip, only_mlir=args.only_mlir)
+        elif args.part == "pf_fa":
+            res = build_pf_fa(args.model_path, args.out_dir, configs=fa_m, windows=wins, chip=args.chip, only_mlir=args.only_mlir)
+        elif args.part == "pf_expert_mlp":
+            res = build_pf_expert_mlp(args.model_path, args.out_dir, count=1, chip=args.chip, only_mlir=args.only_mlir)
+        elif args.part == "pf_expert_mlp_2x":
+            res = build_pf_expert_mlp(args.model_path, args.out_dir, count=2, chip=args.chip, only_mlir=args.only_mlir)
+        elif args.part == "pf_expert_mlp_4x":
+            res = build_pf_expert_mlp(args.model_path, args.out_dir, count=4, chip=args.chip, only_mlir=args.only_mlir)
+        elif args.part == "pf_row_gather":
+            res = build_pf_row_gather(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+        elif args.part == "vit":
+            vb = [int(x) for x in args.vit_buckets.split(",")] if args.vit_buckets else None
+            res = build_vit(args.model_path, args.out_dir, max_pixels=max_pix, chip=args.chip,
+                            only_mlir=args.only_mlir, vit_buckets=vb)
+        elif args.part == "shift_head":
+            res = build_shift_head(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
+        elif args.part == "shift_tail":
+            res = build_shift_tail(args.model_path, args.out_dir, windows=wins, chip=args.chip, only_mlir=args.only_mlir)
+        elif args.part.startswith("shift_stage_"):
+            sidx = int(args.part.split("_")[-1])
+            res = build_shift_stage(sidx, args.model_path, args.out_dir, windows=wins, chip=args.chip, only_mlir=args.only_mlir)
+        elif args.part == "combine":
+            res = combine_all(
+                args.out_dir, args.model_path, capacity=args.seq_length, windows=wins,
+                fa_causal_configs=fa_c, fa_configs=fa_m, include_vit=not args.llm_only,
+                max_pixels=max_pix, lm_head_quantize=args.lm_head_quantize,
+                lm_head_stem=Path(args.lm_head_name).stem, model_name=args.model_name,
+            )
+        else:
+            raise ValueError(f"Unknown --part: {args.part}")
+        print(f"[qwen36_moe_fused4] OK: {res}", flush=True)
 
 
 if __name__ == "__main__":

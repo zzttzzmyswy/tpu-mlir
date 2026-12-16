@@ -7,10 +7,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import shutil
 import struct
-import json
 import subprocess
 from pathlib import Path
 
@@ -18,8 +18,12 @@ import numpy as np
 
 if __package__:
     from . import Qwen3_5Fused4Core as dense
+    from . import cv84x6 as cv
+    from .cv84x6_bmodel import combine_extension, publish_extension
 else:
+    import cv84x6 as cv
     import Qwen3_5Fused4Core as dense
+    from cv84x6_bmodel import combine_extension, publish_extension
 
 
 WINDOWS = (64, 256, 1024, 2304, 4352, 8448, 12544, 16640, 24832, 33024, 49408, 65792, 98560, 131072)
@@ -152,8 +156,8 @@ def _deploy(folder, name, module, weights, qtable_lines=None):
         q_txt = folder / 'q.txt'
         q_txt.write_text(''.join(qtable_lines))
     dst = (folder.parent / (name + '.bmodel')).resolve()
-    cmd = ['model_deploy.py', '--mlir', name + '.mlir', '--chip', 'bm1684x2',
-           '--num_core', '4', '--quantize', 'W4BF16' if weights else 'BF16',
+    cmd = ['model_deploy.py', '--mlir', name + '.mlir', '--chip', cv.resolve_chip(),
+           '--num_core', str(cv.num_core()), '--quantize', 'W4BF16' if weights else 'BF16',
            '--quant_input', '--quant_output', '--model', str(dst)]
     if weights:
         cmd += ['--q_group_size', '128', '--q_symmetric']
@@ -306,13 +310,13 @@ def checksums(folder):
 
 
 def validate_layout(info):
-    # All networks (including static multi-bucket ViT) must be 4-core static addr mode 2.
+    # All networks (including static multi-bucket ViT) must be static addr mode 2.
     blocks = re.split(r'^net [0-9]+: ', info, flags=re.M)[1:]
     if not blocks or not re.search(r'^host mem size: 0 ', info, re.M):
         raise ValueError('Missing networks or nonzero CPU memory')
     for block in blocks:
-        if set(re.findall(r'core num: ([0-9]+)', block)) != {'4'}:
-            raise ValueError('All networks require four cores')
+        if set(re.findall(r'core num: ([0-9]+)', block)) != {str(cv.num_core())}:
+            raise ValueError('Network core count mismatches target')
         if 'static' not in block.splitlines()[0] or not re.search(r'^addr mode: 2$', block, re.M):
             raise ValueError('All networks including vit require static address mode 2')
 
@@ -497,6 +501,8 @@ def build(ckpt, work, folder, lm='BF16', reuse_stage_layout=False):
 
 
 def batch_manifest(cfg, base):
+    cv.check_base(base)
+    base = dict(base, num_core=cv.num_core())
     lm = str(base.get("lm_head_quantize", "bf16")).upper()
     if lm not in ("BF16", "W8BF16", "W4BF16") or base != manifest(cfg, lm):
         raise ValueError("Expected a matching single-row 153-network volume")
@@ -529,7 +535,6 @@ def _rename_batch_graph(path):
 
 def extend_decode(ckpt, work, folder, base, shift_build, workers=4):
     """Reuse addressed W64 maps from either the archived or full build."""
-    from concurrent.futures import ProcessPoolExecutor
 
     cfg = json.loads((ckpt / "config.json").read_text())
     meta = batch_manifest(cfg, json.loads((base.parent / "model-manifest.json").read_text()))
@@ -558,7 +563,7 @@ def extend_decode(ckpt, work, folder, base, shift_build, workers=4):
         shutil.copyfile(mlir, target / mlir.name)
 
     lm_q = str(meta.get("lm_head_quantize", "bf16")).upper()
-    with ProcessPoolExecutor(workers) as pool:
+    with cv.workers(workers, processes=True) as pool:
         jobs = [pool.submit(dense.build_batch_stage, ckpt, work, i, b, work)
                 for i in range(17) for b in meta["decode_batches"]]
         jobs.extend(pool.submit(dense.build_lm_head, ckpt, work, quantize=lm_q, batch=b)
@@ -566,15 +571,8 @@ def extend_decode(ckpt, work, folder, base, shift_build, workers=4):
         jobs.append(pool.submit(dense.build_pf_fa, ckpt, work,
                                 configs=[(1, w) for w in WINDOWS], decode=True))
         graphs = [_rename_batch_graph(job.result()) for job in jobs]
-    # model_tool opens inputs for update.
-    tmp = work / "base.bmodel"
-    shutil.copyfile(base, tmp)
     model = folder / base.name
-    try:
-        subprocess.run(["model_tool", "--combine", str(tmp), *map(str, graphs),
-                        "-o", str(model)], check=True)
-    finally:
-        tmp.unlink(missing_ok=True)
+    combine_extension(base, graphs, model)
     info = subprocess.check_output(["model_tool", "--info", str(model)], text=True)
     (work / "model.log").write_text(info)
     validate_layout(info)
@@ -587,10 +585,7 @@ def extend_decode(ckpt, work, folder, base, shift_build, workers=4):
             or model.stat().st_size > base.stat().st_size + (128 << 20)
             or re.search(r"input: gate, .*float32", info)):
         raise ValueError("Unexpected graph inventory, coefficient duplication or invalid gate type")
-    shutil.copytree(base.parent / "config", folder / "config")
-    for name in (meta["embed_file"], meta["mtp_seed_norm"]):
-        shutil.copyfile(base.parent / name, folder / name)
-    (folder / "model-manifest.json").write_text(json.dumps(meta, indent=2) + "\n")
+    publish_extension(base.parent, folder, meta)
     checksums(folder)
     return model
 
@@ -606,11 +601,13 @@ if __name__ == '__main__':
     parser.add_argument('--extend_decode', type=Path, help='Original 153-network BModel')
     parser.add_argument('--shift_build', type=Path, help='Original shift build directory')
     parser.add_argument('-j', type=int, default=4)
+    cv.add_core_argument(parser)
     args = parser.parse_args()
-    paths = (args.model_path.resolve(), args.work_dir.resolve(), args.out_dir.resolve())
-    if args.extend_decode:
-        if not args.shift_build:
-            parser.error("--extend_decode requires --shift_build")
-        print(extend_decode(*paths, args.extend_decode.resolve(), args.shift_build.resolve(), args.j))
-    else:
-        print(build(*paths, args.lm_head, args.reuse_stage_layout))
+    with cv.target(args.num_core):
+        paths = (args.model_path.resolve(), args.work_dir.resolve(), args.out_dir.resolve())
+        if args.extend_decode:
+            if not args.shift_build:
+                parser.error("--extend_decode requires --shift_build")
+            print(extend_decode(*paths, args.extend_decode.resolve(), args.shift_build.resolve(), args.j))
+        else:
+            print(build(*paths, args.lm_head, args.reuse_stage_layout))

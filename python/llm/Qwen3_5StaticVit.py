@@ -4,10 +4,10 @@
 # third-party components.
 #
 # ==============================================================================
-"""Shared static multi-bucket 4-core BF16 Vision Tower framework for Qwen3.5/3.6/3.8.
+"""Shared static multi-bucket BF16 Vision Tower framework for Qwen3.5/3.6/3.8.
 
 Eliminates `sg_api_dynamic_fullnet` (func id 0xb5) completely by compiling a single
-weight-shared static 4-core `vit` network (`addr_mode = 2`, `is_dynamic = 0`,
+weight-shared static `vit` network (`addr_mode = 2`, `is_dynamic = 0`,
 `host mem size = 0`) across multiple patch-count buckets with an explicit
 `attention_mask [1, 1, 1, N]` input (0.0 for valid patches, -10000.0 for padded
 patches).
@@ -30,18 +30,24 @@ from typing import Iterable, Sequence
 
 import numpy as np
 
-from llm.Qwen3_5Fused4Core import (
-    DEFAULT_MAX_PIXELS,
-    SafetensorsReader,
-    _fold_bmodel,
-    _text_cfg,
-    _vision_rotary_cos_sin,
-    remap_final_mlir_to_stage,
-    resolve_chip,
-)
+if __package__:
+    from . import cv84x6 as cv, cv84x6_bmodel as bm, Qwen3_5Fused4Core as dense
+else:
+    import cv84x6 as cv
+    import cv84x6_bmodel as bm
+    import Qwen3_5Fused4Core as dense
+
+_mlir_env = dense._mlir_env
+DEFAULT_MAX_PIXELS = dense.DEFAULT_MAX_PIXELS
+SafetensorsReader = dense.SafetensorsReader
+_fold_bmodel = bm.fold_bmodel
+_text_cfg = dense._text_cfg
+_vision_rotary_cos_sin = dense._vision_rotary_cos_sin
+remap_final_mlir_to_stage = dense.remap_final_mlir_to_stage
+resolve_chip = cv.resolve_chip
 
 # Default static patch-count buckets up to 768x768 (2304 patches, patch_size=16).
-# Every bucket is a multiple of 64 so 4-core splits and 2x2 spatial merges are exact:
+# Every bucket is a multiple of 64 so 1/2/4-core splits and 2x2 spatial merges are exact:
 #   256  -> covers <= 256x256 (e.g. 224x224 = 196 patches)
 #   576  -> exact fit for 384x384 (576 patches)
 #   768  -> exact fit for 768x256 (768 patches)
@@ -49,14 +55,6 @@ from llm.Qwen3_5Fused4Core import (
 #   1536 -> covers 560x560 (smart_resize -> 576x576 = 1296 patches) and 768x512
 #   2304 -> exact fit for 768x768 / 784x784 (2304) and covers 1024x768 (2160)
 DEFAULT_VIT_BUCKETS: tuple[int, ...] = (256, 576, 768, 1024, 1536, 2304)
-
-
-def _mlir_env():
-    import tpu_mlir  # noqa: F401 - initializes libppl_host.so
-    from mlir.ir import Location, StringAttr
-    import mlir.dialects.top as top
-    from transform.MLIRImporter import MLIRImporter, Platform
-    return Location.name, StringAttr, top, MLIRImporter, Platform
 
 
 def parse_max_patches(cfg: dict, max_pixels=DEFAULT_MAX_PIXELS) -> int:
@@ -169,7 +167,7 @@ def emit_qwen35_vit_mlir(
     weight_file: str = "../vit_top_weights.npz",
     net_name: str = "vit",
 ) -> str:
-    """Emit 100% static 4-core BF16 Qwen3.5/3.6/3.8 ViT TOP MLIR for one bucket `N`.
+    """Emit 100% static BF16 Qwen3.5/3.6/3.8 ViT TOP MLIR for one bucket `N`.
 
     Inputs:
       0. `input_states`   : `[N, patch_dim]`  (F32 -> BF16 via `--quant_input`)
@@ -433,7 +431,7 @@ def _deploy_and_remap_vit_bf16(
             "--chip",
             target,
             "--num_core",
-            "4",
+            str(cv.num_core()),
             "--quantize",
             "BF16",
             "--quant_input",
@@ -474,34 +472,24 @@ def _read_bmodel_header(path: Path):
     import tpu_mlir  # noqa: F401
     from debugger import bmodel_fbs as fb
 
-    with path.open("rb") as f:
-        header = bytearray(f.read(64))
-        magic, size, length, binary = struct.unpack_from("<IIIQ", header)
-        if (magic, size) != (0xFF55AAEE, 64) or size + length + binary != path.stat().st_size:
-            raise ValueError(f"Invalid BModel header: {path}")
-        data = bytearray(f.read(length))
-    root = fb.Model.GetRootAsModel(data, 0)
-    return header, data, root, [root.Net(i) for i in range(root.NetLength())]
+    header, data, nets = bm.read_header(path)
+    return header, data, fb.Model.GetRootAsModel(data, 0), nets
 
 
 def _stage_cmd_groups(param) -> list[tuple[int, int, int, int]]:
-    """Return per-core (bdc_groups, gdma_groups, bdc_bytes, gdma_bytes) for a static 4-core stage."""
+    """Return per-core (bdc_groups, gdma_groups, bdc_bytes, gdma_bytes) for a static stage."""
     if param.SubNetLength() == 0:
         return []
-    sn = param.SubNet(0)
-    nc = sn.CoreCommandsLength()
-    if nc == 0:
-        return []
     stats = []
-    for c in range(nc):
-        cc = sn.CoreCommands(c)
-        ng = cc.GdmaTiuCommandsLength()
+    for groups in cv.command_groups(param):
+        ng = len(groups)
+        if not ng:
+            raise ValueError("Empty command stream")
         bdc_n = 0
         gdma_n = 0
         bdc_b = 0
         gdma_b = 0
-        for g in range(ng):
-            cg = cc.GdmaTiuCommands(g)
+        for cg in groups:
             bdc_n += int(cg.BdcNum())
             gdma_n += int(cg.GdmaNum())
             if cg.BinaryBdc():
@@ -518,10 +506,10 @@ def verify_static_vit_bmodel(
     net_name: str = "vit",
 ) -> dict:
     """Strictly verify static multi-bucket ViT gates:
-      - `addr_mode == 2`, `is_dynamic == 0`, `cpu_mem_size == 0`, `core_num == 4`
+      - `addr_mode == 2`, `is_dynamic == 0`, `cpu_mem_size == 0`, `core_num == target`
       - 5 inputs (pixels, pos_ids, pos_idx, pos_weight, attention_mask), 1 output
       - 100% shared single `coeff_mem` across all stages (zero duplicate weights)
-      - 4-core `cmd_group` symmetry across all stages
+      - per-core command group symmetry across all stages
     """
     _, _, _, nets = _read_bmodel_header(Path(path))
     vit_nets = [n for n in nets if n.Name().decode() == net_name]
@@ -543,8 +531,8 @@ def verify_static_vit_bmodel(
             raise ValueError(f"{net_name} stage {j} is dynamic (expected static)")
         if p.CpuMemSize() != 0:
             raise ValueError(f"{net_name} stage {j} cpu_mem_size={p.CpuMemSize()} != 0")
-        if p.CoreNum() != 4:
-            raise ValueError(f"{net_name} stage {j} core_num={p.CoreNum()} != 4")
+        if p.CoreNum() != cv.num_core():
+            raise ValueError(f"{net_name} stage {j} core_num={p.CoreNum()} != {cv.num_core()}")
         if p.InputTensorLength() != 5 or p.OutputTensorLength() != 1:
             raise ValueError(
                 f"{net_name} stage {j} IO count={p.InputTensorLength()}/{p.OutputTensorLength()} != 5/1"
@@ -567,13 +555,13 @@ def verify_static_vit_bmodel(
                 f"{net_name} stage {j} (N={n_patches}) duplicated coeff_mem: {sig} != {coeff_ref}"
             )
         cg = _stage_cmd_groups(p)
-        if len(cg) != 4:
-            raise ValueError(f"{net_name} stage {j} core_commands={len(cg)} != 4")
+        if len(cg) != cv.num_core():
+            raise ValueError(f"{net_name} stage {j} core_commands={len(cg)} != {cv.num_core()}")
         if len({g[0] for g in cg}) != 1:
-            raise ValueError(f"{net_name} stage {j} (N={n_patches}) asymmetric 4-core cmd_group counts: {cg}")
+            raise ValueError(f"{net_name} stage {j} (N={n_patches}) asymmetric per-core cmd_group counts: {cg}")
         bdc_counts = [g[1] for g in cg]
         if max(bdc_counts) > 0 and (max(bdc_counts) - min(bdc_counts)) / max(bdc_counts) > 0.15:
-            raise ValueError(f"{net_name} stage {j} (N={n_patches}) unbalanced 4-core bdc_num: {bdc_counts}")
+            raise ValueError(f"{net_name} stage {j} (N={n_patches}) unbalanced per-core bdc_num: {bdc_counts}")
         buckets_found.append(n_patches)
         stage_reports.append(
             {
@@ -609,7 +597,7 @@ def build_static_qwen35_vit(
     net_name: str = "vit",
     keep_profiles: bool = False,
 ) -> Path | list[Path]:
-    """Build weight-shared static 4-core BF16 multi-bucket `vit.bmodel` for Qwen3.5/3.6/3.8."""
+    """Build weight-shared static BF16 multi-bucket `vit.bmodel` for Qwen3.5/3.6/3.8."""
     final_bm = Path(out_dir) / f"{net_name}.bmodel"
     if not only_mlir and final_bm.exists():
         return final_bm
@@ -661,7 +649,7 @@ def build_static_qwen35_vit(
                     "--chip",
                     target,
                     "--num_core",
-                    "4",
+                    str(cv.num_core()),
                     "--quantize",
                     "BF16",
                     "--quant_input",
@@ -732,42 +720,7 @@ def _dedup_or_restore_coeff_refs(path: Path, *, restore: bool) -> int:
 
 
 def _strip_net_from_bmodel_inplace(path: Path, drop_net_name: str = "vit") -> int:
-    """Drop one `Net` entry from a FlatBuffer `Model.net` vector in-place.
-
-    FlatBuffer vectors store `[uint32 len][uoffset_t rel_0]...[uoffset_t rel_{n-1}]`.
-    Shifting slot `i+1` left by 4 bytes to slot `i` preserves its table target by
-    writing `rel_{i+1} + 4`. Subsequent `model_tool --combine` re-serializes a clean
-    FlatBuffer and garbage-collects the dropped net's binary payload automatically.
-    """
-    _, data, root, nets = _read_bmodel_header(path)
-    drop_indices = [i for i, n in enumerate(nets) if n.Name().decode() == drop_net_name]
-    if len(drop_indices) != 1:
-        raise ValueError(
-            f"Expected exactly 1 {drop_net_name!r} net to strip in {path}, found {len(drop_indices)}"
-        )
-    k = drop_indices[0]
-    n_total = len(nets)
-
-    # Locate Model.net vector (field vtable offset 12 in bmodel.fbs -> fb.Model.Net)
-    vtable_off = root._tab.Offset(12)
-    if vtable_off == 0:
-        raise ValueError(f"Model.net vector missing in {path}")
-    vec_data_pos = root._tab.Vector(vtable_off)
-    vec_len_pos = vec_data_pos - 4
-    stored_len = struct.unpack_from("<I", data, vec_len_pos)[0]
-    if stored_len != n_total:
-        raise ValueError(f"Vector length mismatch: {stored_len} != {n_total}")
-
-    for i in range(k, n_total - 1):
-        old_rel = struct.unpack_from("<I", data, vec_data_pos + 4 * (i + 1))[0]
-        struct.pack_into("<I", data, vec_data_pos + 4 * i, old_rel + 4)
-    struct.pack_into("<I", data, vec_data_pos + 4 * (n_total - 1), 0)
-    struct.pack_into("<I", data, vec_len_pos, n_total - 1)
-
-    with path.open("r+b") as f:
-        f.seek(64)
-        f.write(data)
-    return n_total - 1
+    return bm.drop_nets(path, (drop_net_name,))
 
 
 def replace_nets_in_bmodel(
@@ -796,8 +749,7 @@ def replace_nets_in_bmodel(
         tdir = Path(td)
         base_copy = tdir / "base_stripped.bmodel"
         shutil.copyfile(base_bmodel, base_copy)
-        for name in drop_net_names:
-            _strip_net_from_bmodel_inplace(base_copy, drop_net_name=name)
+        bm.drop_nets(base_copy, drop_net_names)
         _dedup_or_restore_coeff_refs(base_copy, restore=False)
 
         copied_new: list[Path] = []
@@ -909,8 +861,8 @@ def verify_replaced_lm_head_bmodel(
         if net.AddrMode() != 2 or net.ParameterLength() != 1:
             raise ValueError(f"{name}: expected addr_mode=2 and 1 stage, got {net.AddrMode()}/{net.ParameterLength()}")
         p = net.Parameter(0)
-        if p.CoreNum() != 4 or p.IsDynamic() or p.CpuMemSize() != 0:
-            raise ValueError(f"{name}: expected 4-core static zero-cpu stage")
+        if p.CoreNum() != cv.num_core() or p.IsDynamic() or p.CpuMemSize() != 0:
+            raise ValueError(f"{name}: expected {cv.num_core()}-core static zero-cpu stage")
         cm = p.CoeffMem()
         if not cm:
             raise ValueError(f"{name}: missing coeff_mem")
@@ -921,8 +873,8 @@ def verify_replaced_lm_head_bmodel(
         elif sig != coeff_ref:
             raise ValueError(f"{name}: duplicated lm_head coeff_mem {sig} != {coeff_ref}")
         cg = _stage_cmd_groups(p)
-        if len(cg) != 4 or len({g[0] for g in cg}) != 1:
-            raise ValueError(f"{name}: asymmetric 4-core cmd_groups {cg}")
+        if len(cg) != cv.num_core() or len({g[0] for g in cg}) != 1:
+            raise ValueError(f"{name}: asymmetric per-core cmd_groups {cg}")
         lm_reports[name] = {
             "addr_mode": int(net.AddrMode()),
             "ctx_size": int(p.CtxSize()),
@@ -1017,3 +969,24 @@ def verify_replaced_bmodel(
         "new_size_bytes": Path(new_bmodel).stat().st_size,
         "vit": vit_report,
     }
+
+def main(argv=None):
+    """Build standalone ViT stages with the same logical target as the text model."""
+    import argparse
+
+    import tpu_mlir  # noqa: F401
+    parser = argparse.ArgumentParser(description="Export static CV84X6 Qwen vision buckets")
+    parser.add_argument("--model_path", type=Path, required=True)
+    parser.add_argument("--out_dir", type=Path, required=True)
+    parser.add_argument("--buckets", type=int, nargs="+")
+    parser.add_argument("--max_pixels", type=int, nargs=2, default=DEFAULT_MAX_PIXELS)
+    parser.add_argument("--only_mlir", action="store_true")
+    cv.add_core_argument(parser)
+    args = parser.parse_args(argv)
+    with cv.target(args.num_core):
+        return build_static_qwen35_vit(args.model_path, args.out_dir, max_pixels=args.max_pixels,
+                                       buckets=args.buckets, only_mlir=args.only_mlir)
+
+
+if __name__ == "__main__":
+    print(main())

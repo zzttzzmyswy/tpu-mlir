@@ -35,7 +35,7 @@ extern "C" int backend_api_qwen4_pair_global(void *, int, tensor_spec_t *in,
   int rc =
       qwen4_pair(in[0].addr, in[1].addr, in[2].addr, in[3].addr, in[4].addr,
                  in[5].addr, in[6].addr, in[7].addr, out[0].addr, out[1].addr,
-                 n, 16, 2, std::min(n / 2, 1024));
+                 n, 16, 2, std::min(n / 2, 1024), CV84X6_NUM_CORES);
   if (rc)
     std::abort();
   return rc;

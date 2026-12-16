@@ -1,19 +1,10 @@
 """Unit tests for MiniCPM-V-4.7-35B-A3B offline lossless upgrade exporter."""
-import sys
-import types
 import unittest
-from pathlib import Path
 
-_PY_ROOT = Path(__file__).resolve().parents[1]
-if str(_PY_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PY_ROOT))
-if "llm" not in sys.modules:
-    try:
-        import llm  # noqa: F401
-    except ModuleNotFoundError:
-        _pkg = types.ModuleType("llm")
-        _pkg.__path__ = [str(_PY_ROOT / "llm")]
-        sys.modules["llm"] = _pkg
+if __package__:
+    from .cv84x6_test_env import PY_ROOT
+else:
+    from cv84x6_test_env import PY_ROOT  # noqa: F401 - prepare package imports
 
 from llm import MiniCPMV4_7Fused4Core as mc47
 from llm import MiniCPMV4_7Upgrade as up

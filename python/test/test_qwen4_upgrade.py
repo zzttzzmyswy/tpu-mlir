@@ -1,22 +1,15 @@
 """Lossless Qwen4 upgrade contracts. No model, board or compiler process required."""
 
 import struct
-import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-_PY_ROOT = Path(__file__).resolve().parents[1]
-if str(_PY_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PY_ROOT))
-try:
-    import llm  # noqa: F401
-except ModuleNotFoundError:
-    _pkg = types.ModuleType("llm")
-    _pkg.__path__ = [str(_PY_ROOT / "llm")]
-    sys.modules["llm"] = _pkg
+if __package__:
+    from .cv84x6_test_env import PY_ROOT
+else:
+    from cv84x6_test_env import PY_ROOT  # noqa: F401 - prepare package imports
 
 from llm import Qwen4Upgrade as upgrade
 
@@ -67,9 +60,9 @@ class UpgradeTest(unittest.TestCase):
         for net in owners.values():
             net.ParameterLength.return_value = 1
         with (
-                mock.patch.object(upgrade.u, "_layout", return_value=()),
-                mock.patch.object(upgrade.u, "_commands", return_value=b"cmd") as commands,
-                mock.patch.object(upgrade.u, "_io", return_value=[]),
+                mock.patch.object(upgrade.bm, "layout", return_value=()),
+                mock.patch.object(upgrade.bm, "command_refs", return_value=b"cmd") as commands,
+                mock.patch.object(upgrade.bm, "tensor_layout", return_value=[]),
         ):
             self.assertEqual(upgrade.stage_aliases(owners, names[0]), names)
             self.assertEqual(upgrade.stage_aliases(owners, upgrade.TAIL), [upgrade.TAIL])
@@ -133,7 +126,7 @@ class UpgradeTest(unittest.TestCase):
         stage.IsDynamic.return_value = stage.CpuMemSize.return_value = 0
         stage.SubNetLength.return_value = 1
         stage.SubNet.return_value.IsDynamic.return_value = 0
-        with mock.patch.object(upgrade.u.q, "_cb_header", return_value=(0, 0, [net])) as header:
+        with mock.patch.object(upgrade.bm, "read_header", return_value=(0, 0, [net])) as header:
             self.assertEqual(upgrade.inventory(None), {"qwen4_vision_merger": net})
             for field in (stage.IsDynamic, stage.CpuMemSize, stage.SubNet.return_value.IsDynamic):
                 field.return_value = 1
@@ -141,10 +134,12 @@ class UpgradeTest(unittest.TestCase):
                     upgrade.inventory(None)
                 field.return_value = 0
             stage.CoreNum.return_value = 4
+            self.assertEqual(upgrade.inventory(None), {"qwen4_vision_merger": net})
+            stage.CoreNum.return_value = 2
             with self.assertRaisesRegex(ValueError, "vision"):
                 upgrade.inventory(None)
             header.return_value = (0, 0, [net, net])
-            with self.assertRaisesRegex(ValueError, "Repeated"):
+            with self.assertRaisesRegex(ValueError, "Duplicate network"):
                 upgrade.inventory(None)
 
     def test_gdn_fixed_chunk_and_both_bf16_results(self):
@@ -198,8 +193,8 @@ class UpgradeTest(unittest.TestCase):
         key = next(iter(upgrade.u.ROUTED))
         ordered = [(key, 0, 8), (key, 8, 8)]
         with (
-                mock.patch.object(upgrade.u, "_layout", side_effect=[ordered, ordered[::-1]]),
-                mock.patch.object(upgrade.u, "_key", return_value="same-bank"),
+                mock.patch.object(upgrade.bm, "layout", side_effect=[ordered, ordered[::-1]]),
+                mock.patch.object(upgrade.bm, "coefficient_key", return_value="same-bank"),
         ):
             with self.assertRaisesRegex(ValueError, "Expert order"):
                 upgrade._check_owner(first, second)

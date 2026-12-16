@@ -12,16 +12,10 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
-_PY_ROOT = Path(__file__).resolve().parents[1]
-if str(_PY_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PY_ROOT))
-if "llm" not in sys.modules:
-    try:
-        import llm  # noqa: F401
-    except ModuleNotFoundError:
-        _pkg = types.ModuleType("llm")
-        _pkg.__path__ = [str(_PY_ROOT / "llm")]
-        sys.modules["llm"] = _pkg
+if __package__:
+    from .cv84x6_test_env import PY_ROOT as _PY_ROOT
+else:
+    from cv84x6_test_env import PY_ROOT as _PY_ROOT
 
 from llm import MiniCPMV4_7Fused4Core as mc47
 
@@ -373,7 +367,8 @@ class MiniCPMV4_7Fused4CoreTest(unittest.TestCase):
                 (out_dir / f"{name}.bmodel").write_bytes(b"stub")
             (out_dir / "embed_bf16.bin").write_bytes(b"stub")
             with mock.patch("llm.MiniCPMV4_7Fused4Core.subprocess.run") as run_mock, \
-                 mock.patch("llm.MiniCPMV4_7Fused4Core.subprocess.check_output", return_value="host mem size: 0"):
+                 mock.patch("llm.MiniCPMV4_7Fused4Core.subprocess.check_output",
+                            return_value="net 0: [test] static\nstage 0, core num: 4\nhost mem size: 0"):
                 final = mc47.combine_all(out_dir, ckpt, capacity=131072,
                                          model_name="minicpm-v-4.7-test.bmodel")
                 self.assertEqual(final, out_dir / "minicpm-v-4.7-test.bmodel")

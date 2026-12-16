@@ -1,10 +1,9 @@
-#include "qwen36_kernel.h"
+#include "cv84x6_kernel.h"
 
 // BM1684X2 code generation only. The packaged PPL DQ2 op for this chip
 // cannot emit group dequantization. Use the same group-of-128 instruction
 // and full-K MM2 as tpu.A16MatMul. Interleave (zero, scale) pairs in local
 // memory.
-extern "C" bool local_gen_support_moe_pf(void *, int) { return false; }
 
 namespace {
 // Addresses are bytes per lane. At most 256 rows per core (16 lanes).
@@ -28,7 +27,7 @@ void expert_run(int core, int group, int M, const tensor_spec_t *in,
       core < 0 || core > 3 || M <= 0 || M % (4 / std::min(count, 4)) ||
       M > 1024 / std::min(count, 4))
     std::abort();
-  using namespace qwen36;
+  using namespace cv84x6;
   check(in[0], kBf16, {count, M, 2048});
   check(out[0], kBf16, {count, M, 2048});
   // Each expert owns a contiguous set of cores. Partition rows only.
@@ -140,13 +139,22 @@ void expert_run(int core, int group, int M, const tensor_spec_t *in,
 }
 } // namespace
 
-extern "C" int backend_api_moe_pf_global(void *, int, tensor_spec_t *in,
-                                         tensor_spec_t *out, void *node) {
+static int experts(tensor_spec_t *in, tensor_spec_t *out, void *node, const char *marker) {
   tpu_set_id_node(node);
-  int core = tpu_workitem_index();
-  for (int j = 0; j < (in[0].shape[0] + 3) / 4; j++)
-    expert_run(core, j, in[0].shape[1], in, out);
+  const int worker = tpu_workitem_index();
+  cv84x6::for_tiles(worker, [&](int core) {
+    for (int j = 0; j < (in[0].shape[0] + 3) / 4; j++)
+      expert_run(core, j, in[0].shape[1], in, out);
+  });
   tpu_get_id_node(node);
-  qwen36::record("moe_pf.used", core);
+  cv84x6::record(marker, worker);
   return 0;
+}
+
+CV84X6_GLOBAL(moe_pf) {
+  return experts(in, out, node, "moe_pf.used");
+}
+
+CV84X6_GLOBAL(mc47_moe_pf) {
+  return experts(in, out, node, "mc47_moe_pf.used");
 }

@@ -14,19 +14,23 @@ directories may be mounted read-only. The output must not already exist.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 import re
 import shutil
-import struct
-import subprocess
 import tempfile
 from pathlib import Path
 
 from llm import Qwen3_6MoeFused4Core as q
-from llm.Qwen3_5StaticVit import _strip_net_from_bmodel_inplace
+from llm import cv84x6 as cv
+from llm import cv84x6_bmodel as bm
+from llm import cv84x6_kernels as build_kernels
+from llm import cv84x6_ops as ops
+from llm import cv84x6_upgrade as up
 
+_io = bm.tensor_layout
+_private_copy = bm.private_copy
+_custom_parallel = build_kernels.custom_parallel
+compile_profile = build_kernels.compile_profile
 HEAD = "qwen36_shift_head"
 MIDDLE = "qwen36_shift_stage_0"
 TAIL = "qwen36_shift_tail"
@@ -35,140 +39,19 @@ ROUTED = {f"tpu.Mlp.{i}".encode() for i in (1, 2, 5, 6, 9, 10)}
 TEMPLATES = {"gdn": (HEAD, 0, 37), "pre": (HEAD, 111, 5), "post": (MIDDLE, 0, 25)}
 BATCHES = tuple(range(2, 9))
 PACKED = BATCHES
-EXPERT_WIDTHS = (1, 2, 4, 8, 12)
-GDN_TILES = (64, 256, 512, 1024, 2048)
-
-
-def compile_profile(folder):
-    """TCYC includes barrier waits. Track the actual final command on every core."""
-    result = []
-    for core in range(4):
-        path = folder / f"compiler_profile_{core}.txt"
-        with path.open("rb") as f:
-            f.seek(max(0, path.stat().st_size - 65536))
-            data = f.read()
-        cycles = re.findall(rb"TCYC : (\d+).*bdc_cycle:(\d+), gdma_cycle:(\d+)", data)
-        traffic = re.findall(rb"S2L:(\d+).*L2S:(\d+).*S2S:(\d+).*L2L:(\d+)", data)
-        ends = [int(x) + 1 for x in re.findall(rb"\|e:(-?\d+)\|t:", data)]
-        if not cycles or not traffic or max(ends, default=0) <= 1:
-            raise ValueError(f"Incomplete or inactive core: {path}")
-        result.append(dict(zip(("total", "bdc", "gdma", "s2l", "l2s", "s2s", "l2l", "end"),
-                               map(int, (*cycles[-1], *traffic[-1], max(ends))))))
-    return result
-
-
-def _locations(coeff):
-    return [(coeff.Location(i).Name(), coeff.Location(i).Offset(), coeff.Location(i).Size())
-            for i in range(coeff.LocationLength())]
-
-
-def _static(net):
-    name = net.Name().decode()
-    if net.AddrMode() != 2 or not net.ParameterLength():
-        raise ValueError(f"Expected IO_TAG: {name}")
-    for i in range(net.ParameterLength()):
-        p = net.Parameter(i)
-        if p.CpuMemSize() or p.IsDynamic() or p.CoreNum() != 4 or p.SubNetLength() != 1:
-            raise ValueError(f"Expected a static four-core stage: {name}[{i}]")
-        sub = p.SubNet(0)
-        if sub.CoreCommandsLength() != 4:
-            raise ValueError(f"Missing commands: {name}[{i}]")
-        groups = [sub.CoreCommands(c).GdmaTiuCommandsLength() for c in range(4)]
-        if not min(groups) or len(set(groups)) != 1:
-            raise ValueError(f"Asymmetric command groups: {name}[{i}] {groups}")
-        io = [p.InputTensor(j) for j in range(p.InputTensorLength())]
-        io += [p.OutputTensor(j) for j in range(p.OutputTensorLength())]
-        tags = [(t.DeviceAddr() >> 40) & 31 for t in io]
-        if len(set(tags)) != len(tags) or not all(4 <= v <= 29 for v in tags):
-            raise ValueError(f"Bad IO tags: {name}[{i}] {tags}")
-
-
-def _commands(net):
-    """Locations in one merged BModel. Matching references prove byte identity."""
-    p = net.Parameter(0)
-    sub = p.SubNet(0)
-    result = []
-    for i in range(4):
-        core = sub.CoreCommands(i)
-        for j in range(core.GdmaTiuCommandsLength()):
-            cmd = core.GdmaTiuCommands(j)
-            for blob in (cmd.BinaryBdc(), cmd.BinaryGdma()):
-                result.append((i, j, blob.Start(), blob.Size()))
-    return result
-
-
-def _rename(data, net, name):
-    original, encoded = net.Name(), name.encode()
-    if len(original) < len(encoded) or not encoded:
-        raise ValueError(f"Graph name does not fit: {name}")
-    off = net._tab.Pos + net._tab.Offset(4)
-    off += struct.unpack_from("<I", data, off)[0] + 4
-    if data[off:off+len(original)] != original:
-        raise ValueError("Malformed graph name")
-    # PF layer numbers are unpadded (L9, L10). Keep the table offsets fixed.
-    struct.pack_into("<I", data, off-4, len(encoded))
-    data[off:off+len(original)] = encoded.ljust(len(original), b"\0")
+EXPERT_WIDTHS = ops.EXPERT_WIDTHS
+KERNELS = build_kernels.KernelFamily("qwen36", "fattention_v2_bf16_lse")
+GDN_TILES = ops.GDN_LENGTHS
+GDN = ops.ChunkGdn("qwen36_pf_gdn", "gdn_recur", 32)
 
 
 def detach(path, dest, owner, name):
-    """Write a sparse copy of a checked single-stage graph for model_tool.
-
-    The command stream uses the same offsets within each owner's block.
-    Only remove the redundant payload. Keep the original file positions
-    of command, profile and kernel sections until model_tool repacks them.
-    """
-    header, data, (net,) = q._cb_header(path)
-    _static(net)
-    if net.ParameterLength() != 1:
-        raise ValueError("Expected one compiled stage")
-    coeff = net.Parameter(0).CoeffMem()
-    origin = owner.Parameter(0).CoeffMem()
-    block = coeff.BinaryCoeff()
-    if block.Size() != origin.BinaryCoeff().Size() or coeff.Address() != origin.Address():
-        raise ValueError(f"Incompatible coefficient region: {name}")
-    if name.startswith("qwen36_shift_"):
-        # The engine looks up these arrays in order for zero-copy prefill.
-        for key in ROUTED:
-            if ([a for a in _locations(coeff) if a[0] == key] !=
-                    [a for a in _locations(origin) if a[0] == key]):
-                raise ValueError(f"Expert order changed: {name} {key}")
-    first = 64 + len(data)
-    start, size = first + block.Start(), block.Size()
-    if not size or start + size > path.stat().st_size:
-        raise ValueError(f"Out-of-bounds coefficient block: {path}")
-    _rename(data, net, name)
-    coeff.CheckCodeAsNumpy()[:] = origin.CheckCodeAsNumpy()
-    struct.pack_into("<QQ", data, block._tab.Pos, 0, 0)
-    with path.open("rb") as src, dest.open("xb") as dst:
-        dst.write(header)
-        dst.write(data)
-        src.seek(first)
-        dst.write(src.read(start - first))
-        src.seek(start + size)
-        dst.seek(src.tell())
-        shutil.copyfileobj(src, dst, 8 << 20)
-        dst.truncate(src.tell())
-    return dest
-
-
-def _combine(paths, output):
-    if output.exists():
-        raise FileExistsError(output)
-    subprocess.run(["model_tool", "--combine", *paths, "-o", output], check=True)
-    return output
-
-
-def _layout(net):
-    return _locations(net.Parameter(0).CoeffMem())
+    keys = ROUTED if name.startswith("qwen36_shift_") else ()
+    return bm.detach(path, dest, owner, name, expert_keys=keys)
 
 
 def _middle_copies(owners):
-    reference = owners[MIDDLE]
-    for i in range(9):
-        net = owners[MIDDLE[:-1] + str(i)]
-        if _layout(net) != _layout(reference) or _commands(net) != _commands(reference):
-            raise ValueError("Unexpected shift stage layout or command references")
-        yield net
+    return bm.matching_stages(owners, MIDDLE, 9)
 
 
 def cb_graphs(model, owners, work, out, batch, *, env=None, extend=True):
@@ -211,7 +94,7 @@ def cb_graphs(model, owners, work, out, batch, *, env=None, extend=True):
                 paths.append(detach(generated, sub / (alias + ".sparse"), copy, alias))
             generated.unlink()
     expected = 50 if extend else 40
-    if len(q._cb_header(_combine(paths, out))[2]) != expected:
+    if len(q._cb_header(bm.combine(paths, out))[2]) != expected:
         raise ValueError(f"Missing CB networks in {out}")
     for path in paths:
         path.unlink()
@@ -219,148 +102,19 @@ def cb_graphs(model, owners, work, out, batch, *, env=None, extend=True):
 
 
 def static_router(m, p, probs, ne, k, length):
-    """Only used by graphs compiled with this exporter's private PPL host."""
-    if (ne, k) != (256, 8):
-        raise ValueError("Static router requires eight of 256 softmax probabilities")
     _, loc, _, top, _, _ = q._mlir_env()
-    typ = m.get_tensor_type([1, length, k])
-    op = top.TopKOp(typ, typ, probs, axis=2, K=k, use_hau=False, loc=loc(p+"rank"), ip=m.insert_point)
-    # Preserve the existing BF16 interfaces and the exact normalisation path.
-    values = top.MulConstOp(typ, op.values, const_val=1., loc=loc(p+"tk_vals"), ip=m.insert_point)
-    indices = top.MulConstOp(typ, op.indices, const_val=1., loc=loc(p+"tk_idxs"), ip=m.insert_point)
-    return values.output, indices.output
-
-
-def _build_kernel(work, src, symbol, *, adapter=None, wrapper=None):
-    """Compile a kernel for the wheel's own PPL ABI, in a private directory."""
-    root = Path(os.environ["TPUC_ROOT"])
-    project = Path(os.environ.get("PPL_PROJECT_ROOT", root/"cross_toolchains/ppl_compile"))
-    runtime = project / "deps"
-    repo = Path(__file__).resolve().parents[2]
-    backend = repo / "lib/PplBackend"
-    folder = work / src.stem
-    folder.mkdir(parents=True)
-    env = dict(os.environ, PPL_RUNTIME_PATH=str(runtime), PPL_PROJECT_ROOT=str(project))
-    subprocess.run([project / "bin/ppl-compile", src, "--I", project / "inc", "--desc", "--O2",
-                    "--o", "."], cwd=folder, check=True, env=env)
-    mapping = runtime / "chip/chip_map_dev.json"
-    if not mapping.is_file():
-        mapping = runtime / "chip/chip_map.json"
-    chips = json.loads(mapping.read_text())
-    if "bm1684x2" not in chips:
-        raise ValueError(f"CV84X6 missing in {mapping}")
-    pairs = ",\n".join("{" + json.dumps(k) + "," + json.dumps(v) + "}" for k, v in chips.items())
-    (folder / "include/chip_map.h").write_text(
-        "#pragma once\n#include <unordered_map>\n#include <string>\n"
-        "static std::unordered_map<std::string,std::string> CHIP_MAP = {\n" + pairs + "};\n")
-    sources = sorted((folder / "host").glob("*.cpp"))
-    # Confirm the selected entry point is really used. A missing preload
-    # could silently select the stock TopK with different tie breaking.
-    source, = sources
-    text = source.read_text()
-    calls = [m.end() for m in re.finditer(r'^  ret = ppl_jit_call\(.*"' + symbol + '".*$',
-                                          text, flags=re.MULTILINE)]
-    if len(calls) != 1:
-        raise ValueError(f"Unsupported PPL host generator for {symbol}")
-    end, = calls
-    source.write_text(text[:end] + """
-  if (!ret) {
-    FILE *f = fopen("%s.used", "ab");
-    if (!f) abort();
-    fputc('1', f);
-    fclose(f);
-  }""" % src.stem + text[end:])
-    includes = [folder / "include", runtime / "common/dev/kernel", runtime / "common/host/include",
-                root / "include", backend / "include"]
-    if wrapper is not None:
-        sources.append(wrapper)
-    lib = folder / "kernel.so"
-    subprocess.run(["g++", "-DSOPHON", "-std=c++17", "-O2", "-fPIC", "-shared",
-                    *["-I"+str(p) for p in includes], *sources, "-o", lib], check=True, env=env)
-    if adapter:
-        plugin = work / "libbackend_custom.so"
-        subprocess.run(["g++", "-DSOPHON", "-std=c++17", "-O2", "-fPIC", "-shared",
-                        "-I"+str(repo / "include"), *["-I"+str(p) for p in includes],
-                        adapter, "-o", plugin], check=True, env=env)
-        (work / "libplugin_custom.so").symlink_to(plugin.name)
-    return lib
-
-
-def _jit_environment(directory):
-    """Keep PPL's on-disk JIT cache local to this export and kernel family."""
-    # With a saturated shared ~/.ppl/cache, the 1.30.2 wheel can report
-    # success yet generate a barrier-only graph. Still check all four
-    # compiler profiles independently after codegen.
-    home = directory.resolve() / "home"
-    home.mkdir(parents=True, exist_ok=True)
-    return dict(os.environ, HOME=str(home))
+    return ops.static_router(m, p, probs, ne, k, length, loc=loc, top=top)
 
 
 def compile_ppl(work, *, router=False, decode=False, attention=None):
-    """Return a subprocess environment without installing a compiler library."""
-    root = Path(os.environ["TPUC_ROOT"])
-    folder = Path(__file__).with_name("ppl")
-    libs = []
-    if router:
-        libs.append(_build_kernel(work, folder / "qwen36_router.pl", "allsort_topk_fp32"))
-    if decode:
-        libs.append(_build_kernel(work, folder / "qwen36_decode.pl", "fattention_v2_bf16_lse"))
-    if attention:
-        if attention not in ("qwen36_prefill", "qwen36_causal") or libs:
-            raise ValueError("Build one prefill attention library per invocation")
-        libs.append(_build_kernel(work, folder / f"{attention}.pl", attention,
-                                  wrapper=folder / f"{attention}.cpp"))
-    if not libs:
-        raise ValueError("No PPL kernels requested")
-    env = _jit_environment(libs[0].parent)
-    env["LD_PRELOAD"] = ":".join(str(p) for p in [*libs, root / "lib/libppl_host.so"])
-    return env
+    return KERNELS.attention(work, router=router, decode=decode, attention=attention)
 
 
-def _check_calls(folder, kernel, calls):
-    marker = folder / (kernel + ".used")
-    if calls and (not marker.is_file() or marker.stat().st_size < calls):
-        raise ValueError(f"Expected at least {calls} {kernel} calls in {folder}")
-
-
-def _check_expert_layout(layout, size, name, layers):
-    """Check all bank locations, including the last expert's view, before codegen.
-
-    Layout relative to the start of each layer's down scales, in MiB. The three
-    weights all have a 512 KiB expert stride. The three scale strides are 16 KiB.
-    Each expert therefore needs just two inputs, spanning the three projections
-    without merging or transforming their contents (26 IO tags at width 12).
-    """
-    offsets = ((10, 0, 4), (2, 4, 4), (5, 8, 128), (9, 137, 128),
-               (1, 266, 128), (6, 395, 4))
-    starts = None
-    for index, offset, length in offsets:
-        key = f"tpu.Mlp.{index}".encode()
-        spans = [(pos, n) for label, pos, n in layout if label == key]
-        if len(spans) != layers or any(
-                n != length << 20 or pos < 0 or pos + n > size for pos, n in spans):
-            raise ValueError(f"Invalid expert bank in {name}/{key}")
-        bases = [pos - (offset << 20) for pos, _ in spans]
-        if starts is None:
-            starts = bases
-        elif bases != starts:
-            raise ValueError(f"Inconsistent expert view offsets in {name}/{key}")
+_check_expert_layout = ops.check_expert_layout
 
 
 def _check_zero_points(model):
-    """The routed kernel is only valid for the all-eight AutoRound zero points.
-
-    Validate all 120 arrays, including layers whose commands are shared. Never
-    infer this from the first layer or from the checkpoint quantization label.
-    """
-    expected = bytes([0x88]) * (1 << 20)
-    for name, layers in [(HEAD, 3), *((MIDDLE[:-1] + str(i), 4) for i in range(9)), (TAIL, 1)]:
-        raw, layout = q._cb_owner(model, name)
-        for key in (b"tpu.Mlp.3", b"tpu.Mlp.7", b"tpu.Mlp.11"):
-            spans = [(off, n) for label, off, n in layout if label == key]
-            if len(spans) != layers or any(
-                    n != len(expected) or raw[off:off+n].tobytes() != expected for off, n in spans):
-                raise ValueError(f"Unsupported routed zero points: {name}/{key}")
+    ops.check_zero_points(model, q._cb_owner, HEAD, MIDDLE, TAIL)
 
 
 def _routed_parallel(text):
@@ -369,7 +123,8 @@ def _routed_parallel(text):
     if not calls:
         raise ValueError("Missing routed decode operator")
     expected = {
-        "is_expert = true", "multicore = true", "num_expert = 256 : i64",
+        "is_expert = true", "num_expert = 256 : i64",
+        *(["multicore = true"] if cv.num_core() > 1 else []),
         "num_expert_per_tok = 8 : i64", "q_group_size = 128 : i64", "quantized = true",
         "w_transpose_down = false", "w_transpose_gate = true", "w_transpose_up = true",
         "weight_bits = 4 : i64",
@@ -410,20 +165,14 @@ def codegen(template, model, start, name, folder, owner, env):
         template = (_routed_parallel(template[0]), *template[1:])
     path = q._cb_codegen(template, model, start, name, folder, network=owner,
                          codegen_env=env)
-    _check_calls(folder, "route_decode", 4 * mlps)
-    _check_calls(folder, "conv_decode", template[0].count('name = "conv_decode"'))
+    build_kernels.check_calls(folder, "route_decode", cv.num_core() * mlps)
+    build_kernels.check_calls(folder, "conv_decode", template[0].count('name = "conv_decode"'))
     for op in ("conv_pf", "dense_pf", "shared_pf"):
-        _check_calls(folder, op, template[0].count(f'name = "{op}"'))
-    _check_calls(folder, "qwen36_router", calls)
+        build_kernels.check_calls(folder, op, template[0].count(f'name = "{op}"'))
+    build_kernels.check_calls(folder, "qwen36_router", calls)
     if "qwen36_decode/" in env["LD_PRELOAD"]:
-        _check_calls(folder, "qwen36_decode", template[0].count('"tpu.FAttentionLse"'))
+        build_kernels.check_calls(folder, "qwen36_decode", template[0].count('"tpu.FAttentionLse"'))
     return path
-
-
-def _io(stage):
-    inputs = [stage.InputTensor(i) for i in range(stage.InputTensorLength())]
-    outputs = [stage.OutputTensor(i) for i in range(stage.OutputTensorLength())]
-    return [(t.DataType(), t.Shape(0).DimAsNumpy().tolist()) for t in inputs + outputs]
 
 
 def shift_graphs(checkpoint, model, owners, work, out, env):
@@ -448,7 +197,7 @@ def shift_graphs(checkpoint, model, owners, work, out, env):
             final = q._run_tpuc_w4bf16(sub, name, folder / "q.txt", "bm1684x2", lower_env=env)
             if name != TAIL:
                 final.write_text(_parallel_convs(final.read_text(), 3))
-            count = len(_layout(owners[name]))
+            count = len(bm.layout(owners[name]))
             template = q._cb_template(final, model, 0, count, network=name)
             path = codegen(template, model, 0, name, sub/"out", name, env)
             net, = q._cb_header(path)[2]
@@ -461,7 +210,7 @@ def shift_graphs(checkpoint, model, owners, work, out, env):
             for npz in sub.glob("*.npz"):
                 npz.unlink()
         for key, stages in sparse.items():
-            paths.append(_combine(stages, out/(key+".bmodel")))
+            paths.append(bm.combine(stages, out/(key+".bmodel")))
         shutil.rmtree(folder)
     return paths, profiles
 
@@ -532,7 +281,7 @@ def packed_fa(sub, batch, win, *, env=None):
                                bmodel_only=False, codegen_env=env)
     _check_cur_lse(final.read_text(), batch)
     net, = q._cb_header(target)[2]
-    _static(net)
+    bm.check_static(net)
     if _io(net.Parameter(0)) != [(8, shape) for shape in inputs+[output]]:
         raise ValueError(f"Unexpected BF16 IO in {name}, W={win}")
     return target
@@ -619,12 +368,12 @@ def segment_graphs(checkpoint, model, owners, work, out, batch, env):
                 hidden, _ = q.emit_attn_mid_L(m, 3, hidden, attn, gate, meta, cfg, batch, decode=True)
             histories = [[] for _ in range(batch)]
             for j, layer in enumerate(layers):
-                cv = [q._sl(m, top, loc, [1, 4, 8192], args[2*i], [j, 0, 0], [j+1, 4, 8192],
+                conv_rows = [q._sl(m, top, loc, [1, 4, 8192], args[2*i], [j, 0, 0], [j+1, 4, 8192],
                             f"c{i}_{j}") for i in range(batch)]
                 states = [
                     q._sl(m, top, loc, rec, args[2*i+1], [j, 0, 0, 0],
                           [j+1, 32, 128, 128], f"r{i}_{j}") for i in range(batch)]
-                tensors = q._batch_gdn(m, hidden, cv, states, meta, cfg, layer=layer)
+                tensors = q._batch_gdn(m, hidden, conv_rows, states, meta, cfg, layer=layer)
                 hidden = tensors[0]
                 for i, values in enumerate(histories):
                     values.append(tensors[i+1])
@@ -674,7 +423,7 @@ def segment_graphs(checkpoint, model, owners, work, out, batch, env):
         for j, original in enumerate(copies):
             key = f"qwen36_cb_segment_{stage+j}_b{batch}"
             files.append(detach(graph, sub / (key + ".sparse"), original, key))
-        paths.append(_combine(files, out / (name + ".bmodel")))
+        paths.append(bm.combine(files, out / (name + ".bmodel")))
         shutil.rmtree(sub)
     return paths, profiles
 
@@ -692,7 +441,7 @@ def decode_conv(m, prefix, tag, history, row):
 
 
 def _parallel_convs(text, expected):
-    calls = [l for l in text.splitlines() if 'name = "conv_decode"' in l]
+    calls = [line for line in text.splitlines() if 'name = "conv_decode"' in line]
     if len(calls) != expected:
         raise ValueError(f"Expected {expected} decode convolutions, got {len(calls)}")
     for i, line in enumerate(calls):
@@ -722,7 +471,7 @@ def _shared_chain(middle, source, result, length):
     for line in middle.splitlines():
         if not line.strip() or line.strip().startswith("})"):
             continue
-        op = re.match(r'\s*(?:(%\d+)(?::4)? = )?"tpu\.(\w+)"\((.*?)\)', line)
+        op = re.match(r'\s*(?:(%\d+)(?::[24])? = )?"tpu\.(\w+)"\((.*?)\)', line)
         if not op:
             return False
         dest, name, args = op.groups()
@@ -735,9 +484,9 @@ def _shared_chain(middle, source, result, length):
         elif name in ("Load", "Store"):
             values[dest] = data[0]
         elif name == "CoreSplit" and "axis = 1 :" in line:
-            for i in range(4):
+            for i in range(cv.num_core()):
                 values[f"{dest}#{i}"] = data[0]
-        elif name == "CoreJoin" and "axis = 1 :" in line and data == [data[0]] * 4:
+        elif name == "CoreJoin" and "axis = 1 :" in line and data == [data[0]] * cv.num_core():
             values[dest] = data[0]
         elif name == "Slice" and data[0] == "gu" and "steps = [1, 1, 1]" in line:
             if "offset = [0, 0, 0]" in line and f"ends = [1, {length}, 512]" in line:
@@ -772,7 +521,7 @@ def _prefill_dense(text, layer, kind, length):
     def projection(line, k, n):
         match = re.fullmatch(
             r'      (%\d+) = "tpu.A16MatMul"\((.+?)\) '
-            r'\{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, '
+            rf'\{{dq_type = "NONE", {cv.multicore_attr()}q_group_size = 128 : i64, '
             r'sign = true, w_transpose = true, weight_bits = 4 : i64\} : '
             r'\((.+?), none, none\) -> (tensor<[^>]+>) (loc\(.+\))', line)
         if not match:
@@ -890,7 +639,7 @@ def layer_graphs(checkpoint, model, owners, work, out, env, *, kind="mid"):
                         files.append(detach(path, sub / (alias + ".sparse"), copy, alias))
                     path.unlink()
                 for alias, files in groups.items():
-                    paths.append(_combine(files, out / (alias + ".bmodel")))
+                    paths.append(bm.combine(files, out / (alias + ".bmodel")))
         shutil.rmtree(root)
     if len(paths) != 40:
         raise ValueError("Incomplete prefill layers")
@@ -901,149 +650,23 @@ def conv_graphs(checkpoint, model, owners, work, out, env):
     return layer_graphs(checkpoint, model, owners, work, out, env, kind="pre")
 
 
-def _key(stage):
-    coeff = stage.CoeffMem()
-    if not coeff:
-        return None
-    key = coeff.CheckCodeAsNumpy().tobytes()
-    if not key:
-        raise ValueError("Empty coefficient identifier")
-    return key.hex()
-
-
 def _inventory(model, *, replacing_pf_fa=False):
-    _, _, nets = q._cb_header(model)
-    names = {net.Name().decode(): net for net in nets}
-    if len(names) != len(nets):
-        raise ValueError(f"Duplicate network in {model}")
+    names = bm.inventory(model)
     for name, net in names.items():
         # The old volume contains eight asymmetric PF mask stages. The
         # engine skips them. Drop them here, then audit every output stage.
         if replacing_pf_fa and name == "qwen36_pf_fa":
             continue
-        _static(net)
+        bm.check_static(net)
     return names
-
-
-def _prepare_base(path, replacements):
-    """Remove replaced graphs from a *private* copy before model_tool repacks it.
-
-    Keep at least one live reference to every coefficient bank. For example,
-    replacing both shift_tail and every layer-39 PF/CB consumer can otherwise
-    orphan the final bank. Temporarily retain a small graph with a distinct
-    name in that case. It is removed after all aliases have been rebound.
-    """
-    from debugger import bmodel_fbs as fb
-    _, data, nets = q._cb_header(path)
-    root = fb.Model.GetRootAsModel(data, 0)
-    vector = root._tab.Vector(root._tab.Offset(12))
-    if struct.unpack_from("<I", data, vector-4)[0] != len(nets):
-        raise ValueError("Invalid Net vector")
-    banks, kept = {}, []
-    for net in nets:
-        key = _key(net.Parameter(0))
-        if key:
-            banks.setdefault(key, []).append(net)
-        if net.Name().decode() not in replacements:
-            kept.append(net)
-    temporary = []
-    for bank in banks.values():
-        if any(n in kept for n in bank):
-            continue
-        net = min(bank, key=lambda n: n.ParameterLength())
-        name = f"temp_{len(temporary)}"
-        _rename(data, net, name)
-        temporary.append(name)
-        kept.append(net)
-    # Keep coefficient order stable across builds even if the first user of
-    # a shared bank changed. Every reference remains a forward FlatBuffer offset.
-    order = {key: i for i, key in enumerate(banks)}
-    kept.sort(key=lambda n: order.get(_key(n.Parameter(0)), len(order)))
-    struct.pack_into("<I", data, vector-4, len(kept))
-    for i, net in enumerate(kept):
-        slot = vector + 4*i
-        struct.pack_into("<I", data, slot, net._tab.Pos - slot)
-    data[vector+len(kept)*4:vector+len(nets)*4] = bytes(4*(len(nets)-len(kept)))
-    with path.open("r+b") as f:
-        f.seek(64)
-        f.write(data)
-    q._cb_references(path, restore=False)
-    return temporary
-
-
-def coefficient_hashes(path):
-    """Read every original bank once. Check every physical alias and its bounds."""
-    _, buf, nets = q._cb_header(path)
-    blocks = {}
-    for net in nets:
-        for i in range(net.ParameterLength()):
-            stage = net.Parameter(i)
-            key = _key(stage)
-            if key is None:
-                continue
-            block = stage.CoeffMem().BinaryCoeff()
-            start, size = block.Start()+64+len(buf), block.Size()
-            if (not size or start+size > path.stat().st_size or
-                    blocks.setdefault(key, (start, size)) != (start, size)):
-                raise ValueError(f"Invalid coefficient reference in {net.Name()}[{i}]")
-    result = {}
-    with path.open("rb") as f:
-        for key, (offset, size) in sorted(blocks.items(), key=lambda item: item[1]):
-            f.seek(offset)
-            h = hashlib.sha256()
-            remaining = size
-            while remaining:
-                chunk = f.read(min(8 << 20, remaining))
-                if not chunk:
-                    raise EOFError(f"Truncated coefficient bank in {path}")
-                h.update(chunk)
-                remaining -= len(chunk)
-            result[key] = {"bytes": size, "sha256": h.hexdigest()}
-    return result
-
-
-def _private_copy(model, dest):
-    """model_tool needs a writable copy even for a read-only source volume."""
-    subprocess.run(["cp", "--reflink=auto", "--", model, dest], check=True)
-    dest.chmod(0o600)
 
 
 def assemble(model, parts, out):
     """Combine sparse graphs with the immutable original volume and audit all owners."""
-    additions = {}
-    for path in parts:
-        for key, net in _inventory(path).items():
-            if key in additions:
-                raise ValueError(f"Repeated replacement for {key}")
-            additions[key] = net
-    if not additions:
-        raise ValueError("No replacement networks")
+    additions = up.replacements(parts, _inventory)
     old = _inventory(model, replacing_pf_fa="qwen36_pf_fa" in additions)
-    with tempfile.TemporaryDirectory(dir=out.parent) as temp:
-        base = Path(temp) / "base.bmodel"
-        _private_copy(model, base)
-        temporary = _prepare_base(base, additions)
-        _combine([base, *parts], out)
-        q._cb_references(out, restore=True)
-        for name in temporary:
-            _strip_net_from_bmodel_inplace(out, name)
-    merged = _inventory(out)
-    if merged.keys() != old.keys() | additions.keys():
-        raise ValueError("Merged network inventory mismatch")
-    for key, net in merged.items():
-        source = additions.get(key, old.get(key))
-        if net.ParameterLength() != source.ParameterLength():
-            raise ValueError(f"Stage count changed in {key}")
-        for i in range(net.ParameterLength()):
-            after, before = net.Parameter(i), source.Parameter(i)
-            if _key(after) != _key(before) or _io(after) != _io(before):
-                raise ValueError(f"Bad stage mapping for {key}[{i}]")
-            if key in old and _key(after) != _key(old[key].Parameter(0)):
-                raise ValueError(f"Changed coefficient bank for {key}")
-    hashes = coefficient_hashes(out)
-    if hashes != coefficient_hashes(model):
-        raise ValueError("The original coefficient bytes were not preserved")
-    info = subprocess.check_output(["model_tool", "--info", out], text=True)
+    merged = up.rebuild(model, parts, out, old, additions, _inventory)
+    hashes, info = up.audit(model, out)
     q.verify_zero_host_mem(info)
     return merged, hashes, info
 
@@ -1078,250 +701,39 @@ def _check_base(manifest, cfg):
         raise ValueError("Expected ten blocks of three linear and one full attention layer")
 
 
-def _expert_lengths(count):
-    if count not in EXPERT_WIDTHS:
-        raise ValueError(f"Unsupported group of {count} experts")
-    # Four or more experts occupy whole cores and need no row alignment.
-    small = [1, 2, 4, 8, 12] if count >= 4 else []
-    return small + list(range(16, 1024 // min(count, 4) + 1, 16))
-
-
-def _custom_mlir(name, kernel, inputs, results, *, w4=False):
-    """A weight-free IO_TAG graph. Each kernel partitions rows or heads internally."""
-    names, types = zip(*inputs)
-    labels, targets = zip(*results)
-    args = ", ".join(f"%arg{i}: {t}" for i, t in enumerate(types))
-    ops = ", ".join("%" + k for k in names)
-    tensors = ", ".join(types)
-    outputs = ", ".join(targets)
-    multiple = len(results) > 1
-    shape = f"({outputs})" if multiple else outputs
-    arity = f":{len(results)}" if multiple else ""
-    values = ", ".join(f"%ret#{i}" for i in range(len(results))) if multiple else "%ret"
-    loc = f"loc(fused{json.dumps(labels)})" if multiple else f'loc("{labels[0]}")'
-    mode = "W4BF16" if w4 else "BF16"
-    start = (
-        f'module @{name} attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
-        'module.asymmetric = false, module.chip = "bm1684x2", module.cores = 4 : i64, '
-        "module.devices = 1 : i64, module.high_precision = false, "
-        f'module.inputs = {json.dumps(names)}, module.mode = "{mode}", '
-        f'module.outputs = {json.dumps(labels)}, module.platform = "LLM", '
-        f'module.q_group_size = {128 if w4 else 0} : i64, module.q_symmetric = {str(w4).lower()}, '
-        'module.state = "TPU_REORDERED", module.weight_file = ""} {'
-    )
-    lines = [start, f"  func.func @main({args}) -> {shape} {{", '    %none = "top.None"() : () -> none']
-    for i, (n, t) in enumerate(inputs):
-        lines.append(f'    %{n} = "top.Input"(%arg{i}) : ({t}) -> {t} loc("{n}")')
-    lines.extend([
-        f'    %ret{arity} = "tpu.Custom"({ops}, %none) {{name = "{kernel}", params = []}} '
-        f": ({tensors}, none) -> {shape} {loc}",
-        f"    return {values} : {outputs}",
-        "  }",
-        "}",
-    ])
-    return "\n".join(lines) + "\n"
+_expert_lengths = ops.expert_lengths
 
 
 def _expert_mlir(name, count, rows):
-    if rows not in _expert_lengths(count):
-        raise ValueError(f"Invalid expert tile {count}x{rows}")
-    hidden = f"tensor<{count}x{rows}x2048xbf16>"
-    inputs = [("x_all", hidden)]
-    for i in range(count):
-        suffix = str(i) if count > 1 else ""
-        inputs.extend([
-            ("weights" + suffix, "tensor<517x512x1024xui8>"),
-            ("scales" + suffix, "tensor<25281x8192xbf16>"),
-        ])
-    return _custom_mlir(name, "moe_pf", inputs, [("y_all" if count > 1 else "down0", hidden)], w4=True)
+    return ops.expert_mlir(name, count, rows)
 
 
-def _gdn_mlir(length):
-    """The ten-input IO_TAG contract matches the generic chunked GDN stages."""
-    if length not in GDN_TILES:
-        raise ValueError(f"Unexpected GDN length {length}")
-    names = ["q", "k", "v", "g", "beta", "r0", "tril_t", "tril_inc", "block_masks", "eye"]
-    shapes = (
-        [(1, length, 16, 128)] * 2
-        + [(1, length, 32, 128)]
-        + [(1, length, 32)] * 2
-        + [(1, 32, 128, 128), (32, 32), (1, 1, 32, 32), (4, 1, 32, 32), (1, 1, 32, 32)]
-    )
-    types = ["tensor<" + "x".join(map(str, shape)) + "xbf16>" for shape in shapes]
-    return _custom_mlir("qwen36_pf_gdn", "gdn_recur", list(zip(names, types)),
-                        [("gdn.or_out", types[2]), ("gdn.Sout", types[5])])
-
-
-def _custom_parallel(text, kernel, inputs, outputs, prefix="run"):
-    """Each PE writes a disjoint slice. Wrap after address assignment to
-    avoid a second generic split or private scratch for each result.
-    """
-    calls = [line for line in text.splitlines() if '"tpu.Custom"' in line]
-    if len(calls) != 1 or f'name = "{kernel}"' not in calls[0]:
-        raise ValueError(f"Expected one {kernel} call")
-    line = calls[0]
-    arity = f":{outputs}" if outputs > 1 else ""
-    match = re.fullmatch(
-        r'\s*(%\d+)' + arity + r' = "tpu.Custom"\((.*?), (%\d+)\) (\{.*?\}) : '
-        r"\((.*?), none\) -> (.*?) (loc\(.*\))",
-        line,
-    )
-    if not match:
-        raise ValueError(f"Unsupported tpu.Custom form for {kernel}")
-    result, operands, none, attrs, types, out, loc = match.groups()
-    if (len(operands.split(",")) != inputs or types.count("tensor<") != inputs
-            or out.count("tensor<") != outputs or out.startswith("(") != (outputs > 1)):
-        raise ValueError(f"Unexpected {kernel} signature")
-    parallel = [f'      {result}{arity} = "tpu.CoreParallel"({operands}) ({{']
-    for i in range(4):
-        parallel.append(
-            f'        %{prefix}{i}{arity} = "tpu.Custom"({operands}, {none}) {attrs} '
-            f": ({types}, none) -> {out} {loc}"
-        )
-    values = ", ".join(f"%{prefix}0#{i}" for i in range(outputs)) if outputs > 1 else f"%{prefix}0"
-    signature = out if outputs > 1 else f"({out})"
-    parallel.append(f'        "tpu.Yield"({values}) : {signature} -> () {loc}')
-    parallel.append(f"      }}) {{offset = 0 : i64, size = 4 : i64}} : ({types}) -> {out} {loc}")
-    return text.replace(line, "\n".join(parallel))
+_gdn_mlir = GDN.mlir
 
 
 def _kernel_env(work, env=None, *, kernels=("experts", "conv", "route", "dconv", "lm", "kv", "dense")):
     """Use the CV84X6 kernel API in the same wheel as tpuc-opt."""
-    root = Path(os.environ["TPUC_ROOT"])
-    project = Path(os.environ.get("PPL_PROJECT_ROOT", root / "cross_toolchains/ppl_compile"))
-    headers = project / "deps/chip/tpub_9_3/TPU1686/kernel/include"
-    repo = Path(__file__).resolve().parents[2]
-    sources = [Path(__file__).with_name("ppl") / f"qwen36_{key}.cpp" for key in kernels]
-    work.mkdir(parents=True)
-    lib = work / "libbackend_custom.so"
-    subprocess.run(["g++", "-O2", "-std=c++17", "-D__bm1684x2__", "-DSOPHON", "-shared",
-                    "-fPIC", "-I", repo / "include", "-I", headers, *sources, "-L", root / "lib",
-                    "-lbackend_bm1684x2", "-o", lib], check=True)
-    (work / "libplugin_custom.so").symlink_to(lib.name)
-    env = (env if env is not None else os.environ).copy()
-    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(work), env.get("LD_LIBRARY_PATH"))))
-    return env
+    return build_kernels.kernel_env(work, build_kernels.native_sources("qwen36", kernels), env)
 
 
 def _gdn_env(work):
-    """Build both custom-op entry points locally. No changes to the installation."""
-    root = Path(os.environ["TPUC_ROOT"])
-    folder = Path(__file__).with_name("ppl")
-    lib = _build_kernel(work, folder / "gdn_recur.pl", "gdn_recur", adapter=folder / "gdn_recur.cpp")
-    env = _jit_environment(lib.parent)
-    env["LD_PRELOAD"] = f"{lib}:{root}/lib/libppl_host.so"
-    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(work), env.get("LD_LIBRARY_PATH"))))
-    return env
-
-
-def _custom_stage(sub, name, text, kernel, inputs, outputs, env):
-    sub.mkdir(parents=True)
-    (sub / "custom.mlir").write_text(text)
-    subprocess.run(
-        [
-            "tpuc-opt",
-            "custom.mlir",
-            "--mlir-disable-threading",
-            "--dev-parallel",
-            "--subnet-divide=dynamic=False",
-            "--op-reorder",
-            "--topo-sort",
-            "--affine-opt",
-            "--core-parallel",
-            "--address-assign",
-            "-o",
-            "final.mlir",
-        ],
-        cwd=sub,
-        env=env,
-        check=True,
-        timeout=180,
-    )
-    (sub / "parallel.mlir").write_text(_custom_parallel((sub / "final.mlir").read_text(), kernel, inputs, outputs))
-    out = sub / (name + ".bmodel")
-    flags = f"--codegen=model_file={out.name} embed_debug_info=False model_version=latest bmodel_only=False gdma_check=False rvti=False"
-    subprocess.run(
-        ["tpuc-opt", "parallel.mlir", flags, "-o", "/dev/null"],
-        cwd=sub,
-        env=env,
-        check=True,
-        timeout=180,
-    )
-    _check_calls(sub, kernel, 4)
-    return out
+    return build_kernels.gdn_env(work)
 
 
 def gdn_graphs(checkpoint, work, manifest):
-    """Retain the generic L=4/16 solves and fuse C=32 through the largest prefill."""
     env = _gdn_env(work)
-    name = "qwen36_pf_gdn"
-    small = q.build_pf_gdn(checkpoint, work / "small", lens=(4, 16))
-    stages = [small]
-    profiles = {
-        f"{name}/{length}": compile_profile(work / "small/pf_gdn" / f"n{length}") for length in (4, 16)
-    }
-    for length in GDN_TILES:
-        sub = work / "pf_gdn" / f"n{length}"
-        out = _custom_stage(sub, name, _gdn_mlir(length), "gdn_recur", 10, 2, env)
-        profiles[f"{name}/{length}"] = compile_profile(sub)
-        stages.append(out)
-    model = _combine(stages, work / (name + ".bmodel"))
-    net = _inventory(model)[name]
-    manifest["gdn_lens"] = [4, 16, *GDN_TILES]
-    if net.ParameterLength() != len(profiles):
-        raise ValueError("Missing GDN stage")
-    for i, length in enumerate(manifest["gdn_lens"]):
-        stage = net.Parameter(i)
-        if _key(stage) is not None or _io(stage)[0] != (8, [1, length, 16, 128]):
-            raise ValueError(f"Unexpected GDN stage at length {length}")
-    return [model], profiles
+    return GDN.assemble(work, manifest, env, _inventory, small=q.build_pf_gdn, checkpoint=checkpoint)
+
+
+EXPERTS = ops.DirectExperts("qwen36")
 
 
 def expert_graphs(work, manifest, env):
-    """Tile the original group-128 weights and scales without host repacking."""
-    paths, profiles = [], {}
-    for count in EXPERT_WIDTHS:
-        sizes = _expert_lengths(count)
-        name = "qwen36_pf_expert_mlp" + (f"_{count}x" if count > 1 else "")
-        stages = []
-        for m in sizes:
-            sub = work / name / f"m{m}"
-            text = _expert_mlir(name, count, m)
-            stages.append(_custom_stage(sub, name, text, "moe_pf", 1 + 2 * count, 1, env))
-            profiles[f"{name}/{m}"] = compile_profile(sub)
-        dest = _combine(stages, work / (name + ".bmodel")) if len(stages) > 1 else stages[0]
-        net = _inventory(dest)[name]
-        if net.ParameterLength() != len(sizes):
-            raise ValueError(f"Missing expert stage in {name}")
-        for i, m in enumerate(sizes):
-            stage = net.Parameter(i)
-            x = (8, [count, m, 2048])
-            bank = [(3, [517, 512, 1024]), (8, [25281, 8192])]
-            if _key(stage) is not None or _io(stage) != [x, *bank * count, x]:
-                raise ValueError(f"Wrong expert stage in {name} at {m}")
-        paths.append(dest)
-        manifest[name.removeprefix("qwen36_pf_") + "_lens"] = sizes
-    return paths, profiles
+    return EXPERTS.compile(work, manifest, env, _inventory)
 
 
 def row_graphs(checkpoint, work, manifest):
-    """Gather the selected expert rows into either of two 8K banks."""
-    # Small buckets reduce padding on the last wave. Use the same
-    # 2048-token source layout for every static destination size.
-    sizes = [128, 256, 384, 512, 768, *range(1024, 8193, 512)]
-    name = "qwen36_pf_row_gather"
-    model = q.build_pf_row_gather(checkpoint, work, lens=sizes, src_rows=2048)
-    net = _inventory(model)[name]
-    if net.ParameterLength() != len(sizes):
-        raise ValueError("Missing expert row gather stage")
-    profiles = {}
-    for i, rows in enumerate(sizes):
-        st = net.Parameter(i)
-        if _key(st) is not None or _io(st) != [(8, [2048, 2048]), (6, [rows]), (8, [rows, 2048])]:
-            raise ValueError(f"Invalid expert row gather layout at {rows}")
-        profiles[f"{name}/{rows}"] = compile_profile(work / "pf_row_gather" / f"r{rows}")
-    manifest["pf_row_gather_lens"] = sizes
-    return [model], profiles
+    return EXPERTS.gather(checkpoint, work, manifest, _inventory, q.build_pf_row_gather)
 
 
 def kv_graphs(work, manifest, env):
@@ -1342,16 +754,16 @@ def kv_graphs(work, manifest, env):
         parts = []
         for pages in (1, 2, 4, 8, 16):
             ty = f"tensor<{pages}x4096x512xbf16>"
-            text = _custom_mlir(name, kernel, [(f"x{i}", ty) for i in range(4)],
+            text = build_kernels.custom_mlir(name, kernel, [(f"x{i}", ty) for i in range(4)],
                                 [(f"y{i}", ty) for i in range(4)])
             sub = work / name / str(pages)
-            path = _custom_stage(sub, name, text, kernel, 4, 4, env)
+            path = build_kernels.custom_stage(sub, name, text, kernel, 4, 4, env)
             net = _inventory(path)[name]
             if _io(net.Parameter(0)) != [(8, [pages, 4096, 512])] * 8:
                 raise ValueError(f"Invalid KV IO for {name}/{pages}")
             profiles[f"{name}/{pages}"] = compile_profile(sub)
             parts.append(path)
-        paths.append(_combine(parts, work / (name + ".bmodel")))
+        paths.append(bm.combine(parts, work / (name + ".bmodel")))
     manifest["kv_page_rows"] = 4096
     return paths, profiles
 
@@ -1369,60 +781,17 @@ def mask_configs():
     return original + middle
 
 
-def _causal_traffic(m, k):
-    """Bytes read per core. Each pair of opposite rows has a constant K sum."""
-    tile = min(m, 64)
-    kv_rows = k if m <= 64 else (m // 256) * (2 * (k - m) + m + tile)
-    return m * 1024 * 2 + kv_rows * 512 * 2 + tile * tile * 4
+_causal_traffic = ops.causal_traffic
 
 
 def causal_graphs(checkpoint, work, env):
-    configs = q.DEFAULT_FA_CAUSAL_CONFIGS
-    path = q.build_pf_fa_causal(checkpoint, work, configs=configs, codegen_env=env)
-    net = _inventory(path)["qwen36_pf_fa_causal"]
-    if net.ParameterLength() != len(configs):
-        raise ValueError("Missing causal attention stage")
-    profiles = {}
-    for i, (m, k) in enumerate(configs):
-        stage = net.Parameter(i)
-        shapes = [[1, m, 16, 256], [1, k, 2, 256], [1, k, 2, 256], [1, m, 4096]]
-        if _key(stage) is None or _io(stage) != [(8, shape) for shape in shapes]:
-            raise ValueError(f"Invalid causal attention layout at {m}/{k}")
-        sub = work / "pf_fa_causal" / f"q{m}_k{k}"
-        _check_calls(sub, "qwen36_causal", 4)
-        cores = compile_profile(sub)
-        if (any(core["s2l"] != _causal_traffic(m, k) for core in cores)
-                or len({core["end"] for core in cores}) != 1):
-            raise ValueError(f"Unbalanced causal attention at {m}/{k}")
-        profiles[f"qwen36_pf_fa_causal/{m}/{k}"] = cores
-    return [path], profiles
+    return ops.GqaPrefill("qwen36", causal=True).build(
+        checkpoint, work, q.DEFAULT_FA_CAUSAL_CONFIGS, env, q.build_pf_fa_causal, _inventory)
 
 
 def prefill_graphs(checkpoint, work, manifest, env):
-    configs = mask_configs()
-    paths = [q.build_pf_fa(checkpoint, work, configs=configs, codegen_env=env)]
-    net = _inventory(paths[0])["qwen36_pf_fa"]
-    if net.ParameterLength() != len(configs):
-        raise ValueError("Missing masked attention stage")
-    manifest["fa_configs"] = [list(x) for x in configs]
-    profiles = {}
-    for i, (m, k) in enumerate(configs):
-        stage = net.Parameter(i)
-        shapes = [[1, m, 16, 256], [1, k, 2, 256], [1, k, 2, 256], [1, 1, m, k], [1, m, 4096]]
-        if _key(stage) is not None or _io(stage) != [(8, shape) for shape in shapes]:
-            raise ValueError(f"Invalid masked attention layout at {m}/{k}")
-        sub = work / "pf_fa" / f"q{m}_k{k}"
-        _check_calls(sub, "qwen36_prefill", 1)
-        cores = compile_profile(sub)
-        # One quarter of Q, one K and V head and the assigned mask rows
-        # must be read by each core. Exclude writes (barriers can carry
-        # stale store sizes in the wheel's traffic totals).
-        rows = m if m < 64 else m // 2
-        expected = 2 * (m * 1024 + k * (512 + rows))
-        if any(core["s2l"] != expected for core in cores):
-            raise ValueError(f"Unexpected masked attention traffic at {m}/{k}")
-        profiles[f"qwen36_pf_fa/{m}/{k}"] = cores
-    return paths, profiles
+    return ops.GqaPrefill("qwen36", causal=False).build(
+        checkpoint, work, mask_configs(), env, q.build_pf_fa, _inventory, manifest)
 
 
 def attention_graphs(checkpoint, work, out, env):
@@ -1438,63 +807,15 @@ def attention_graphs(checkpoint, work, out, env):
                 stages.append(sub / (name + ".bmodel"))
             else:
                 stages.append(packed_fa(sub, batch, win, env=env))
-            _check_calls(sub, "qwen36_decode", batch)
+            build_kernels.check_calls(sub, "qwen36_decode", batch)
             profiles[f"{name}/{win}"] = compile_profile(sub)
-        paths.append(_combine(stages, out / (name + ".bmodel")))
+        paths.append(bm.combine(stages, out / (name + ".bmodel")))
         shutil.rmtree(work / name)
     return paths, profiles
 
 
 def _parallel_lm(text):
-    """Keep RMSNorm and all six outputs. Assign one vocabulary shard to each core."""
-    ops = re.findall(r'"tpu\.(\w+)"\(', text)
-    expected = (["RMSNorm", "Reshape"] + 4 * ["MatMul"] + 4 * ["Reshape"]
-                + ["Group"] + 4 * ["Load"] + ["Concat", "Cast", "Store", "Yield", "Arg"])
-    labels = [f"lm_p{i}" for i in range(4)]
-    previous = json.dumps(labels + ["lm_am", "lm_am"])
-    current = json.dumps(labels + ["lm_am_value", "lm_am_index"])
-    if ops != expected or previous not in text:
-        raise ValueError("Expected the BF16 lm_head with four logits and first ArgMax")
-    layers = [line for line in text.splitlines() if '"tpu.MatMul"(' in line]
-    arg, = [line for line in text.splitlines() if '"tpu.Arg"(' in line]
-    if not all(k in arg for k in ('mode = "ArgMax"', 'axis = 2 : i64', 'select_last_index = false')):
-        raise ValueError("Unexpected lm_head ArgMax")
-    inputs, outputs = [], []
-    for i, line in enumerate(layers):
-        prefix = f'%{8+i} = "tpu.MatMul"(%7, %{2+i}, %0, %0, %0)'
-        if not all(k in line for k in (prefix, "right_transpose = true", "left_transpose = false",
-                                       "output_transpose = false", "do_relu = false")):
-            raise ValueError("Unexpected lm_head projection or weight order")
-        hidden, weight, logits = re.findall(r"tensor<[^>]+>", line)
-        if not i:
-            inputs.append(hidden)
-        if hidden != inputs[0] or not weight.startswith("tensor<62080x2048xbf16,"):
-            raise ValueError("Inconsistent lm_head weights")
-        inputs.append(weight)
-        outputs.append(logits)
-    batch = re.match(r"tensor<([1-8])x2048xbf16,", inputs[0])
-    if not batch:
-        raise ValueError("Expected one to eight rows of BF16 hidden states")
-    rows = int(batch[1])
-    source, indices, values = re.findall(r"tensor<[^>]+>", arg)
-    if (not all(t.startswith(f"tensor<{rows}x62080xbf16,") for t in outputs)
-            or not source.startswith(f"tensor<{rows}x4x62080xf32,")
-            or not indices.startswith(f"tensor<{rows}x4xi32,")
-            or not values.startswith(f"tensor<{rows}x4xf32,")):
-        raise ValueError("Unexpected BF16 logits or FP32/INT32 ArgMax layout")
-    outputs.extend([values, indices])
-    # The stock Arg names both results lm_am. The fused op must have distinct
-    # locations because MLIR deduplicates an adjacent pair of identical names.
-    before = "%8, %9, %10, %11, %values, %indices"
-    after = ", ".join(f"%8#{i}" for i in range(6))
-    ret = f"      return {before} : {', '.join(outputs)}"
-    if ret not in text:
-        raise ValueError("Unexpected lm_head return order")
-    call = ('      %8:6 = "tpu.Custom"(%7, %2, %3, %4, %5, %0) {name = "lm_chunk", params = []} '
-            f": ({', '.join(inputs)}, none) -> ({', '.join(outputs)}) loc(fused{current})")
-    return (text[:text.index(layers[0])].replace(previous, current)
-            + _custom_parallel(call, "lm_chunk", 5, 6) + "\n"
-            + text[text.index(ret):].replace(before, after, 1))
+    return build_kernels.parallel_lm(text, "lm_chunk", 2048)
 
 
 def _lm_graph(final, path, model, name, sub, env):
@@ -1502,20 +823,21 @@ def _lm_graph(final, path, model, name, sub, env):
     import numpy as np
     text = final.read_text()
     base, size, filename, _, _, weights = q.parse_final_mlir_weights(text)
+    columns = cv.HeadLayout(248320, cv.num_core()).columns
     raw, layout = q._cb_owner(model, LM)
-    if (size != len(raw) or len(layout) != 5 or len(weights) != 5
+    if (size != len(raw) or len(layout) != cv.num_core() + 1 or len(weights) != cv.num_core() + 1
             or not np.array_equal(q._cb_owner(path)[0], raw)):
         raise ValueError(f"BF16 coefficient mismatch in {name}")
     slots = {}
     for i, (key, (_, shape, address, _)) in enumerate(weights.items()):
         _, offset, length = layout[i]
-        expected = ("2048xbf16", 4096) if not i else ("62080x2048xbf16", 62080 * 4096)
+        expected = ("2048xbf16", 4096) if not i else (f"{columns}x2048xbf16", columns * 4096)
         if (shape, length) != expected or address != base + offset:
             raise ValueError(f"Unexpected weight {key} in {name}")
         slots[key] = (i, address, shape, length)
     template = (_parallel_lm(text), base, size, filename, slots, {}, layout)
     result = q._cb_codegen(template, model, 0, name, sub, network=LM, codegen_env=env)
-    _check_calls(sub, "lm_chunk", 4)
+    build_kernels.check_calls(sub, "lm_chunk", cv.num_core())
     if _io(_inventory(result)[name].Parameter(0)) != _io(_inventory(path)[name].Parameter(0)):
         raise ValueError(f"Changed lm_head output contract in {name}")
     return result
@@ -1558,96 +880,44 @@ def batch_graphs(checkpoint, model, owners, work, out, env, segments):
     return paths, profiles
 
 
-def _sha256(path):
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for buf in iter(lambda: f.read(8 << 20), b""):
-            h.update(buf)
-    return h.hexdigest()
-
-
-def _write(path, data):
-    path.write_text(json.dumps(data, indent=2) + "\n")
-
-
 def upgrade(checkpoint, base, output, scratch, *, segments=BATCHES):
-    checkpoint, base, output, scratch = (p.resolve() for p in (checkpoint, base, output, scratch))
-    if output.exists():
-        raise FileExistsError(output)
-    if any(dst.is_relative_to(src) for src in (base, checkpoint) for dst in (output, scratch)):
-        raise ValueError("Keep build directories outside both inputs")
-    manifest = json.loads((base / "model-manifest.json").read_text())
-    cfg = json.loads((checkpoint / "config.json").read_text())
-    _check_base(manifest, cfg)
-    if cfg != json.loads((base / "config/config.json").read_text()):
-        raise ValueError("Base and checkpoint configurations differ")
-    embed = base / manifest["embed_file"]
-    with embed.open("rb") as f:
-        header = f.read(64)
-    if (embed.stat().st_size != 64 + 248320 * 2048 * 2 or
-            struct.unpack_from("<4s6I", header) != (b"EMBF", 1, 248320, 2048, 0, 4096, 64)):
-        raise ValueError("Unexpected BF16 embedding layout")
-    model = base / manifest["model"]
-    q._verify_cb_model(model)
-    owners = _inventory(model, replacing_pf_fa=True)
-    _check_zero_points(model)
-    for name, layers in [(HEAD, 3), *((MIDDLE[:-1] + str(i), 4) for i in range(9)), (TAIL, 1)]:
-        block = owners[name].Parameter(0).CoeffMem()
-        _check_expert_layout(_locations(block), block.BinaryCoeff().Size(), name, layers)
-    if not set(q.expected_network_names(cfg)).issubset(owners):
-        raise ValueError("Incomplete base network inventory")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    scratch.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=scratch) as temp, \
-            tempfile.TemporaryDirectory(dir=output.parent) as staging:
-        work, stage = Path(temp), Path(staging)
-        dest = stage / "volume"
-        dest.mkdir()
-        parts, profiles = [], {}
+    with up.workspace(checkpoint, base, output, scratch, _check_base) as volume:
+        checkpoint, base, work, dest = volume.checkpoint, volume.base, volume.work, volume.dest
+        cfg, manifest = volume.config, volume.manifest
+        embed = up.embedding(base / manifest["embed_file"], 248320, 2048)
+        model = base / manifest["model"]
+        q._verify_cb_model(model)
+        owners = _inventory(model, replacing_pf_fa=True)
+        _check_zero_points(model)
+        for name, layers in [(HEAD, 3), *((MIDDLE[:-1] + str(i), 4) for i in range(9)), (TAIL, 1)]:
+            block = owners[name].Parameter(0).CoeffMem()
+            _check_expert_layout(bm.locations(block), block.BinaryCoeff().Size(), name, layers)
+        if not set(q.expected_network_names(cfg)).issubset(owners):
+            raise ValueError("Incomplete base network inventory")
+
+        plan = up.GraphPlan()
         env = _kernel_env(work / "plugin", compile_ppl(work, router=True, decode=True))
         pf_env = compile_ppl(work, attention="qwen36_prefill")
         causal_env = compile_ppl(work, attention="qwen36_causal")
-        for builder, args in (
-            (gdn_graphs, (checkpoint, work, manifest)),
-            (expert_graphs, (work, manifest, env)),
-            (kv_graphs, (work, manifest, env)),
-            (row_graphs, (checkpoint, work, manifest)),
-            (prefill_graphs, (checkpoint, work, manifest, pf_env)),
-            (causal_graphs, (checkpoint, work, causal_env)),
-            (attention_graphs, (checkpoint, work, work, env)),
-            (lm_graphs, (checkpoint, model, owners, work, work, env)),
-            (shift_graphs, (checkpoint, model, owners, work, work, env)),
-            (conv_graphs, (checkpoint, model, owners, work, work, env)),
-            (layer_graphs, (checkpoint, model, owners, work, work, env)),
-            (batch_graphs, (checkpoint, model, owners, work, work, env, segments)),
-        ):
-            print(f"Building {builder.__name__}", flush=True)
-            graphs, timing = builder(*args)
-            if profiles.keys() & timing.keys():
-                raise ValueError("Duplicate compiler profile")
-            parts.extend(graphs)
-            profiles.update(timing)
+        plan.build(gdn_graphs, checkpoint, work, manifest)
+        plan.build(expert_graphs, work, manifest, env)
+        plan.build(kv_graphs, work, manifest, env)
+        plan.build(row_graphs, checkpoint, work, manifest)
+        plan.build(prefill_graphs, checkpoint, work, manifest, pf_env)
+        plan.build(causal_graphs, checkpoint, work, causal_env)
+        plan.build(attention_graphs, checkpoint, work, work, env)
+        plan.build(lm_graphs, checkpoint, model, owners, work, work, env)
+        plan.build(shift_graphs, checkpoint, model, owners, work, work, env)
+        plan.build(conv_graphs, checkpoint, model, owners, work, work, env)
+        plan.build(layer_graphs, checkpoint, model, owners, work, work, env)
+        plan.build(batch_graphs, checkpoint, model, owners, work, work, env, segments)
         out = dest / model.name
-        merged, hashes, info = assemble(model, parts, out)
+        merged, hashes, info = assemble(model, plan.parts, out)
         q._verify_cb_model(out, batches=BATCHES, packed=PACKED, segmented=segments,
                            wide_experts=tuple(w for w in EXPERT_WIDTHS if w > 4), kv_pages=True)
         manifest.update(network_count=len(merged), decode_batches=list(BATCHES),
                         cb_fa_batches=list(PACKED), cb_segment_batches=list(segments))
-        shutil.copytree(base / "config", dest / "config")
-        shutil.copyfile(embed, dest / embed.name)
-        if _sha256(embed) != _sha256(dest / embed.name):
-            raise ValueError("BF16 embedding copy failed")
-        _write(dest / "model-manifest.json", manifest)
-        audit = dest / "audit"
-        audit.mkdir()
-        _write(audit / "compiler_profile.json", profiles)
-        _write(audit / "coefficient_sha256.json", hashes)
-        (audit / "model_info.txt").write_text(info)
-        _write(audit / "sha256.json", {p.name: _sha256(p) for p in (out, embed)})
-        if output.exists():
-            raise FileExistsError(output)
-        dest.rename(output)
-    return output / model.name
+        return volume.publish([embed], plan.profiles, hashes, info)
 
 
 def main():
@@ -1658,9 +928,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="New volume directory")
     parser.add_argument("--scratch", type=Path, required=True, help="Temporary compiler storage")
     parser.add_argument("--no-segments", action="store_true", help="Use per-layer GDN at all widths")
+    cv.add_core_argument(parser)
     args = parser.parse_args()
-    print(upgrade(args.checkpoint, args.base, args.output, args.scratch,
-                  segments=() if args.no_segments else BATCHES))
+    with cv.target(args.num_core):
+        print(upgrade(args.checkpoint, args.base, args.output, args.scratch,
+                      segments=() if args.no_segments else BATCHES))
 
 
 if __name__ == "__main__":

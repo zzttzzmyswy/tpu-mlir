@@ -8,47 +8,85 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import torch
 from safetensors.torch import save_file
 
-_PY_ROOT = Path(__file__).resolve().parents[1]
-if str(_PY_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PY_ROOT))
-if "llm" not in sys.modules:
-    try:
-        import llm  # noqa: F401
-    except ModuleNotFoundError:
-        _pkg = types.ModuleType("llm")
-        _pkg.__path__ = [str(_PY_ROOT / "llm")]
-        sys.modules["llm"] = _pkg
-
-from unittest import mock
+if __package__:
+    from .cv84x6_test_env import PY_ROOT as _PY_ROOT
+else:
+    from cv84x6_test_env import PY_ROOT as _PY_ROOT
 
 from llm.Qwen4AuxGraphs import (
-    EMBED_W8_HEADER_BYTES, EMBED_W8_MAGIC, PLE_W4_HEADER_BYTES, PLE_W4_MAGIC, PLE_W4_ROW_STRIDE,
-    MultimodalPositionStep, NormalizePixels, PleHash, ProjectGroup, RowIndices,
-    SafetensorsReader, SelectBlocks, TextPositions, VisionPositions,
-    export_decode_rope_prep, export_embed_w8_bin, export_ple_w4_bin, load_ple_controls,
-    pack_embed_w8_rows, pack_embedding_groups, pack_ple_head_from_ckpt, pack_ple_planes,
-    pack_ple_w4_rows, pack_rows, pack_three_bit_rows, render_embedding_mlir,
-    render_ple_lookup_mlir, render_ple_quad_mlir, unpack_embed_w8_rows, unpack_ple_w4_rows,
+    EMBED_W8_HEADER_BYTES,
+    EMBED_W8_MAGIC,
+    PLE_W4_HEADER_BYTES,
+    PLE_W4_MAGIC,
+    PLE_W4_ROW_STRIDE,
+    MultimodalPositionStep,
+    NormalizePixels,
+    PleHash,
+    ProjectGroup,
+    RowIndices,
+    SafetensorsReader,
+    SelectBlocks,
+    TextPositions,
+    VisionPositions,
+    export_decode_rope_prep,
+    export_embed_w8_bin,
+    export_ple_w4_bin,
+    load_ple_controls,
+    pack_embed_w8_rows,
+    pack_embedding_groups,
+    pack_ple_head_from_ckpt,
+    pack_ple_planes,
+    pack_ple_w4_rows,
+    pack_rows,
+    pack_three_bit_rows,
+    render_embedding_mlir,
+    render_ple_lookup_mlir,
+    render_ple_quad_mlir,
+    unpack_embed_w8_rows,
+    unpack_ple_w4_rows,
     unpack_rows,
 )
 from llm.Qwen4BatchedPrefill import (
-    DEFAULT_EXPERT_MLP_2X_LENS, DEFAULT_EXPERT_MLP_4X_LENS, DEFAULT_EXPERT_MLP_LENS,
-    DEFAULT_FA_CONFIGS, DEFAULT_GDN_LENS, DEFAULT_PF_ROW_GATHER_LENS, DEFAULT_PREFILL_LENS,
-    DEFAULT_QSA_KV_GATHER_ARCH_GROUPS, DEFAULT_QSA_KV_GATHER_COUNTS, DEFAULT_QSA_SCORE_CONFIGS,
-    _render_pf_expert_mlp_mlir, _render_pf_expert_mlp_packed_mlir, _render_qsa_score_bf16_mlir,
-    add_expert_weights_split2, build_pf_row_gather, build_qsa_group_batched, build_qsa_kv_gather,
-    parse_final_mlir_weights, remap_final_mlir_to_stage, verify_shift_stage_expert_coeff_order,
+    DEFAULT_EXPERT_MLP_2X_LENS,
+    DEFAULT_EXPERT_MLP_4X_LENS,
+    DEFAULT_EXPERT_MLP_LENS,
+    DEFAULT_FA_CONFIGS,
+    DEFAULT_GDN_LENS,
+    DEFAULT_PF_ROW_GATHER_LENS,
+    DEFAULT_PREFILL_LENS,
+    DEFAULT_QSA_KV_GATHER_ARCH_GROUPS,
+    DEFAULT_QSA_KV_GATHER_COUNTS,
+    DEFAULT_QSA_SCORE_CONFIGS,
+    _render_pf_expert_mlp_mlir,
+    _render_pf_expert_mlp_packed_mlir,
+    _render_qsa_score_bf16_mlir,
+    add_expert_weights_split2,
+    build_pf_row_gather,
+    build_qsa_group_batched,
+    build_qsa_kv_gather,
+    parse_final_mlir_weights,
+    remap_final_mlir_to_stage,
+    verify_shift_stage_expert_coeff_order,
     verify_stage_expert_coeff_order,
 )
 from llm.Qwen4Fused4Core import (
-    DEFAULT_WINDOWS, EMBED_BF16_HEADER_BYTES, EMBED_BF16_MAGIC, Qwen4Fused4CoreConverter,
-    _resolve_prebuilt, add_expert_weights, combine_all, expected_network_names,
-    export_embed_bf16_bin, pack_expert_w4, stage_windows,
+    DEFAULT_WINDOWS,
+    EMBED_BF16_HEADER_BYTES,
+    EMBED_BF16_MAGIC,
+    Qwen4Fused4CoreConverter,
+    _resolve_prebuilt,
+    add_expert_weights,
+    combine_all,
+    expected_network_names,
+    export_embed_bf16_bin,
+    pack_expert_w4,
+    stage_windows,
 )
 from llm.Qwen4Vision import VisionBlock, vision_positions
 
@@ -247,7 +285,8 @@ class Qwen4Fused4CoreTest(unittest.TestCase):
                 (target / f"{name}.bmodel").write_bytes(b"stub")
             custom_name = "qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_fused4_quad4_20261209.bmodel"
             with mock.patch("llm.Qwen4Fused4Core.subprocess.run") as run_mock, \
-                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output", return_value="info"):
+                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output",
+                            return_value="net 0: [test] static\nstage 0, core num: 4\nhost mem size: 0"):
                 final = combine_all(out_dir, ckpt, capacity=131072, windows=stage_windows(131072),
                                     prebuilt_dir=[cache_a, cache_b], model_name=custom_name)
                 self.assertEqual(final, out_dir / custom_name)
@@ -282,7 +321,8 @@ class Qwen4Fused4CoreTest(unittest.TestCase):
                 (cache / f"{name}.bmodel").write_bytes(b"stub")
             slim_name = "qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_fused4_cpuple_20261209.bmodel"
             with mock.patch("llm.Qwen4Fused4Core.subprocess.run") as run_mock, \
-                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output", return_value="info"):
+                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output",
+                            return_value="net 0: [test] static\nstage 0, core num: 4\nhost mem size: 0"):
                 final = combine_all(out_dir, ckpt, capacity=131072, windows=stage_windows(131072),
                                     prebuilt_dir=[cache], model_name=slim_name, cpu_ple=True)
                 self.assertEqual(final, out_dir / slim_name)
@@ -554,7 +594,6 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
 
         # Verify matmul equivalence against broadcast sum and 128K (32768-group) shape/selection
         gen = torch.Generator().manual_seed(128)
-        cfg_ref = SimpleNamespace(indexer_compress_ratio=4, indexer_budget=64, indexer_head_dim=32)
         q_ref = torch.randn(8, 32, generator=gen)
         k_ref = torch.randn(256, 32, generator=gen)
         broadcast_scores = (q_ref[:, None, :] * k_ref).sum(-1).relu().sum(0) * (32**-0.5)
@@ -588,7 +627,11 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
         torch.manual_seed(3246)
         block, x = VisionBlock(vc), torch.randn(8, 16)
         q, k, v = block.attn.qkv(block.norm1(x)).reshape(8, 3, 2, 8).unbind(1)
-        rot = lambda a: a * ref_cos[:, None] + torch.cat((-a.chunk(2, -1)[1], a.chunk(2, -1)[0]), -1) * ref_sin[:, None]
+
+        def rot(a):
+            left, right = a.chunk(2, -1)
+            return a * ref_cos[:, None] + torch.cat((-right, left), -1) * ref_sin[:, None]
+
         out = torch.nn.functional.scaled_dot_product_attention(rot(q).transpose(0, 1), rot(k).transpose(0, 1), v.transpose(0, 1))
         mid = x + block.attn.proj(out.transpose(0, 1).reshape(8, 16))
         expected = mid + block.mlp.linear_fc2(torch.nn.functional.gelu(block.mlp.linear_fc1(block.norm2(mid)), approximate="tanh"))
@@ -718,7 +761,8 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
                                                rope_layout="cpu", vision_prep="cpu", batched_prefill=True):
                 (cache / f"{name}.bmodel").write_bytes(b"stub")
             with mock.patch("llm.Qwen4Fused4Core.subprocess.run") as run_mock, \
-                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output", return_value="info"):
+                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output",
+                            return_value="net 0: [test] static\nstage 0, core num: 4\nhost mem size: 0"):
                 combine_all(out_dir, ckpt, capacity=131072, windows=stage_windows(131072),
                             prebuilt_dir=[cache], model_name="batched1024.bmodel",
                             cpu_ple=True, batched_prefill=True)
@@ -815,7 +859,8 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
             for name in names:
                 (cache / f"{name}.bmodel").write_bytes(b"stub")
             with mock.patch("llm.Qwen4Fused4Core.subprocess.run") as run_mock, \
-                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output", return_value="info"):
+                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output",
+                            return_value="net 0: [test] static\nstage 0, core num: 4\nhost mem size: 0"):
                 combine_all(out_dir, ckpt, capacity=131072, windows=stage_windows(131072),
                             prebuilt_dir=[cache], model_name="p1_shift.bmodel",
                             cpu_ple=True, shift_stage=True)
@@ -989,7 +1034,8 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
                                                rope_layout="cpu", vision_prep="cpu", shift_stage=True):
                 (cache / f"{name}.bmodel").write_bytes(b"stub")
             with mock.patch("llm.Qwen4Fused4Core.subprocess.run"), \
-                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output", return_value="info"):
+                 mock.patch("llm.Qwen4Fused4Core.subprocess.check_output",
+                            return_value="net 0: [test] static\nstage 0, core num: 4\nhost mem size: 0"):
                 combine_all(out_dir, ckpt, capacity=131072, windows=stage_windows(131072),
                             prebuilt_dir=[cache], model_name="tier2_qsa.bmodel",
                             cpu_ple=True, shift_stage=True)

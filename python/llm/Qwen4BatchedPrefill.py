@@ -1,10 +1,10 @@
-"""Batched 4-core static Prefill emitters and zero-duplication weight sharing for Qwen4-35B-A3B.
+"""Batched static Prefill emitters and zero-duplication weight sharing for Qwen4-35B-A3B.
 
 Key architectural properties:
-1. Pure static 4-core MLIR block-recursive ChunkGatedDeltaRule (C=min(L,64)) avoids dynamic
+1. Pure static MLIR block-recursive ChunkGatedDeltaRule (C=min(L,64)) avoids dynamic
    ChunkGatedDeltaRuleOp, stays O(1)-conditioned in BF16 (cos=0.99998 on CV84X6), and
    runs >3x faster on CV84X6.
-2. Weight-free 4-core static IO_TAG `qwen4_pf_expert_mlp` (1x & 2x paired) replaces dynamic
+2. Weight-free static IO_TAG `qwen4_pf_expert_mlp` (1x & 2x paired) replaces dynamic
    FW_BMNET_MLP (`cap=16`) during Prefill, reading unsplit `mi=512` expert weights zero-copy
    from `qwen4_stage_s` `coeff_mem` via `bmrt_get_coeff_info` (0 extra weight bytes,
    cos=0.999982 at M=256, ~28-33 ms/layer for 256 cold experts), while keeping L=1 Decode
@@ -17,6 +17,16 @@ Key architectural properties:
 5. Gate 2 QSA batched helpers (`qsa_group_{layer}` 2-stage N=4/256 + weight-free `qwen4_qsa_score`)
    accelerate sparse block indexing and scoring for 4K/8K/16K+ Prefill.
 """
+from llm import cv84x6 as cv
+from llm import cv84x6_gdn as gdn
+from llm.cv84x6_bmodel import fold_bmodel as _fold_bmodel
+from llm.cv84x6_graph import (
+    parse_final_mlir_weights,
+    mlir_env as _mlir_env,
+    slice_tensor as _sl,
+    emit_rope_explicit_L,
+)
+from llm import cv84x6_ops as ops
 import json
 import math
 import re
@@ -46,20 +56,6 @@ DEFAULT_QSA_SCORE_CONFIGS = (
     (64, 1024), (64, 4096), (64, 12288), (64, 32768),
     (256, 1024), (256, 2048), (256, 4096), (256, 8192), (256, 12288), (256, 16384), (256, 20480), (256, 32768),
 )
-
-
-def _mlir_env():
-    import tpu_mlir  # noqa: F401 - initializes libppl_host.so
-    from mlir.ir import Location, StringAttr
-    import mlir.dialects.top as top
-    from transform.MLIRImporter import MLIRImporter, Platform
-    return Location.name, StringAttr, top, MLIRImporter, Platform
-
-
-def _sl(m, top, loc, shape, x, offset, ends, name, steps=None):
-    st = steps or [1] * len(offset)
-    return top.SliceOp(m.get_tensor_type(shape), x, m.none_op, m.none_op, m.none_op,
-                       offset=offset, steps=st, ends=ends, loc=loc(name), ip=m.insert_point).output
 
 
 def emit_group_norm_L(m, tag, x, ones_name, scale_name, hc, hidden, eps, L):
@@ -207,7 +203,7 @@ def emit_fused_moe_split2(m, p, mixed_op, hidden, si, mi, ne, top_k, lanes, L):
     """Unified Split-2 MoE emitter (2 x MlpOp with intermediate=mi//2=256) for L=1 and L>=64.
 
     Avoids the FW_BMNET_MLP firmware half-channel bug at L>1 when mi > 2 * q_group_size (128),
-    and uses 4-core batched MatMul [L, 1, top_k] @ [L, top_k, hidden] per split to avoid
+    and uses batched MatMul [L, 1, top_k] @ [L, top_k, hidden] per split to avoid
     materializing two 67MB [L, 8, 2048] intermediate tensors.
     """
     loc, StringAttr, top, _, _ = _mlir_env()
@@ -328,164 +324,8 @@ def emit_moe_only_split2(m, p, mixed_op, tk_idxs, s_norm, hidden, mi, ne, top_k,
 
 
 def emit_static_chunk_gdn(m, q, k, v, g, beta, rec0, gdn_consts, L, kh=16, vh=32, d=128, C=64, prefix="gdn."):
-    """Pure static 4-core MLIR ChunkGatedDeltaRule with 3D [N*vh, C, ...] batching,
-    Schur-apply last step (for C>=64), fused A@[v_beta, kbg], and fused [w_c; q_exp_c]@S.
-
-    Uses exact block-recursive inversion D_{s+1} = D_s - (D_s @ L_s) @ D_s for s=0..log2(C)-2
-    plus direct Schur-complement apply on X=[v_beta, kbg] (avoiding the final CxC doubling pair),
-    and 3D [vh, ...] recurrence loop with materialized S0 so CoreSplit splits cleanly across 4 cores.
-    Silicon-verified on CV84X6: out_cos=0.999743, S_cos=0.999767, 388.5 ms/2K (2.02x vs P0).
-    """
-    loc, StringAttr, top, _, _ = _mlir_env()
-    T, ip = m.get_tensor_type, m.insert_point
-    assert L % C == 0, f"L={L} must be divisible by C={C}"
-    N = L // C
-    B = N * vh
-    scale = 1.0 / math.sqrt(d)
-    p = prefix
-    w_tril_t, w_tril_inc, w_bm, w_eye = gdn_consts
-    schur_apply_last = (C >= 64)
-
-    def l2norm(x, heads, tag, mult=1.0):
-        sq = top.MulOp(T([1, L, heads, d]), [x, x], loc=loc(f"{p}{tag}_sq"), ip=ip).output
-        sm = top.ReduceOp(T([1, L, heads, 1]), sq, axes=[3], keepdims=True, mode=StringAttr.get("ReduceSum"), loc=loc(f"{p}{tag}_sm"), ip=ip).output
-        sm_e = top.AddConstOp(T([1, L, heads, 1]), sm, const_val=1e-6, loc=loc(f"{p}{tag}_eps"), ip=ip).output
-        inv = top.RsqrtOp(T([1, L, heads, 1]), sm_e, loc=loc(f"{p}{tag}_rsq"), ip=ip).output
-        if mult != 1.0:
-            inv = top.MulConstOp(T([1, L, heads, 1]), inv, const_val=mult, loc=loc(f"{p}{tag}_sc"), ip=ip).output
-        return top.MulOp(T([1, L, heads, d]), [x, inv], loc=loc(f"{p}{tag}_n"), ip=ip).output
-
-    qn = l2norm(q, kh, "q", scale)
-    kn = l2norm(k, kh, "k", 1.0)
-
-    def perm_then_rep2(x, tag):
-        xr = top.ReshapeOp(T([N, C, kh, d]), x, shape=[N, C, kh, d], loc=loc(f"{p}{tag}_r"), ip=ip).output
-        xp = top.PermuteOp(T([N, kh, C, d]), xr, order=[0, 2, 1, 3], loc=loc(f"{p}{tag}_p"), ip=ip).output
-        x5 = top.ReshapeOp(T([N, kh, 1, C * d]), xp, shape=[N, kh, 1, C * d], loc=loc(f"{p}{tag}_5"), ip=ip).output
-        xc = top.ConcatOp(T([N, kh, 2, C * d]), [x5, x5], axis=2, loc=loc(f"{p}{tag}_c"), ip=ip).output
-        return top.ReshapeOp(T([B, C, d]), xc, shape=[B, C, d], loc=loc(f"{p}{tag}c"), ip=ip).output
-
-    qc = perm_then_rep2(qn, "q")
-    kc = perm_then_rep2(kn, "k")
-    vc4 = top.PermuteOp(T([N, vh, C, d]), top.ReshapeOp(T([N, C, vh, d]), v, shape=[N, C, vh, d], loc=loc(f"{p}vr"), ip=ip).output, order=[0, 2, 1, 3], loc=loc(f"{p}vc4"), ip=ip).output
-    vc = top.ReshapeOp(T([B, C, d]), vc4, shape=[B, C, d], loc=loc(f"{p}vc"), ip=ip).output
-    gc = top.PermuteOp(T([N, vh, C]), top.ReshapeOp(T([N, C, vh]), g, shape=[N, C, vh], loc=loc(f"{p}gr"), ip=ip).output, order=[0, 2, 1], loc=loc(f"{p}gc"), ip=ip).output
-    bc = top.PermuteOp(T([N, vh, C]), top.ReshapeOp(T([N, C, vh]), beta, shape=[N, C, vh], loc=loc(f"{p}br"), ip=ip).output, order=[0, 2, 1], loc=loc(f"{p}bc"), ip=ip).output
-
-    gc_2d = top.ReshapeOp(T([B, C]), gc, shape=[B, C], loc=loc(f"{p}gc2"), ip=ip).output
-    gcum_2d = top.MatMulOp(T([B, C]), gc_2d, w_tril_t, m.none_op, loc=loc(f"{p}gcum_mm"), ip=ip).output
-
-    bc_e = top.ReshapeOp(T([B, C, 1]), bc, shape=[B, C, 1], loc=loc(f"{p}bc4"), ip=ip).output
-    k_beta = top.MulOp(T([B, C, d]), [kc, bc_e], loc=loc(f"{p}kb"), ip=ip).output
-    v_beta = top.MulOp(T([B, C, d]), [vc, bc_e], loc=loc(f"{p}vb"), ip=ip).output
-
-    gi = top.ReshapeOp(T([B, C, 1]), gcum_2d, shape=[B, C, 1], loc=loc(f"{p}gi"), ip=ip).output
-    gj = top.ReshapeOp(T([B, 1, C]), gcum_2d, shape=[B, 1, C], loc=loc(f"{p}gj"), ip=ip).output
-    w_tril_inc_s = top.ReshapeOp(T([1, C, C]), w_tril_inc, shape=[1, C, C], loc=loc(f"{p}wtis"), ip=ip).output
-    w_eye_s = top.ReshapeOp(T([1, C, C]), w_eye, shape=[1, C, C], loc=loc(f"{p}weys"), ip=ip).output
-
-    gdiff = top.SubOp(T([B, C, C]), [gi, gj], loc=loc(f"{p}gdiff"), ip=ip).output
-    gdiff_inc = top.MulOp(T([B, C, C]), [gdiff, w_tril_inc_s], loc=loc(f"{p}gd_inc"), ip=ip).output
-    exp_inc = top.ExpOp(T([B, C, C]), gdiff_inc, loc=loc(f"{p}exp_inc"), ip=ip).output
-    dec_inc = top.MulOp(T([B, C, C]), [exp_inc, w_tril_inc_s], loc=loc(f"{p}dec_inc"), ip=ip).output
-
-    kk = top.MatMulOp(T([B, C, C]), k_beta, kc, m.none_op, right_transpose=True, loc=loc(f"{p}kk"), ip=ip).output
-    kk_exp = top.MulOp(T([B, C, C]), [kk, exp_inc], loc=loc(f"{p}kkd"), ip=ip).output
-    qk = top.MatMulOp(T([B, C, C]), qc, kc, m.none_op, right_transpose=True, loc=loc(f"{p}qk"), ip=ip).output
-    attn_intra = top.MulOp(T([B, C, C]), [qk, dec_inc], loc=loc(f"{p}aint"), ip=ip).output
-
-    n_steps = int(math.log2(C))
-    m0 = top.ReshapeOp(T([1, C, C]), _sl(m, top, loc, [1, 1, C, C], w_bm, [0, 0, 0, 0], [1, 1, C, C], f"{p}bm0"), shape=[1, C, C], loc=loc(f"{p}bm0r"), ip=ip).output
-    l0 = top.MulOp(T([B, C, C]), [kk_exp, m0], loc=loc(f"{p}L0"), ip=ip).output
-    A = top.SubOp(T([B, C, C]), [w_eye_s, l0], loc=loc(f"{p}D1"), ip=ip).output
-    stop_step = (n_steps - 1) if schur_apply_last else n_steps
-    for s in range(1, stop_step):
-        ms = top.ReshapeOp(T([1, C, C]), _sl(m, top, loc, [1, 1, C, C], w_bm, [s, 0, 0, 0], [s + 1, 1, C, C], f"{p}bm{s}"), shape=[1, C, C], loc=loc(f"{p}bm{s}r"), ip=ip).output
-        ls = top.MulOp(T([B, C, C]), [kk_exp, ms], loc=loc(f"{p}L{s}"), ip=ip).output
-        al = top.MatMulOp(T([B, C, C]), A, ls, m.none_op, loc=loc(f"{p}AL{s}"), ip=ip).output
-        ala = top.MatMulOp(T([B, C, C]), al, A, m.none_op, loc=loc(f"{p}ALA{s}"), ip=ip).output
-        A = top.SubOp(T([B, C, C]), [A, ala], loc=loc(f"{p}D{s+1}"), ip=ip).output
-
-    exp_g = top.ExpOp(T([B, C, 1]), gi, loc=loc(f"{p}expg"), ip=ip).output
-    kbg = top.MulOp(T([B, C, d]), [k_beta, exp_g], loc=loc(f"{p}kbg"), ip=ip).output
-    X = top.ConcatOp(T([B, C, 2 * d]), [v_beta, kbg], axis=2, loc=loc(f"{p}X"), ip=ip).output
-    if schur_apply_last:
-        H = C // 2
-        B0 = _sl(m, top, loc, [B, H, H], A, [0, 0, 0], [B, H, H], f"{p}B0")
-        B1 = _sl(m, top, loc, [B, H, H], A, [0, H, H], [B, C, C], f"{p}B1")
-        Cb = _sl(m, top, loc, [B, H, H], kk_exp, [0, H, 0], [B, C, H], f"{p}Cb")
-        X0 = _sl(m, top, loc, [B, H, 2 * d], X, [0, 0, 0], [B, H, 2 * d], f"{p}X0")
-        X1 = _sl(m, top, loc, [B, H, 2 * d], X, [0, H, 0], [B, C, 2 * d], f"{p}X1")
-        Y0 = top.MatMulOp(T([B, H, 2 * d]), B0, X0, m.none_op, loc=loc(f"{p}Y0"), ip=ip).output
-        CY0 = top.MatMulOp(T([B, H, 2 * d]), Cb, Y0, m.none_op, loc=loc(f"{p}CY0"), ip=ip).output
-        X1m = top.SubOp(T([B, H, 2 * d]), [X1, CY0], loc=loc(f"{p}X1m"), ip=ip).output
-        Y1 = top.MatMulOp(T([B, H, 2 * d]), B1, X1m, m.none_op, loc=loc(f"{p}Y1"), ip=ip).output
-        uw = top.ConcatOp(T([B, C, 2 * d]), [Y0, Y1], axis=1, loc=loc(f"{p}uw"), ip=ip).output
-    else:
-        uw = top.MatMulOp(T([B, C, 2 * d]), A, X, m.none_op, loc=loc(f"{p}uw"), ip=ip).output
-    u = _sl(m, top, loc, [B, C, d], uw, [0, 0, 0], [B, C, d], f"{p}u")
-    w = _sl(m, top, loc, [B, C, d], uw, [0, 0, d], [B, C, 2 * d], f"{p}w")
-
-    q_exp = top.MulOp(T([B, C, d]), [qc, exp_g], loc=loc(f"{p}qexp"), ip=ip).output
-    g_last = _sl(m, top, loc, [B, 1, 1], gi, [0, C - 1, 0], [B, C, 1], f"{p}glast")
-    g_last_exp = top.ExpOp(T([B, 1, 1]), g_last, loc=loc(f"{p}glexp"), ip=ip).output
-    k_dec_s = top.ExpOp(T([B, C, 1]), top.SubOp(T([B, C, 1]), [g_last, gi], loc=loc(f"{p}glsub"), ip=ip).output, loc=loc(f"{p}kds"), ip=ip).output
-    k_dec = top.MulOp(T([B, C, d]), [kc, k_dec_s], loc=loc(f"{p}kdec"), ip=ip).output
-    k_dec_t = top.PermuteOp(T([B, d, C]), k_dec, order=[0, 2, 1], loc=loc(f"{p}kdect"), ip=ip).output
-
-    u4 = top.ReshapeOp(T([N, vh, C, d]), u, shape=[N, vh, C, d], loc=loc(f"{p}u4"), ip=ip).output
-    w4 = top.ReshapeOp(T([N, vh, C, d]), w, shape=[N, vh, C, d], loc=loc(f"{p}w4"), ip=ip).output
-    qe4 = top.ReshapeOp(T([N, vh, C, d]), q_exp, shape=[N, vh, C, d], loc=loc(f"{p}qe4"), ip=ip).output
-    ai4 = top.ReshapeOp(T([N, vh, C, C]), attn_intra, shape=[N, vh, C, C], loc=loc(f"{p}ai4"), ip=ip).output
-    kdt4 = top.ReshapeOp(T([N, vh, d, C]), k_dec_t, shape=[N, vh, d, C], loc=loc(f"{p}kdect4"), ip=ip).output
-    gl4 = top.ReshapeOp(T([N, vh, 1, 1]), g_last_exp, shape=[N, vh, 1, 1], loc=loc(f"{p}gl4"), ip=ip).output
-
-    # Materialize 3D S so canonicalizer cannot fold rec0 back to 4D [1, vh, d, d]
-    S = top.MulConstOp(T([vh, d, d]), top.ReshapeOp(T([vh, d, d]), rec0, shape=[vh, d, d], loc=loc(f"{p}S0"), ip=ip).output, const_val=1.0, loc=loc(f"{p}S0m"), ip=ip).output
-    out_chunks = []
-    for c in range(N):
-        u_c = top.ReshapeOp(T([vh, C, d]), _sl(m, top, loc, [1, vh, C, d], u4, [c, 0, 0, 0], [c + 1, vh, C, d], f"{p}us{c}"), shape=[vh, C, d], loc=loc(f"{p}ur{c}"), ip=ip).output
-        w_c = top.ReshapeOp(T([vh, C, d]), _sl(m, top, loc, [1, vh, C, d], w4, [c, 0, 0, 0], [c + 1, vh, C, d], f"{p}ws{c}"), shape=[vh, C, d], loc=loc(f"{p}wr{c}"), ip=ip).output
-        qe_c = top.ReshapeOp(T([vh, C, d]), _sl(m, top, loc, [1, vh, C, d], qe4, [c, 0, 0, 0], [c + 1, vh, C, d], f"{p}qs{c}"), shape=[vh, C, d], loc=loc(f"{p}qr{c}"), ip=ip).output
-        ai_c = top.ReshapeOp(T([vh, C, C]), _sl(m, top, loc, [1, vh, C, C], ai4, [c, 0, 0, 0], [c + 1, vh, C, C], f"{p}as{c}"), shape=[vh, C, C], loc=loc(f"{p}ar{c}"), ip=ip).output
-        kdt_c = top.ReshapeOp(T([vh, d, C]), _sl(m, top, loc, [1, vh, d, C], kdt4, [c, 0, 0, 0], [c + 1, vh, d, C], f"{p}ks{c}"), shape=[vh, d, C], loc=loc(f"{p}kr{c}"), ip=ip).output
-        gl_c = top.ReshapeOp(T([vh, 1, 1]), _sl(m, top, loc, [1, vh, 1, 1], gl4, [c, 0, 0, 0], [c + 1, vh, 1, 1], f"{p}gs{c}"), shape=[vh, 1, 1], loc=loc(f"{p}gr{c}"), ip=ip).output
-
-        wq_c = top.ConcatOp(T([vh, 2 * C, d]), [w_c, qe_c], axis=1, loc=loc(f"{p}wqc{c}"), ip=ip).output
-        wqS = top.MatMulOp(T([vh, 2 * C, d]), wq_c, S, m.none_op, loc=loc(f"{p}wqS{c}"), ip=ip).output
-        ws = _sl(m, top, loc, [vh, C, d], wqS, [0, 0, 0], [vh, C, d], f"{p}wS{c}")
-        o_inter = _sl(m, top, loc, [vh, C, d], wqS, [0, C, 0], [vh, 2 * C, d], f"{p}oi{c}")
-        v_new = top.SubOp(T([vh, C, d]), [u_c, ws], loc=loc(f"{p}vn{c}"), ip=ip).output
-        o_intra = top.MatMulOp(T([vh, C, d]), ai_c, v_new, m.none_op, loc=loc(f"{p}oa{c}"), ip=ip).output
-        o_c = top.AddOp(T([vh, C, d]), [o_inter, o_intra], loc=loc(f"{p}oc{c}"), ip=ip).output
-        out_chunks.append(top.ReshapeOp(T([1, vh, C, d]), o_c, shape=[1, vh, C, d], loc=loc(f"{p}or{c}"), ip=ip).output)
-
-        kv_upd = top.MatMulOp(T([vh, d, d]), kdt_c, v_new, m.none_op, loc=loc(f"{p}kvu{c}"), ip=ip).output
-        S_dec = top.MulOp(T([vh, d, d]), [S, gl_c], loc=loc(f"{p}Sd{c}"), ip=ip).output
-        sn_name = f"{p}Sn_last" if c == N - 1 else f"{p}Sn{c}"
-        S = top.AddOp(T([vh, d, d]), [S_dec, kv_upd], loc=loc(sn_name), ip=ip).output
-
-    if N == 1:
-        out_r = top.PermuteOp(T([1, L, vh, d]), out_chunks[0], order=[0, 2, 1, 3], loc=loc(f"{p}or_out"), ip=ip).output
-    else:
-        out_4d = top.ConcatOp(T([N, vh, C, d]), out_chunks, axis=0, loc=loc(f"{p}ocat"), ip=ip).output
-        out_p = top.PermuteOp(T([N, C, vh, d]), out_4d, order=[0, 2, 1, 3], loc=loc(f"{p}op"), ip=ip).output
-        out_r = top.ReshapeOp(T([1, L, vh, d]), out_p, shape=[1, L, vh, d], loc=loc(f"{p}or_out"), ip=ip).output
-    S_out = top.ReshapeOp(T([1, vh, d, d]), S, shape=[1, vh, d, d], loc=loc(f"{p}Sout"), ip=ip).output
-    return out_r, S_out
-
-
-def emit_rope_explicit_L(m, tag, x, cos, sin, L, heads, rot_dim):
-    """Exact contiguous_halves RoPE without tpu.Rope LMEM overlap at L=2048."""
-    loc, _, top, _, _ = _mlir_env()
-    T, ip, half = m.get_tensor_type, m.insert_point, rot_dim // 2
-    x1 = _sl(m, top, loc, [1, L, heads, half], x, [0, 0, 0, 0], [1, L, heads, half], f"{tag}_x1")
-    x2 = _sl(m, top, loc, [1, L, heads, half], x, [0, 0, 0, half], [1, L, heads, rot_dim], f"{tag}_x2")
-    nx2 = top.MulConstOp(T([1, L, heads, half]), x2, const_val=-1.0, loc=loc(f"{tag}_nx2"), ip=ip).output
-    x_rot = top.ConcatOp(T([1, L, heads, rot_dim]), [nx2, x1], axis=3, loc=loc(f"{tag}_swap"), ip=ip).output
-    p1 = top.MulOp(T([1, L, heads, rot_dim]), [x, cos], loc=loc(f"{tag}_xc"), ip=ip).output
-    p2 = top.MulOp(T([1, L, heads, rot_dim]), [x_rot, sin], loc=loc(f"{tag}_xs"), ip=ip).output
-    return top.AddOp(T([1, L, heads, rot_dim]), [p1, p2], loc=loc(f"{tag}_out"), ip=ip).output
+    return gdn.emit_chunk(m, q, k, v, g, beta, rec0, gdn_consts, L, kh, vh, d, C, prefix,
+                          layout=gdn.GDN64)
 
 
 def emit_lin_layer_unified(m, lid, in0, in_conv, in_rec, cfg, lanes, L,
@@ -717,28 +557,6 @@ def emit_attn_layer_unified(m, lid, in0, cos, sin, mask_op, cfg, lanes, L,
     return res_out, k_cat, v, mixed
 
 
-def parse_final_mlir_weights(mlir_text: str):
-    """Extract (coeff_addr, coeff_size, weight_file, loc_map, weights_by_name, raw_lines_by_name)."""
-    m_ca = re.search(r"module\.coeff_addr\s*=\s*(\d+)\s*:\s*i64", mlir_text)
-    m_cs = re.search(r"module\.coeff_size\s*=\s*(\d+)\s*:\s*i64", mlir_text)
-    m_wf = re.search(r'module\.weight_file\s*=\s*"([^"]+)"', mlir_text)
-    if not (m_ca and m_cs and m_wf):
-        raise ValueError("Missing coeff_addr / coeff_size / weight_file in final.mlir")
-    locs = dict(re.findall(r"(#loc\d+)\s*=\s*loc\(\"([^\"]+)\"\)", mlir_text))
-    by_name, lines_by_name = {}, {}
-    for ln in mlir_text.splitlines():
-        if '"top.Weight"()' not in ln:
-            continue
-        m = re.search(r'->\s*tensor<([^,]+),\s*(\d+)\s*:\s*i64>\s*loc\((#loc\d+)\)', ln)
-        if not m:
-            continue
-        tshape, addr, lid = m.group(1), int(m.group(2)), m.group(3)
-        name = locs[lid]
-        by_name[name] = (tshape, addr)
-        lines_by_name[name] = (ln, tshape, addr, lid)
-    return int(m_ca.group(1)), int(m_cs.group(1)), m_wf.group(1), locs, by_name, lines_by_name
-
-
 def remap_final_mlir_to_stage(pf_mlir_path: Path, stage_mlir_path: Path, stage_npz_abs: str, out_mlir_path: Path):
     """Remap all top.Weight addresses in pf_mlir to stage_mlir's coeff_mem and inject unused
     stage weights into subfunc_0 so CreateCoeffMem writes a byte-identical coeff_mem blob."""
@@ -798,7 +616,7 @@ def _deploy_and_remap(sub: Path, mlir_text: str, net_name: str, qfile: Path,
     sub.mkdir(parents=True, exist_ok=True)
     (sub / f"{net_name}.mlir").write_text(mlir_text)
     tmp_bm = sub / f"{net_name}_raw.bmodel"
-    subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+    subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                     "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric",
                     "--quantize_table", str(qfile.resolve()), "--quant_input", "--quant_output",
                     "--model", str(tmp_bm.resolve())], cwd=sub, check=True)
@@ -818,52 +636,14 @@ def _deploy_and_remap(sub: Path, mlir_text: str, net_name: str, qfile: Path,
 
 
 def build_pf_gdn(ckpt: Path, out_dir: Path, lens=DEFAULT_GDN_LENS, chip="cv84x6", only_mlir=False):
-    """Build 1 shared weight-free 4-core static block-recursive GDN net (`qwen4_pf_gdn.bmodel`).
-
-    Supports small-L tail chunks (L=4 with C=4, L=16 with C=16) and large chunks (L=64/256 with C=64),
-    avoiding both 160MB DDR spills of unrolled L=2048 GDN and per-token step_one_qsa tail penalties.
-    """
-    final_bm = out_dir / "qwen4_pf_gdn.bmodel"
-    if not only_mlir and final_bm.exists():
-        return final_bm
-    loc, _, top, MLIRImporter, Platform = _mlir_env()
-    tc = json.loads((ckpt / "config.json").read_text())["text_config"]
-    kh, vh, hd = tc["linear_num_key_heads"], tc["linear_num_value_heads"], tc["linear_key_head_dim"]
-    target = resolve_chip(chip)
-    gdir = out_dir / "pf_gdn"
-    gdir.mkdir(parents=True, exist_ok=True)
-    bmodels, mlirs = [], []
-    for L in lens:
-        C = min(int(L), 64)
-        n_steps = int(math.log2(C))
-        sub = gdir / f"n{L}"
-        sub.mkdir(exist_ok=True)
-        in_sh = [[1, L, kh, hd], [1, L, kh, hd], [1, L, vh, hd], [1, L, vh], [1, L, vh], [1, vh, hd, hd],
-                 [C, C], [1, 1, C, C], [n_steps, 1, C, C], [1, 1, C, C]]
-        out_sh = [[1, L, vh, hd], [1, vh, hd, hd]]
-        with MLIRImporter(in_sh, out_sh, "qwen4_pf_gdn", Platform.LLM, ["F32"] * 10, weight_file="") as m:
-            q, k, v, g, beta, rec0 = [m.create_input_op(loc(n), i) for i, n in enumerate(["q", "k", "v", "g", "beta", "r0"])]
-            gc = tuple(m.create_input_op(loc(n), 6 + i) for i, n in enumerate(["tril_t", "tril_inc", "block_masks", "eye"]))
-            out, sout = emit_static_chunk_gdn(m, q, k, v, g, beta, rec0, gc, L, kh=kh, vh=vh, d=hd, C=C, prefix="gdn.")
-            m.create_return_op([out, sout])
-            mp = sub / "qwen4_pf_gdn.mlir"
-            mp.write_text(m.print_module())
-            mlirs.append(mp)
-        if not only_mlir:
-            bm = sub / "qwen4_pf_gdn.bmodel"
-            subprocess.run(["model_deploy.py", "--mlir", "qwen4_pf_gdn.mlir", "--chip", target, "--num_core", "4",
-                            "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric",
-                            "--quant_input", "--quant_output", "--model", str(bm.resolve())], cwd=sub, check=True)
-            bmodels.append(str(bm))
-    if only_mlir:
-        return mlirs
-    subprocess.run(["model_tool", "--combine", *bmodels, "-o", str(final_bm)], check=True)
-    return final_bm
+    return gdn.build_prefill(ckpt, out_dir, "qwen4_pf_gdn", lens, chip, only_mlir,
+                             layout=gdn.GDN64, chunk_size=64, keep_parts=True,
+                             quantization=("W4BF16", "--q_group_size", "128", "--q_symmetric"))
 
 
 def _render_pf_expert_mlp_mlir(M: int, hidden: int, inter: int, lanes: int, target: str,
                                net_name: str, count: int = 1) -> str:
-    """Render 4-core static IO_TAG Scheme-A `tpu.A16MatMul` expert MLP MLIR (1x or 2x paired).
+    """Render static IO_TAG Scheme-A `tpu.A16MatMul` expert MLP MLIR (1x or 2x paired).
 
     Directly consumes native `qwen4_stage_s` `coeff_mem` layouts (`gw/uw` [inter, hidden/2] ui8,
     `gs_raw/us_raw` [lanes, inter/lanes, hidden/128] bf16, `dw` [hidden, inter/2] ui8,
@@ -915,11 +695,11 @@ def _render_pf_expert_mlp_mlir(M: int, hidden: int, inter: int, lanes: int, targ
         body.append(f'    %{ds}_c = "tpu.Concat"(%zp_dn, %{ds}_r) {{axis = 3 : si32, do_relu = false, only_merge = false, relu_limit = -1.000000e+00 : f64}} : (tensor<{lanes}x{hl}x{gi}x1xbf16>, tensor<{lanes}x{hl}x{gi}x1xbf16>) -> tensor<{lanes}x{hl}x{gi}x2xbf16> loc("{ds}_c")')
         body.append(f'    %{ds} = "tpu.Reshape"(%{ds}_c) {{shape = [{lanes}, {hl}, {2 * gi}]}} : (tensor<{lanes}x{hl}x{gi}x2xbf16>) -> tensor<{lanes}x{hl}x{2 * gi}xbf16> loc("{ds}")')
 
-        body.append(f'    %g{sfx} = "tpu.A16MatMul"(%x{sfx}, %gw{sfx}, %gs{sfx}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("gate{sfx}")')
-        body.append(f'    %u{sfx} = "tpu.A16MatMul"(%x{sfx}, %uw{sfx}, %us{sfx}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("up{sfx}")')
+        body.append(f'    %g{sfx} = "tpu.A16MatMul"(%x{sfx}, %gw{sfx}, %gs{sfx}, %none, %none) {{dq_type = "NONE", {cv.multicore_attr()}q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("gate{sfx}")')
+        body.append(f'    %u{sfx} = "tpu.A16MatMul"(%x{sfx}, %uw{sfx}, %us{sfx}, %none, %none) {{dq_type = "NONE", {cv.multicore_attr()}q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("up{sfx}")')
         body.append(f'    %s{sfx} = "tpu.Active"(%g{sfx}) {{mode = #tpu<active_mode SILU>}} : (tensor<1x{M}x{inter}xbf16>) -> tensor<1x{M}x{inter}xbf16> loc("silu{sfx}")')
         body.append(f'    %h{sfx} = "tpu.Mul"(%s{sfx}, %u{sfx}) {{do_relu = false, is_scalar = false, multiplier = 1 : si32, quant_mode = #tpu<rq_mode MultiplierShift>, relu_limit = -1.000000e+00 : f64, rshift = 0 : si32}} : (tensor<1x{M}x{inter}xbf16>, tensor<1x{M}x{inter}xbf16>) -> tensor<1x{M}x{inter}xbf16> loc("mul{sfx}")')
-        body.append(f'    %y{sfx} = "tpu.A16MatMul"(%h{sfx}, %dw{sfx}, %ds{sfx}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{inter}xbf16>, tensor<{hidden}x{inter // 2}xui8>, tensor<{lanes}x{hl}x{2 * gi}xbf16>, none, none) -> tensor<1x{M}x{hidden}xbf16> loc("down{sfx}")')
+        body.append(f'    %y{sfx} = "tpu.A16MatMul"(%h{sfx}, %dw{sfx}, %ds{sfx}, %none, %none) {{dq_type = "NONE", {cv.multicore_attr()}q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{inter}xbf16>, tensor<{hidden}x{inter // 2}xui8>, tensor<{lanes}x{hl}x{2 * gi}xbf16>, none, none) -> tensor<1x{M}x{hidden}xbf16> loc("down{sfx}")')
 
     rets = ", ".join(f"%y{'' if count == 1 else k}" for k in range(count))
     ret_sig = ret_types[0] if count == 1 else f"({', '.join(ret_types)})"
@@ -929,7 +709,7 @@ def _render_pf_expert_mlp_mlir(M: int, hidden: int, inter: int, lanes: int, targ
     return (
         f'#loc = loc(unknown)\n'
         f'module @{net_name} attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
-        f'module.asymmetric = false, module.chip = "{target}", module.cores = 4 : i64, '
+        f'module.asymmetric = false, module.chip = "{target}", module.cores = {cv.num_core()} : i64, '
         f'module.devices = 1 : i64, module.high_precision = false, '
         f'module.inputs = [{in_attr}], module.mode = "W4BF16", '
         f'module.outputs = [{out_attr}], module.platform = "LLM", '
@@ -945,7 +725,7 @@ def _render_pf_expert_mlp_mlir(M: int, hidden: int, inter: int, lanes: int, targ
 
 def _render_pf_expert_mlp_packed_mlir(M: int, hidden: int, inter: int, lanes: int, target: str,
                                       net_name: str, count: int = 1) -> str:
-    """Render 4-core static IO_TAG pre-interleaved packed `tpu.A16MatMul` expert MLP MLIR (1x, 2x, or 4x).
+    """Render static IO_TAG pre-interleaved packed `tpu.A16MatMul` expert MLP MLIR (1x, 2x, or 4x).
 
     Uses 18 IOs for count=4 (<= 26 CV84X6 IO_TAG limit):
       inputs: x_all [count, M, hidden] bf16, plus for k=0..count-1:
@@ -996,11 +776,11 @@ def _render_pf_expert_mlp_packed_mlir(M: int, hidden: int, inter: int, lanes: in
         body.append(f'    %us{k} = "tpu.Reshape"(%us_sl{k}) {{shape = [{lanes}, {il}, {2 * gh}]}} : (tensor<1x{s_gu_elems}xbf16>) -> tensor<{lanes}x{il}x{2 * gh}xbf16> loc("us{k}")')
         body.append(f'    %ds_sl{k} = "tpu.Slice"(%s_gud{sfx}, %none, %none, %none, %none) {{axes = [], ends = [3, {s_gu_elems}], hasparamConvert_axes = [], offset = [2, 0], steps = [1, 1]}} : (tensor<3x{s_gu_elems}xbf16>, none, none, none, none) -> tensor<1x{s_gu_elems}xbf16> loc("ds_sl{k}")')
         body.append(f'    %ds{k} = "tpu.Reshape"(%ds_sl{k}) {{shape = [{lanes}, {hl}, {2 * gi}]}} : (tensor<1x{s_gu_elems}xbf16>) -> tensor<{lanes}x{hl}x{2 * gi}xbf16> loc("ds{k}")')
-        body.append(f'    %g{k} = "tpu.A16MatMul"({x_k}, %gw{sfx}, %gs{k}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("gate{k}")')
-        body.append(f'    %u{k} = "tpu.A16MatMul"({x_k}, %uw{sfx}, %us{k}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("up{k}")')
+        body.append(f'    %g{k} = "tpu.A16MatMul"({x_k}, %gw{sfx}, %gs{k}, %none, %none) {{dq_type = "NONE", {cv.multicore_attr()}q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("gate{k}")')
+        body.append(f'    %u{k} = "tpu.A16MatMul"({x_k}, %uw{sfx}, %us{k}, %none, %none) {{dq_type = "NONE", {cv.multicore_attr()}q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{hidden}xbf16>, tensor<{inter}x{hidden // 2}xui8>, tensor<{lanes}x{il}x{2 * gh}xbf16>, none, none) -> tensor<1x{M}x{inter}xbf16> loc("up{k}")')
         body.append(f'    %s{k} = "tpu.Active"(%g{k}) {{mode = #tpu<active_mode SILU>}} : (tensor<1x{M}x{inter}xbf16>) -> tensor<1x{M}x{inter}xbf16> loc("silu{k}")')
         body.append(f'    %h{k} = "tpu.Mul"(%s{k}, %u{k}) {{do_relu = false, is_scalar = false, multiplier = 1 : si32, quant_mode = #tpu<rq_mode MultiplierShift>, relu_limit = -1.000000e+00 : f64, rshift = 0 : si32}} : (tensor<1x{M}x{inter}xbf16>, tensor<1x{M}x{inter}xbf16>) -> tensor<1x{M}x{inter}xbf16> loc("mul{k}")')
-        body.append(f'    %y{k} = "tpu.A16MatMul"(%h{k}, %dw{sfx}, %ds{k}, %none, %none) {{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{inter}xbf16>, tensor<{hidden}x{inter // 2}xui8>, tensor<{lanes}x{hl}x{2 * gi}xbf16>, none, none) -> tensor<1x{M}x{hidden}xbf16> loc("down{k}")')
+        body.append(f'    %y{k} = "tpu.A16MatMul"(%h{k}, %dw{sfx}, %ds{k}, %none, %none) {{dq_type = "NONE", {cv.multicore_attr()}q_group_size = 128 : i64, sign = true, w_transpose = true, weight_bits = 4 : i64}} : (tensor<1x{M}x{inter}xbf16>, tensor<{hidden}x{inter // 2}xui8>, tensor<{lanes}x{hl}x{2 * gi}xbf16>, none, none) -> tensor<1x{M}x{hidden}xbf16> loc("down{k}")')
         y_vals.append(f"%y{k}")
 
     if count == 1:
@@ -1014,7 +794,7 @@ def _render_pf_expert_mlp_packed_mlir(M: int, hidden: int, inter: int, lanes: in
     return (
         f'#loc = loc(unknown)\n'
         f'module @{net_name} attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
-        f'module.asymmetric = false, module.chip = "{target}", module.cores = 4 : i64, '
+        f'module.asymmetric = false, module.chip = "{target}", module.cores = {cv.num_core()} : i64, '
         f'module.devices = 1 : i64, module.high_precision = false, '
         f'module.inputs = [{in_attr}], module.mode = "W4BF16", '
         f'module.outputs = [{out_attr}], module.platform = "LLM", '
@@ -1030,7 +810,7 @@ def _render_pf_expert_mlp_packed_mlir(M: int, hidden: int, inter: int, lanes: in
 
 def build_pf_expert_mlp(ckpt: Path, out_dir: Path, *, count: int = 1, lens=None,
                         packed_scales: bool = False, chip="cv84x6", only_mlir=False):
-    """Build weight-free 4-core static IO_TAG `qwen4_pf_expert_mlp` (count=1, 2, or 4)."""
+    """Build weight-free static IO_TAG `qwen4_pf_expert_mlp` (count=1, 2, or 4)."""
     if count == 4:
         packed_scales = True
     net_name = "qwen4_pf_expert_mlp" if count == 1 else f"qwen4_pf_expert_mlp_{count}x"
@@ -1109,7 +889,7 @@ def _compile_tpu_io_tag_bmodel(mlir_path: Path, bm_path: Path, cwd: Path, use_lg
 
 def build_pf_row_gather(ckpt: Path, out_dir: Path, lens=DEFAULT_PF_ROW_GATHER_LENS,
                         src_rows: int = 2048, chip="cv84x6", only_mlir=False):
-    """Build weight-free 4-core static IO_TAG `qwen4_pf_row_gather.bmodel` for MoE token gather.
+    """Build weight-free static IO_TAG `qwen4_pf_row_gather.bmodel` for MoE token gather.
 
     Gathers `R` rows (R in lens) from `src [src_rows, hidden] bf16` by `idx [R] si32` directly on TPU.
     """
@@ -1129,7 +909,7 @@ def build_pf_row_gather(ckpt: Path, out_dir: Path, lens=DEFAULT_PF_ROW_GATHER_LE
         mp.write_text(
             f'#loc = loc(unknown)\n'
             f'module @qwen4_pf_row_gather attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
-            f'module.asymmetric = false, module.chip = "{target}", module.cores = 4 : i64, '
+            f'module.asymmetric = false, module.chip = "{target}", module.cores = {cv.num_core()} : i64, '
             f'module.devices = 1 : i64, module.high_precision = false, '
             f'module.inputs = ["src", "idx"], module.mode = "BF16", '
             f'module.outputs = ["dst"], module.platform = "LLM", '
@@ -1160,7 +940,7 @@ def build_qsa_kv_gather(ckpt: Path, out_dir: Path,
                         arch_groups=DEFAULT_QSA_KV_GATHER_ARCH_GROUPS,
                         counts=DEFAULT_QSA_KV_GATHER_COUNTS,
                         chip="cv84x6", only_mlir=False):
-    """Build weight-free 4-core static IO_TAG `qwen4_qsa_kv_gather.bmodel` for QSA KV block gather.
+    """Build weight-free static IO_TAG `qwen4_qsa_kv_gather.bmodel` for QSA KV block gather.
 
     Each 4-token KV block is `[4, 2, 256] bf16 = 2048 bf16` (4 KiB).
     Multi-stage over `(G_arch, N)` (`G_arch in (2048..32768)`, `N in (513, 576)`) so lazily-grown
@@ -1184,7 +964,7 @@ def build_qsa_kv_gather(ckpt: Path, out_dir: Path,
             mp.write_text(
                 f'#loc = loc(unknown)\n'
                 f'module @qwen4_qsa_kv_gather attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
-                f'module.asymmetric = false, module.chip = "{target}", module.cores = 4 : i64, '
+                f'module.asymmetric = false, module.chip = "{target}", module.cores = {cv.num_core()} : i64, '
                 f'module.devices = 1 : i64, module.high_precision = false, '
                 f'module.inputs = ["k_arch", "v_arch", "idx"], module.mode = "BF16", '
                 f'module.outputs = ["k_sel", "v_sel"], module.platform = "LLM", '
@@ -1216,7 +996,7 @@ def build_qsa_kv_gather(ckpt: Path, out_dir: Path,
 
 
 def build_pf_hc_add(ckpt: Path, out_dir: Path, lens=DEFAULT_PREFILL_LENS, chip="cv84x6", only_mlir=False):
-    """Build 1 shared weight-free 4-core static HC residual add net (`qwen4_pf_hc_add.bmodel`).
+    """Build 1 shared weight-free static HC residual add net (`qwen4_pf_hc_add.bmodel`).
 
     Computes `res_out = res_in + minj * moe_out` entirely on TPU (~0.2ms for L=2048),
     avoiding any 32MB CPU<->TPU round-trip for the 4-lane hidden state.
@@ -1248,7 +1028,7 @@ def build_pf_hc_add(ckpt: Path, out_dir: Path, lens=DEFAULT_PREFILL_LENS, chip="
             mlirs.append(mp)
         if not only_mlir:
             bm = sub / "qwen4_pf_hc_add.bmodel"
-            subprocess.run(["model_deploy.py", "--mlir", "qwen4_pf_hc_add.mlir", "--chip", target, "--num_core", "4",
+            subprocess.run(["model_deploy.py", "--mlir", "qwen4_pf_hc_add.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                             "--quantize", "BF16", "--quant_input", "--quant_output",
                             "--model", str(bm.resolve())], cwd=sub, check=True)
             bmodels.append(str(bm))
@@ -1259,7 +1039,7 @@ def build_pf_hc_add(ckpt: Path, out_dir: Path, lens=DEFAULT_PREFILL_LENS, chip="
 
 
 def build_pf_fa(ckpt: Path, out_dir: Path, configs=DEFAULT_FA_CONFIGS, chip="cv84x6", only_mlir=False):
-    """Build 1 shared weight-free 4-core FAttentionOp net for multi-chunk causal & QSA sparse prefill."""
+    """Build 1 shared weight-free FAttentionOp net for multi-chunk causal & QSA sparse prefill."""
     final_bm = out_dir / "qwen4_pf_fa.bmodel"
     if not only_mlir and final_bm.exists():
         return final_bm
@@ -1291,7 +1071,7 @@ def build_pf_fa(ckpt: Path, out_dir: Path, configs=DEFAULT_FA_CONFIGS, chip="cv8
             mlirs.append(mp)
         if not only_mlir:
             bm = sub / "qwen4_pf_fa.bmodel"
-            subprocess.run(["model_deploy.py", "--mlir", "qwen4_pf_fa.mlir", "--chip", target, "--num_core", "4",
+            subprocess.run(["model_deploy.py", "--mlir", "qwen4_pf_fa.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                             "--quantize", "BF16", "--quant_input", "--quant_output",
                             "--model", str(bm.resolve())], cwd=sub, check=True)
             bmodels.append(str(bm))
@@ -1303,25 +1083,22 @@ def build_pf_fa(ckpt: Path, out_dir: Path, configs=DEFAULT_FA_CONFIGS, chip="cv8
 
 def _render_qsa_score_bf16_mlir(mq: int, gpad: int, ih: int, idim: int, target: str,
                                 bf16_output: bool = True) -> str:
-    """Render weight-free 4-core static IO_TAG MLIR for `qwen4_qsa_score` with 4-batch G_pad split.
+    """Split the key axis across logical workers, preserving the QSA group size.
 
-    Splits keys `[G_pad, idim]` along the G_pad axis as `[4, G_pad/4, idim]` so each core reads
-    only its 1/4 slice of keys (`sum_S2L / keys ~= 1.04x` vs 4.05x broadcast):
-    - `mq < 64` (Decode `mq=1` & small prefill tails): `q4 [4, mq*ih, idim] @ k4 [4, G/4, idim]^T`
-      keeps output rows contiguous along `G/4` (eliminates strided L2S and single-core ReduceSum,
-      ~3.7-3.9x faster at 64K-128K).
-    - `mq >= 64` (batched prefill `mq=64, 256`): `k4 [4, G/4, idim] @ q4 [4, mq*ih, idim]^T`
-      maximizes TIU utilization (~5.9x faster at `mq=256, G=20480`).
+    Short queries use Q @ K.T to keep score rows contiguous, while
+    prefill uses K @ Q.T. In both cases each key is read by one worker.
     """
-    assert gpad % 4 == 0, f"gpad {gpad} must be divisible by 4 for 4-core split"
-    g4 = gpad // 4
+    parts = cv.num_core()
+    if gpad % parts:
+        raise ValueError(f"Cannot split {gpad} groups across {parts} workers")
+    groups = gpad // parts
     scale = idim ** -0.5
     out_ty = "bf16" if bf16_output else "f32"
     out_name = "gmax" if bf16_output else "gmax_f32"
     lines = [
         "#loc = loc(unknown)",
         f'module @qwen4_qsa_score attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
-        f'module.asymmetric = false, module.chip = "{target}", module.cores = 4 : i64, '
+        f'module.asymmetric = false, module.chip = "{target}", module.cores = {cv.num_core()} : i64, '
         f'module.devices = 1 : i64, module.high_precision = false, '
         f'module.inputs = ["queries", "keys"], module.mode = "BF16", '
         f'module.outputs = ["{out_name}"], module.platform = "LLM", '
@@ -1331,8 +1108,8 @@ def _render_qsa_score_bf16_mlir(mq: int, gpad: int, ih: int, idim: int, target: 
         '    %none = "top.None"() : () -> none',
         f'    %q = "top.Input"(%arg0) : (tensor<{mq}x{ih}x{idim}xbf16>) -> tensor<{mq}x{ih}x{idim}xbf16> loc("queries")',
         f'    %k = "top.Input"(%arg1) : (tensor<{gpad}x{idim}xbf16>) -> tensor<{gpad}x{idim}xbf16> loc("keys")',
-        f'    %k4 = "tpu.Reshape"(%k) {{flatten_start_dim = -1 : i64, shape = [4, {g4}, {idim}]}} : '
-        f'(tensor<{gpad}x{idim}xbf16>) -> tensor<4x{g4}x{idim}xbf16> loc("k4")',
+        f'    %k4 = "tpu.Reshape"(%k) {{flatten_start_dim = -1 : i64, shape = [{parts}, {groups}, {idim}]}} : '
+        f'(tensor<{gpad}x{idim}xbf16>) -> tensor<{parts}x{groups}x{idim}xbf16> loc("k4")',
     ]
     mm_attrs = (
         '{do_relu = true, dq_type = "NONE", fuse_rq = false, hdim_is_batch = false, '
@@ -1344,56 +1121,56 @@ def _render_qsa_score_bf16_mlir(mq: int, gpad: int, ih: int, idim: int, target: 
     )
     if mq == 1:
         lines += [
-            f'    %q4 = "tpu.Tile"(%q, %none) {{tile = [4, 1, 1]}} : (tensor<1x{ih}x{idim}xbf16>, none) -> tensor<4x{ih}x{idim}xbf16> loc("q4")',
+            f'    %q4 = "tpu.Tile"(%q, %none) {{tile = [{parts}, 1, 1]}} : (tensor<1x{ih}x{idim}xbf16>, none) -> tensor<{parts}x{ih}x{idim}xbf16> loc("q4")',
             f'    %mm = "tpu.MatMul"(%q4, %k4, %none, %none, %none) {mm_attrs} : '
-            f'(tensor<4x{ih}x{idim}xbf16>, tensor<4x{g4}x{idim}xbf16>, none, none, none) -> tensor<4x{ih}x{g4}xbf16> loc("qk_relu")',
+            f'(tensor<{parts}x{ih}x{idim}xbf16>, tensor<{parts}x{groups}x{idim}xbf16>, none, none, none) -> tensor<{parts}x{ih}x{groups}xbf16> loc("qk_relu")',
             f'    %hsum = "tpu.Reduce"(%mm, %none, %none) {{axes = [1], is_scalar = false, keepdims = false, mode = "ReduceSum"}} : '
-            f'(tensor<4x{ih}x{g4}xbf16>, none, none) -> tensor<4x{g4}xbf16> loc("hsum")',
+            f'(tensor<{parts}x{ih}x{groups}xbf16>, none, none) -> tensor<{parts}x{groups}xbf16> loc("hsum")',
             f'    %sc = "tpu.MulConst"(%hsum) {{const_val = {scale!r} : f64, do_relu = false, is_scalar = false, '
             f'multiplier = 1 : si32, relu_limit = -1.000000e+00 : f64, rshift = 0 : si32}} : '
-            f'(tensor<4x{g4}xbf16>) -> tensor<4x{g4}xbf16> loc("scaled")',
+            f'(tensor<{parts}x{groups}xbf16>) -> tensor<{parts}x{groups}xbf16> loc("scaled")',
             f'    %out_bf16 = "tpu.Reshape"(%sc) {{flatten_start_dim = -1 : i64, shape = [{gpad}]}} : '
-            f'(tensor<4x{g4}xbf16>) -> tensor<{gpad}xbf16> loc("gmax")',
+            f'(tensor<{parts}x{groups}xbf16>) -> tensor<{gpad}xbf16> loc("gmax")',
         ]
     elif mq < 64:
         mq_ih = mq * ih
         lines += [
             f'    %q3 = "tpu.Reshape"(%q) {{flatten_start_dim = -1 : i64, shape = [1, {mq_ih}, {idim}]}} : '
             f'(tensor<{mq}x{ih}x{idim}xbf16>) -> tensor<1x{mq_ih}x{idim}xbf16> loc("q3")',
-            f'    %q4 = "tpu.Tile"(%q3, %none) {{tile = [4, 1, 1]}} : (tensor<1x{mq_ih}x{idim}xbf16>, none) -> tensor<4x{mq_ih}x{idim}xbf16> loc("q4")',
+            f'    %q4 = "tpu.Tile"(%q3, %none) {{tile = [{parts}, 1, 1]}} : (tensor<1x{mq_ih}x{idim}xbf16>, none) -> tensor<{parts}x{mq_ih}x{idim}xbf16> loc("q4")',
             f'    %mm = "tpu.MatMul"(%q4, %k4, %none, %none, %none) {mm_attrs} : '
-            f'(tensor<4x{mq_ih}x{idim}xbf16>, tensor<4x{g4}x{idim}xbf16>, none, none, none) -> tensor<4x{mq_ih}x{g4}xbf16> loc("qk_relu")',
-            f'    %r4 = "tpu.Reshape"(%mm) {{flatten_start_dim = -1 : i64, shape = [4, {mq}, {ih}, {g4}]}} : '
-            f'(tensor<4x{mq_ih}x{g4}xbf16>) -> tensor<4x{mq}x{ih}x{g4}xbf16> loc("r4")',
+            f'(tensor<{parts}x{mq_ih}x{idim}xbf16>, tensor<{parts}x{groups}x{idim}xbf16>, none, none, none) -> tensor<{parts}x{mq_ih}x{groups}xbf16> loc("qk_relu")',
+            f'    %r4 = "tpu.Reshape"(%mm) {{flatten_start_dim = -1 : i64, shape = [{parts}, {mq}, {ih}, {groups}]}} : '
+            f'(tensor<{parts}x{mq_ih}x{groups}xbf16>) -> tensor<{parts}x{mq}x{ih}x{groups}xbf16> loc("r4")',
             f'    %hsum = "tpu.Reduce"(%r4, %none, %none) {{axes = [2], is_scalar = false, keepdims = false, mode = "ReduceSum"}} : '
-            f'(tensor<4x{mq}x{ih}x{g4}xbf16>, none, none) -> tensor<4x{mq}x{g4}xbf16> loc("hsum")',
+            f'(tensor<{parts}x{mq}x{ih}x{groups}xbf16>, none, none) -> tensor<{parts}x{mq}x{groups}xbf16> loc("hsum")',
             f'    %sc = "tpu.MulConst"(%hsum) {{const_val = {scale!r} : f64, do_relu = false, is_scalar = false, '
             f'multiplier = 1 : si32, relu_limit = -1.000000e+00 : f64, rshift = 0 : si32}} : '
-            f'(tensor<4x{mq}x{g4}xbf16>) -> tensor<4x{mq}x{g4}xbf16> loc("scaled")',
+            f'(tensor<{parts}x{mq}x{groups}xbf16>) -> tensor<{parts}x{mq}x{groups}xbf16> loc("scaled")',
             f'    %gm = "tpu.Reduce"(%sc, %none, %none) {{axes = [1], is_scalar = false, keepdims = false, mode = "ReduceMax"}} : '
-            f'(tensor<4x{mq}x{g4}xbf16>, none, none) -> tensor<4x{g4}xbf16> loc("gmax4")',
+            f'(tensor<{parts}x{mq}x{groups}xbf16>, none, none) -> tensor<{parts}x{groups}xbf16> loc("gmax4")',
             f'    %out_bf16 = "tpu.Reshape"(%gm) {{flatten_start_dim = -1 : i64, shape = [{gpad}]}} : '
-            f'(tensor<4x{g4}xbf16>) -> tensor<{gpad}xbf16> loc("gmax")',
+            f'(tensor<{parts}x{groups}xbf16>) -> tensor<{gpad}xbf16> loc("gmax")',
         ]
     else:
         mq_ih = mq * ih
         lines += [
             f'    %q3 = "tpu.Reshape"(%q) {{flatten_start_dim = -1 : i64, shape = [1, {mq_ih}, {idim}]}} : '
             f'(tensor<{mq}x{ih}x{idim}xbf16>) -> tensor<1x{mq_ih}x{idim}xbf16> loc("q3")',
-            f'    %q4 = "tpu.Tile"(%q3, %none) {{tile = [4, 1, 1]}} : (tensor<1x{mq_ih}x{idim}xbf16>, none) -> tensor<4x{mq_ih}x{idim}xbf16> loc("q4")',
+            f'    %q4 = "tpu.Tile"(%q3, %none) {{tile = [{parts}, 1, 1]}} : (tensor<1x{mq_ih}x{idim}xbf16>, none) -> tensor<{parts}x{mq_ih}x{idim}xbf16> loc("q4")',
             f'    %mm = "tpu.MatMul"(%k4, %q4, %none, %none, %none) {mm_attrs} : '
-            f'(tensor<4x{g4}x{idim}xbf16>, tensor<4x{mq_ih}x{idim}xbf16>, none, none, none) -> tensor<4x{g4}x{mq_ih}xbf16> loc("qk_relu")',
-            f'    %r4 = "tpu.Reshape"(%mm) {{flatten_start_dim = -1 : i64, shape = [4, {g4}, {mq}, {ih}]}} : '
-            f'(tensor<4x{g4}x{mq_ih}xbf16>) -> tensor<4x{g4}x{mq}x{ih}xbf16> loc("r4")',
+            f'(tensor<{parts}x{groups}x{idim}xbf16>, tensor<{parts}x{mq_ih}x{idim}xbf16>, none, none, none) -> tensor<{parts}x{groups}x{mq_ih}xbf16> loc("qk_relu")',
+            f'    %r4 = "tpu.Reshape"(%mm) {{flatten_start_dim = -1 : i64, shape = [{parts}, {groups}, {mq}, {ih}]}} : '
+            f'(tensor<{parts}x{groups}x{mq_ih}xbf16>) -> tensor<{parts}x{groups}x{mq}x{ih}xbf16> loc("r4")',
             f'    %hsum = "tpu.Reduce"(%r4, %none, %none) {{axes = [3], is_scalar = false, keepdims = false, mode = "ReduceSum"}} : '
-            f'(tensor<4x{g4}x{mq}x{ih}xbf16>, none, none) -> tensor<4x{g4}x{mq}xbf16> loc("hsum")',
+            f'(tensor<{parts}x{groups}x{mq}x{ih}xbf16>, none, none) -> tensor<{parts}x{groups}x{mq}xbf16> loc("hsum")',
             f'    %sc = "tpu.MulConst"(%hsum) {{const_val = {scale!r} : f64, do_relu = false, is_scalar = false, '
             f'multiplier = 1 : si32, relu_limit = -1.000000e+00 : f64, rshift = 0 : si32}} : '
-            f'(tensor<4x{g4}x{mq}xbf16>) -> tensor<4x{g4}x{mq}xbf16> loc("scaled")',
+            f'(tensor<{parts}x{groups}x{mq}xbf16>) -> tensor<{parts}x{groups}x{mq}xbf16> loc("scaled")',
             f'    %gm = "tpu.Reduce"(%sc, %none, %none) {{axes = [2], is_scalar = false, keepdims = false, mode = "ReduceMax"}} : '
-            f'(tensor<4x{g4}x{mq}xbf16>, none, none) -> tensor<4x{g4}xbf16> loc("gmax4")',
+            f'(tensor<{parts}x{groups}x{mq}xbf16>, none, none) -> tensor<{parts}x{groups}xbf16> loc("gmax4")',
             f'    %out_bf16 = "tpu.Reshape"(%gm) {{flatten_start_dim = -1 : i64, shape = [{gpad}]}} : '
-            f'(tensor<4x{g4}xbf16>) -> tensor<{gpad}xbf16> loc("gmax")',
+            f'(tensor<{parts}x{groups}xbf16>) -> tensor<{gpad}xbf16> loc("gmax")',
         ]
     if not bf16_output:
         lines.append(
@@ -1410,7 +1187,7 @@ def _render_qsa_score_bf16_mlir(mq: int, gpad: int, ih: int, idim: int, target: 
 def build_qsa_score(ckpt: Path, out_dir: Path, configs=DEFAULT_QSA_SCORE_CONFIGS,
                     bf16_input: bool = False, bf16_output: bool = False,
                     chip="cv84x6", only_mlir=False):
-    """Build weight-free 4-core static `qwen4_qsa_score.bmodel` for QSA Decode (mq=1) and Prefill block scoring.
+    """Build weight-free static `qwen4_qsa_score.bmodel` for QSA Decode (mq=1) and Prefill block scoring.
 
     For each `(mq, G_pad)`:
       queries [mq, 4, 128] (bf16 if bf16_input else f32), keys [G_pad, 128] (bf16 if bf16_input else f32)
@@ -1471,7 +1248,7 @@ def build_qsa_score(ckpt: Path, out_dir: Path, configs=DEFAULT_QSA_SCORE_CONFIGS
             mlirs.append(mp)
         if not only_mlir:
             bm = sub / "qwen4_qsa_score.bmodel"
-            cmd = ["model_deploy.py", "--mlir", "qwen4_qsa_score.mlir", "--chip", target, "--num_core", "4",
+            cmd = ["model_deploy.py", "--mlir", "qwen4_qsa_score.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                    "--quantize", "BF16"]
             if bf16_output:
                 cmd.append("--quant_output")
@@ -1487,7 +1264,7 @@ def build_qsa_score(ckpt: Path, out_dir: Path, configs=DEFAULT_QSA_SCORE_CONFIGS
 def build_qsa_group_batched(ckpt: Path, layer: int, out_dir: Path, batch_lens=(4, 256),
                             bf16_io: bool = False, emit_q1: bool = False,
                             chip="cv84x6", only_mlir=False):
-    """Build multi-stage 4-core `qsa_group_{layer}.bmodel` (Stage 0: N=4 exact ABI, Stage 1: N=256 batched,
+    """Build multi-stage `qsa_group_{layer}.bmodel` (Stage 0: N=4 exact ABI, Stage 1: N=256 batched,
     optional Stage 2: N=1 lightweight Q-only decode stage for grp_row in {0,1,2}) with zero-duplication
     BF16 weight sharing across all stages."""
     net_name = f"qsa_group_{layer}"
@@ -1580,7 +1357,7 @@ def build_qsa_group_batched(ckpt: Path, layer: int, out_dir: Path, batch_lens=(4
             mlirs.append(mp)
         if not only_mlir:
             bm = sub / f"{net_name}.bmodel"
-            cmd = ["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+            cmd = ["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                    "--quantize", "BF16"]
             if bf16_io:
                 cmd += ["--quant_input", "--quant_output"]
@@ -1630,7 +1407,7 @@ def build_qsa_group_batched(ckpt: Path, layer: int, out_dir: Path, batch_lens=(4
             mlirs.append(mp1)
         if not only_mlir:
             bm1_raw = sub1 / f"{net_name}_raw.bmodel"
-            cmd = ["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+            cmd = ["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                    "--quantize", "BF16"]
             if bf16_io:
                 # Match Stage 0/1 exact input ABI: hidden=bf16, cos/sin=f32
@@ -1661,31 +1438,8 @@ def add_expert_weights_split2(wd: dict, r, prefix: str, p: str, ne: int,
                               hidden: int, inter: int, lanes: int, pack_fn):
     """Pack MoE experts into 2 splits of intermediate=inter//2 (256) each for bit-exact L=1 & L>=64."""
     assert inter % 2 == 0 and (inter // 2) <= 256, f"split2 expects inter//2 <= 256, got {inter}"
-    smi = inter // 2
     gu, dn = r.pt(prefix + "mlp.experts.gate_up_proj"), r.pt(prefix + "mlp.experts.down_proj")
-    for sp in range(2):
-        lo, hi = sp * smi, (sp + 1) * smi
-        for proj, od, idim in [("gate", smi, hidden), ("up", smi, hidden), ("down", hidden, smi)]:
-            packed = np.empty((ne, od, idim // 2), dtype=np.uint8)
-            scales = np.empty((ne, od, idim // 128), dtype=np.float32)
-            for e in range(ne):
-                if proj == "gate":
-                    mat = gu[e, lo:hi, :]
-                elif proj == "up":
-                    mat = gu[e, inter + lo:inter + hi, :]
-                else:
-                    mat = dn[e, :, lo:hi]
-                packed[e], scales[e] = pack_fn(mat)
-            zeros = np.full((ne, od, idim // 256), 0x88, dtype=np.uint8)
-            if proj == "down":
-                scales = np.ascontiguousarray(scales.transpose(0, 2, 1))
-                zeros = np.ascontiguousarray(zeros.transpose(0, 2, 1))
-            else:
-                reorder = lambda x: np.ascontiguousarray(
-                    x.reshape(ne, -1, lanes, x.shape[-1]).transpose(0, 2, 1, 3).reshape(ne, lanes, -1))
-                scales, zeros = reorder(scales), reorder(zeros)
-            b = f"{p}exp_s{sp}_{proj}"
-            wd[b + ".qweight"], wd[b + ".scales"], wd[b + ".qzeros"] = packed, scales, zeros
+    ops.pack_stacked(wd, p, ne, hidden, inter, lanes, gu, dn, pack_fn, splits=2)
 
 
 def verify_stage_expert_coeff_order(stage_final_path: Path, base_layer: int):
@@ -1808,13 +1562,7 @@ def build_stage_batched(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 
     acc_bm.unlink(missing_ok=True)
 
     def fold_bmodel(bm_path: Path):
-        if not acc_bm.exists():
-            bm_path.replace(acc_bm)
-        else:
-            tmp_acc = sdir / "_acc_tmp.bmodel"
-            subprocess.run(["model_tool", "--combine", str(acc_bm), str(bm_path), "-o", str(tmp_acc)], check=True)
-            bm_path.unlink(missing_ok=True)
-            tmp_acc.replace(acc_bm)
+        _fold_bmodel(acc_bm, bm_path, sdir)
 
     # 1. Build 4-layer fused Decode `qwen4_stage_{s}` across KV windows (64, 128, 512, 2304).
     # Pack c0,c1,c2 into a single [3, 4, 8192] tensor so even stage_0 (with PLE) has 18 <= 20 IOs
@@ -1852,7 +1600,7 @@ def build_stage_batched(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 
             mlirs.append(mp)
         if not only_mlir:
             bm = sub / f"{net_name}.bmodel"
-            subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+            subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                             "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric", "--quantize_table",
                             "../q.txt", "--quant_input", "--quant_output", "--model", f"{net_name}.bmodel"], cwd=sub, check=True)
             fold_bmodel(bm)
@@ -2073,16 +1821,6 @@ def _add_attn_post_weights(wd, q_lines, r, alid, cfg, lanes, w8hc):
     q_lines.extend(f"L{alid:02d}.{op} {tp}\n" for op, tp in ops)
 
 
-def _fold_bmodel(acc_bm: Path, bm_path: Path, work_dir: Path):
-    if not acc_bm.exists():
-        bm_path.replace(acc_bm)
-    else:
-        tmp_acc = work_dir / "_acc_tmp.bmodel"
-        subprocess.run(["model_tool", "--combine", str(acc_bm), str(bm_path), "-o", str(tmp_acc)], check=True)
-        bm_path.unlink(missing_ok=True)
-        tmp_acc.replace(acc_bm)
-
-
 def _build_and_fold_lin_prefill(lid: int, sdir: Path, q_txt: Path, stage_final: Path, stage_npz: str,
                                 acc_bm: Path, cfg: dict, prefill_lens, target: str, only_mlir: bool, mlirs: list, *,
                                 router_topk=emit_iter_topk_L, prefill_conv=None):
@@ -2252,7 +1990,7 @@ def build_shift_head(ckpt: Path, out_dir: Path, prefill_lens=DEFAULT_PREFILL_LEN
     stage_final, stage_npz = None, None
     if not only_mlir:
         bm = sub / f"{net_name}.bmodel"
-        subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+        subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                         "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric", "--quantize_table",
                         "../q.txt", "--quant_input", "--quant_output", "--model", f"{net_name}.bmodel"], cwd=sub, check=True)
         _fold_bmodel(acc_bm, bm, sdir)
@@ -2358,7 +2096,7 @@ def build_shift_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=(64, 12
             mlirs.append(mp)
         if not only_mlir:
             bm = sub / f"{net_name}.bmodel"
-            subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+            subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                             "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric", "--quantize_table",
                             "../q.txt", "--quant_input", "--quant_output", "--model", f"{net_name}.bmodel"], cwd=sub, check=True)
             _fold_bmodel(acc_bm, bm, sdir)
@@ -2440,7 +2178,7 @@ def build_shift_tail(ckpt: Path, out_dir: Path, windows=(64, 128, 512, 2304),
             mlirs.append(mp)
         if not only_mlir:
             bm = sub / f"{net_name}.bmodel"
-            subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", "4",
+            subprocess.run(["model_deploy.py", "--mlir", f"{net_name}.mlir", "--chip", target, "--num_core", str(cv.num_core()),
                             "--quantize", "W4BF16", "--q_group_size", "128", "--q_symmetric", "--quantize_table",
                             "../q.txt", "--quant_input", "--quant_output", "--model", f"{net_name}.bmodel"], cwd=sub, check=True)
             _fold_bmodel(acc_bm, bm, sdir)
@@ -2656,7 +2394,7 @@ def render_decode_fa(win: int, chip: str) -> str:
     lines = [
         "#loc = loc(unknown)",
         f'module @{name} attributes {{module.FLOPs = 0 : i64, module.addr_mode = "io_tag", '
-        f'module.asymmetric = false, module.chip = "{chip}", module.cores = 4 : i64, '
+        f'module.asymmetric = false, module.chip = "{chip}", module.cores = {cv.num_core()} : i64, '
         'module.devices = 1 : i64, module.high_precision = false, module.inputs = ["q","k","v","mask"], '
         'module.mode = "W4BF16", module.outputs = ["y_all"], module.platform = "LLM", '
         'module.q_group_size = 128 : i64, module.q_symmetric = true, module.state = "TPU_REORDERED", '
@@ -2669,7 +2407,7 @@ def render_decode_fa(win: int, chip: str) -> str:
     lines += [
         '    %y = "tpu.FAttention"(%q, %k, %v, %mask, %none) {batch = 1 : i64, dim = 256 : i64, '
         f'keep_dims = false, kv_head = 2 : i64, mask_size = 0 : si32, mk = {win} : i64, mq = 1 : i64, '
-        f'multicore = true, q_head = 16 : i64, scale = 6.250000e-02 : f64}} : ({", ".join(inputs)}, '
+        f'{cv.multicore_attr()}q_head = 16 : i64, scale = 6.250000e-02 : f64}} : ({", ".join(inputs)}, '
         f'none) -> {output} loc("y_all")',
         f'    return %y : {output}',
         '  }',

@@ -16,7 +16,9 @@ import torch
 
 if __package__:
     from . import Qwen3EmbedFused4Core as aux
+    from . import cv84x6 as cv
 else:
+    import cv84x6 as cv
     import Qwen3EmbedFused4Core as aux
 
 dense = aux.dense
@@ -134,4 +136,6 @@ def build(args):
 
 
 if __name__ == "__main__":
-    build(aux.options(("BF16", "W8BF16", "MIXED")))
+    args = aux.options(("BF16", "W8BF16", "MIXED"))
+    with cv.target(args.num_core):
+        build(args)

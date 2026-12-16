@@ -15,6 +15,9 @@ import torch
 
 from llm import Qwen3_6MoeFused4Core as q
 from llm import Qwen3_6MoeUpgrade as upgrade
+from llm import cv84x6 as cv
+from llm import cv84x6_bmodel as bm
+from llm import cv84x6_kernels as kernels
 
 
 def expert_bank(weights, path):
@@ -67,7 +70,7 @@ def build(checkpoint, dest, scratch):
                 codegen_env=env if router else None,
             )
             if router:
-                upgrade._check_calls(folder, "qwen36_router", 1)
+                kernels.check_calls(folder, "qwen36_router", 1)
             upgrade._inventory(path)
         return path
 
@@ -96,7 +99,7 @@ def build(checkpoint, dest, scratch):
                 rank.append(
                     compile_graph(name, m, {k: v for k, v in wd.items() if "topk_" in k}, [], router=static)
                 )
-    upgrade._combine(rank, dest / "rank.bmodel")
+    bm.combine(rank, dest / "rank.bmodel")
 
     hidden, conv, state = [1, 1, 2048], [1, 4, 8192], [1, 32, 128, 128]
     with graph("routed", [hidden, [1, 1, 8]], [[1, 8, 2048]], ["F32", "INT32"]) as m:
@@ -166,13 +169,13 @@ def prefill_probe(reader, layer, cfg, root, output, env):
         q._run_tpuc_w4bf16(sub, name, qt, "bm1684x2", out_bm=path, bmodel_only=False, codegen_env=env)
         upgrade._inventory(path)
         if env:
-            upgrade._check_calls(sub, "qwen36_router", 1)
+            kernels.check_calls(sub, "qwen36_router", 1)
         stages.append(path)
-    upgrade._combine(stages, output / (name + ".bmodel"))
+    bm.combine(stages, output / (name + ".bmodel"))
 
 
 def roof(dest, scratch):
-    """Calibrate the four-core bandwidth and BF16 MM2 compute ceilings."""
+    """Calibrate bandwidth at the selected core count and BF16 MM2 compute ceilings."""
     env = upgrade._kernel_env(scratch / "plugin", kernels=("roof",))
     bank, tile, result = "4x128x512x1024", "4x512x1024", "4x512x256"
     paths, profiles = [], {}
@@ -187,13 +190,13 @@ def roof(dest, scratch):
         name = "roof_" + op
         x = [(f"x{i}", f"tensor<{shape}xbf16>") for i, shape in enumerate(shapes)]
         y = [("y", f"tensor<{output}xbf16>")]
-        graph = upgrade._custom_mlir(name, "roof", x, y)
+        graph = kernels.custom_mlir(name, "roof", x, y)
         sub = scratch / name
-        path = upgrade._custom_stage(sub, name, graph, "roof", len(x), 1, env)
+        path = kernels.custom_stage(sub, name, graph, "roof", len(x), 1, env)
         upgrade._inventory(path)
-        profiles[name] = upgrade.compile_profile(sub)
+        profiles[name] = kernels.compile_profile(sub)
         paths.append(path)
-    upgrade._combine(paths, dest / "roof.bmodel")
+    bm.combine(paths, dest / "roof.bmodel")
     (dest / "roof.json").write_text(json.dumps(profiles, indent=2) + "\n")
 
 
@@ -203,20 +206,22 @@ def main():
     parser.add_argument("--roof-only", action="store_true", help="Build only the hardware probes")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--scratch", type=Path)
+    cv.add_core_argument(parser)
     args = parser.parse_args()
-    if not args.roof_only and args.checkpoint is None:
-        parser.error("--checkpoint is required unless using --roof-only")
-    checkpoint = args.checkpoint.resolve() if args.checkpoint else None
-    dest = args.output.resolve()
-    scratch = (args.scratch or dest.parent).resolve()
-    if checkpoint and (scratch.is_relative_to(checkpoint) or dest.is_relative_to(checkpoint)):
-        raise ValueError("Use separate build directories outside the checkpoint")
-    scratch.mkdir(parents=True, exist_ok=True)
-    dest.mkdir(parents=True)
-    with tempfile.TemporaryDirectory(dir=scratch) as tmp:
-        if not args.roof_only:
-            build(checkpoint, dest, Path(tmp))
-        roof(dest, Path(tmp))
+    with cv.target(args.num_core):
+        if not args.roof_only and args.checkpoint is None:
+            parser.error("--checkpoint is required unless using --roof-only")
+        checkpoint = args.checkpoint.resolve() if args.checkpoint else None
+        dest = args.output.resolve()
+        scratch = (args.scratch or dest.parent).resolve()
+        if checkpoint and (scratch.is_relative_to(checkpoint) or dest.is_relative_to(checkpoint)):
+            raise ValueError("Use separate build directories outside the checkpoint")
+        scratch.mkdir(parents=True, exist_ok=True)
+        dest.mkdir(parents=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+            if not args.roof_only:
+                build(checkpoint, dest, Path(tmp))
+            roof(dest, Path(tmp))
 
 
 if __name__ == "__main__":
