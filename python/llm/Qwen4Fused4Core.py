@@ -419,13 +419,17 @@ def build_stage(stage_idx: int, ckpt: Path, out_dir: Path, windows=DEFAULT_WINDO
     return final_bm
 
 
+def _lm_precision(quantize: str) -> str:
+    if not isinstance(quantize, str) or quantize.upper() not in ("BF16", "W8BF16", "W4BF16"):
+        raise ValueError(f"Unsupported lm_head_quantize mode: {quantize}")
+    return quantize.upper()
+
+
 def build_lm_head(ckpt: Path, out_dir: Path, chip="cv84x6", only_mlir=False, *, batch=1, quantize="BF16"):
-    """Share the four vocab slabs while keeping one ArgMax per lane and slab."""
+    """Share vocab slabs while keeping one ArgMax per lane and slab."""
     if batch not in range(1, 9):
         raise ValueError("Qwen4 static decode widths must be in [1, 8]")
-    q_up = quantize.upper()
-    if q_up not in ("BF16", "W8BF16", "W4BF16"):
-        raise ValueError(f"Unsupported lm_head quantize mode: {quantize}")
+    q_up = _lm_precision(quantize)
     name = "qwen4_lm_head" if batch == 1 else f"qwen4_cb_lm_head_b{batch}"
     loc, StringAttr, top, MLIRImporter, Platform = _mlir_env()
     final_bm = out_dir / f"{name}.bmodel"
@@ -706,7 +710,8 @@ def build_auxiliary_parts(ckpt: Path, out_dir: Path, *, capacity=2304, grid=DEFA
 def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
                 windows=DEFAULT_WINDOWS, prebuilt_dir=None, model_name="model.bmodel",
                 cpu_ple=False, embed_layout=None, batched_prefill=False, shift_stage=False,
-                prefill_lens=DEFAULT_PREFILL_LENS):
+                prefill_lens=DEFAULT_PREFILL_LENS, lm_quantize="BF16"):
+    lm_quantize = _lm_precision(lm_quantize)
     if shift_stage:
         batched_prefill = True
     cfg = json.loads((ckpt / "config.json").read_text())
@@ -733,7 +738,7 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
         "num_core": cv.num_core(),
         "model": final_model.name, "capacity": capacity, "tile": 1, "grid": list(grid),
         "logits_slab": cfg["text_config"]["vocab_size"] // cv.num_core(), "indexer": "tpu-qsa-fused4",
-        "stages": num_stages, "windows": list(windows),
+        "stages": num_stages, "windows": list(windows), "lm_head_quantize": lm_quantize,
         "network_count": net_count, "ple_layout": ple_layout, "lm_head_argmax": True,
     }
     if batched_prefill:
@@ -820,7 +825,8 @@ def build_all(ckpt: Path, out_dir: Path, *, chip="cv84x6", capacity=2304, window
     return out_dir if only_mlir else combine_all(out_dir, ckpt, capacity=capacity, grid=grid, windows=windows,
                                                  prebuilt_dir=prebuilt_dir, model_name=model_name, cpu_ple=cpu_ple,
                                                  embed_layout=embed_layout, batched_prefill=batched_prefill,
-                                                 shift_stage=shift_stage, prefill_lens=prefill_lens)
+                                                 shift_stage=shift_stage, prefill_lens=prefill_lens,
+                                                 lm_quantize=lm_quantize)
 
 
 class Qwen4Fused4CoreConverter:
@@ -892,7 +898,12 @@ def build_decode_batches(
 
     manifest = json.loads((volume.parent / "model-manifest.json").read_text())
     cv.check_base(manifest)
-    manifest["num_core"] = cv.num_core()
+    # The original 141-network manifest did not record the LM precision.
+    # The coefficient checks below still protect extensions of those volumes.
+    lm_quantize = _lm_precision(lm_quantize)
+    if _lm_precision(manifest.get("lm_head_quantize", lm_quantize)) != lm_quantize:
+        raise ValueError("lm_head_quantize must match the base volume")
+    manifest.update(num_core=cv.num_core(), lm_head_quantize=lm_quantize)
     if (
         manifest.get("model") != volume.name
         or manifest.get("network_count") != 141
@@ -1072,7 +1083,7 @@ def main():
             combine_all(args.out_dir, args.model_path, capacity=args.capacity, windows=windows,
                         prebuilt_dir=args.prebuilt_dir, model_name=args.model_name, cpu_ple=args.cpu_ple,
                         embed_layout=args.embed_layout, batched_prefill=args.batched_prefill,
-                        shift_stage=args.shift_stage, prefill_lens=prefill_lens)
+                        shift_stage=args.shift_stage, prefill_lens=prefill_lens, lm_quantize=args.lm_quantize)
         else:
             build_all(args.model_path, args.out_dir, chip=args.chip, capacity=args.capacity,
                       windows=windows, prebuilt_dir=args.prebuilt_dir, lm_quantize=args.lm_quantize,

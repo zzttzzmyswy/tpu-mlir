@@ -82,6 +82,7 @@ from llm.Qwen4Fused4Core import (
     Qwen4Fused4CoreConverter,
     _resolve_prebuilt,
     add_expert_weights,
+    build_decode_batches,
     combine_all,
     expected_network_names,
     export_embed_bf16_bin,
@@ -288,11 +289,12 @@ class Qwen4Fused4CoreTest(unittest.TestCase):
                  mock.patch("llm.Qwen4Fused4Core.subprocess.check_output",
                             return_value="net 0: [test] static\nstage 0, core num: 4\nhost mem size: 0"):
                 final = combine_all(out_dir, ckpt, capacity=131072, windows=stage_windows(131072),
-                                    prebuilt_dir=[cache_a, cache_b], model_name=custom_name)
+                                    prebuilt_dir=[cache_a, cache_b], model_name=custom_name, lm_quantize="W8BF16")
                 self.assertEqual(final, out_dir / custom_name)
                 self.assertIn(str(out_dir / custom_name), run_mock.call_args.args[0])
             manifest = json.loads((out_dir / "model-manifest.json").read_text())
             self.assertEqual(manifest["model"], custom_name)
+            self.assertEqual(manifest["lm_head_quantize"], "W8BF16")
             self.assertEqual(manifest["capacity"], 131072)
             self.assertEqual(manifest["windows"], list(DEFAULT_WINDOWS))
             self.assertEqual(manifest["network_count"], 61)
@@ -1041,6 +1043,10 @@ class Qwen4AuxGraphsTest(unittest.TestCase):
                             cpu_ple=True, shift_stage=True)
             manifest = json.loads((out_dir / "model-manifest.json").read_text())
             self.assertEqual(manifest["network_count"], 141)
+            self.assertEqual(manifest["lm_head_quantize"], "BF16")
+            with self.assertRaisesRegex(ValueError, "lm_head_quantize"):
+                build_decode_batches(ckpt, root / "extend", out_dir / manifest["model"],
+                                     cache, "cb.bmodel", "cv84x6", lm_quantize="W4BF16")
             self.assertTrue(manifest["qsa_score_bf16_out"])
             self.assertTrue(manifest["qsa_group_q1_stage"])
             self.assertEqual(manifest["qsa_kv_gather_counts"], [4, 8, 16, 32, 64, 513, 576])
