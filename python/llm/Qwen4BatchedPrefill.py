@@ -19,7 +19,7 @@ Key architectural properties:
 """
 from llm import cv84x6 as cv
 from llm import cv84x6_gdn as gdn
-from llm.cv84x6_bmodel import fold_bmodel as _fold_bmodel
+from llm.cv84x6_bmodel import check_static, fold_bmodel as _fold_bmodel, read_header
 from llm.cv84x6_graph import (
     parse_final_mlir_weights,
     mlir_env as _mlir_env,
@@ -1212,6 +1212,14 @@ def build_qsa_score(ckpt: Path, out_dir: Path, configs=DEFAULT_QSA_SCORE_CONFIGS
             if not only_mlir:
                 bm = sub / "qwen4_qsa_score.bmodel"
                 _compile_tpu_io_tag_bmodel(mp, bm, sub, use_lg=True)
+                # Layer grouping can collapse a short prefill to one core
+                # (64 queries, 1024 keys on two cores in 1.30.2). Recompile
+                # that stage from the same MLIR, keeping the requested split.
+                net, = read_header(bm)[2]
+                if net.Parameter(0).CoreNum() != cv.num_core():
+                    _compile_tpu_io_tag_bmodel(mp, bm, sub)
+                    net, = read_header(bm)[2]
+                check_static(net)
                 bmodels.append(str(bm))
         if only_mlir:
             return mlirs

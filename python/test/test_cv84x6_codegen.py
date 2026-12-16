@@ -3,6 +3,7 @@
 Run inside the export image with a private executable TMPDIR and the
 checkout's python/ first on PYTHONPATH. No board or model download.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -89,6 +90,25 @@ class CodegenTest(unittest.TestCase):
                     16, 20480, 4, 128, "bm1684x2", bf16_output=True))
                 qsa.pf._compile_tpu_io_tag_bmodel(source, model, sub)
                 self.check_stage(model)
+
+    def test_qsa_score_ladder(self):
+        # Exercise the actual layer grouping and combined model, including
+        # the short 64-query prefill bucket that can lose its second core.
+        cfg = {"text_config": {"indexer_n_heads": 4, "indexer_head_dim": 128}}
+        (self.work / "config.json").write_text(json.dumps(cfg))
+        configs = qsa.pf.DEFAULT_QSA_SCORE_CONFIGS
+        self.assertIn((64, 1024), configs)
+        for count in cv.CORE_COUNTS:
+            with self.subTest(count=count), cv.target(count):
+                sub = self.work / str(count)
+                model = qsa.pf.build_qsa_score(self.work, sub, bf16_input=True, bf16_output=True)
+                _, _, (net,) = bm.read_header(model)
+                self.assertEqual(net.ParameterLength(), len(configs))
+                bm.check_static(net)
+                for i, (mq, groups) in enumerate(configs):
+                    stage = net.Parameter(i)
+                    self.assertEqual(stage.InputTensor(0).Shape(0).Dim(0), mq)
+                    self.assertEqual(stage.InputTensor(1).Shape(0).Dim(0), groups)
 
 
 if __name__ == "__main__":
