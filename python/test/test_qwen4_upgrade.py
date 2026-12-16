@@ -1,5 +1,6 @@
 """Lossless Qwen4 upgrade contracts. No model, board or compiler process required."""
 
+import json
 import struct
 import tempfile
 import unittest
@@ -45,6 +46,59 @@ class UpgradeTest(unittest.TestCase):
                 self.assertIn(batch, new)
                 self.assertEqual(batch in base, width in (2, 4))
         self.assertNotIn("qwen4_cb_lm_head_b9", new)
+
+    def test_narrow_shifted_cpu_ple_never_packages_hau(self):
+        from llm import Qwen4Fused4Core as fused
+        cfg = {
+            "text_config": {"layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 10,
+                            "vocab_size": 248320},
+            "vision_config": {"depth": 27},
+        }
+        approved = upgrade.network_names(cfg, upgraded=True)
+        for count in (1, 2, 4):
+            with self.subTest(count=count), upgrade.cv.target(count), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root / "config.json").write_text(json.dumps(cfg))
+                legacy = count == 4
+                parts = fused.expected_network_names(cfg, "cpu_w4", embed_layout="cpu_bf16",
+                                                     rope_layout="cpu", vision_prep="cpu", shift_stage=True)
+                self.assertEqual("qsa_select" in parts, legacy)
+                self.assertIn("qwen4_qsa_kv_gather", parts)
+                self.assertIn("qsa_select", fused.expected_network_names(cfg, "cpu_w4"))
+                for name in [*parts, "qsa_select"]:  # Also exercise a stale prebuilt selector.
+                    (root / (name + ".bmodel")).touch()
+                out = root / "volume"
+                out.mkdir()
+                info = f"net 0: [test] static\nstage 0, core num: {count}\nhost mem size: 0"
+                with mock.patch.object(fused.subprocess, "run") as run, mock.patch.object(
+                        fused.subprocess, "check_output", return_value=info):
+                    fused.combine_all(out, root, prebuilt_dir=root, cpu_ple=True, shift_stage=True)
+                self.assertEqual(str(root / "qsa_select.bmodel") in run.call_args.args[0], legacy)
+                meta = json.loads((out / "model-manifest.json").read_text())
+                self.assertEqual(meta.get("qsa_select_layout"), None if legacy else "group_index_v1")
+                self.assertEqual(meta["network_count"], 140 + legacy)
+                base = upgrade.network_names(cfg)
+                self.assertEqual(len(base), 168 + legacy)
+                self.assertEqual("qsa_select" in base, legacy)
+                self.assertEqual(upgrade.network_names(cfg, upgraded=True), approved)
+
+    def test_shifted_batch_inventory_checks_selector_layout(self):
+        from llm import Qwen4Fused4Core as fused
+        names = [f"qwen4_cb_{n}" for n in range(28)]
+        base = [f"base{i}" for i in range(139)] + ["qwen4_qsa_kv_gather"]
+        meta = {"qsa_select_layout": "group_index_v1"}
+        with upgrade.cv.target(2):
+            info = "".join(f"net {i}: [{net}] static\naddr mode: 2\nstage 0, core num: 2\n"
+                           for i, net in enumerate(base + names)) + "host mem size: 0 (weight: 0)"
+            fused.validate_decode_inventory(info, names, manifest=meta)
+            for invalid in (info.replace("qwen4_qsa_kv_gather", "qsa_select"),
+                            info.replace("addr mode: 2", "addr mode: 0", 1)):
+                with self.assertRaises(ValueError):
+                    fused.validate_decode_inventory(invalid, names, manifest=meta)
+            with self.assertRaises(ValueError):
+                fused.validate_decode_inventory(info, names)
+            with self.assertRaisesRegex(ValueError, "qsa_select_layout"):
+                fused.validate_decode_inventory(info, names, manifest={"qsa_select_layout": "unknown"})
 
     def test_shift_ownership_splits_only_full_attention(self):
         ownership = {n: upgrade.pf_layers(n) for n, _ in upgrade.SHIFT}

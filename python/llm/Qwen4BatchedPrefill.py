@@ -936,6 +936,14 @@ def build_pf_row_gather(ckpt: Path, out_dir: Path, lens=DEFAULT_PF_ROW_GATHER_LE
     return final_bm
 
 
+def shifted_network_count(manifest, *, batch=False):
+    """A shifted CPU-PLE base has 140 nets plus the optional legacy HAU selector."""
+    layout = manifest.get("qsa_select_layout")
+    if layout not in (None, "group_index_v1"):
+        raise ValueError(f"Unsupported qsa_select_layout: {layout}")
+    return 140 + int(layout is None) + (28 if batch else 0)
+
+
 def build_qsa_kv_gather(ckpt: Path, out_dir: Path,
                         arch_groups=DEFAULT_QSA_KV_GATHER_ARCH_GROUPS,
                         counts=DEFAULT_QSA_KV_GATHER_COUNTS,

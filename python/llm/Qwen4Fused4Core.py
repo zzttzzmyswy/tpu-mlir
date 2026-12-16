@@ -29,7 +29,7 @@ from llm.Qwen4BatchedPrefill import (
     DEFAULT_QSA_KV_GATHER_ARCH_GROUPS, DEFAULT_QSA_KV_GATHER_COUNTS, DEFAULT_QSA_SCORE_CONFIGS,
     build_pf_expert_mlp, build_pf_fa, build_pf_gdn, build_pf_hc_add, build_pf_row_gather,
     build_qsa_group_batched, build_qsa_kv_gather, build_qsa_score, build_shift_head,
-    build_shift_stage, build_shift_tail, build_stage_batched, emit_group_norm_L,
+    build_shift_stage, build_shift_tail, build_stage_batched, emit_group_norm_L, shifted_network_count,
 )
 from llm.Qwen4Vision import export_vision_stage
 
@@ -586,8 +586,14 @@ def build_decode_prep(ckpt: Path, out_dir: Path, *, capacity=2304, chip="cv84x6"
     return export_decode_rope_prep(ckpt, out_dir, capacity=capacity, chip=chip, cores=cv.num_core(), only_mlir=only_mlir)
 
 
+def _group_index(shift_stage, cpu_ple):
+    # The engine already selects groups on CPU. Only the original four-core
+    # format needs to keep its optional multi-subnet HAU fallback.
+    return shift_stage and cpu_ple and cv.num_core() != 4
+
+
 def expected_network_names(cfg: dict, ple_layout="quad4", *, embed_layout="tpu", rope_layout="tpu",
-                           vision_prep="tpu", batched_prefill=False, shift_stage=False):
+                           vision_prep="tpu", batched_prefill=False, shift_stage=False, group_index=None):
     """Exact ordered 61-graph (quad4), 73-graph (head16), 51-graph (cpu_ple), or P1 shifted-stage
     inventory for cv84x6-llm-server.
 
@@ -632,7 +638,11 @@ def expected_network_names(cfg: dict, ple_layout="quad4", *, embed_layout="tpu",
         names.extend(["ple_ids", *(f"ple_head_{i:02d}" for i in range(ple_heads))])
     elif ple_layout != "cpu_w4":
         raise ValueError(f"Unsupported ple_layout: {ple_layout}")
-    names.extend([*(f"qsa_group_{lid}" for lid in full_layers), "qsa_select"])
+    names.extend(f"qsa_group_{lid}" for lid in full_layers)
+    if group_index is None:
+        group_index = _group_index(shift_stage, ple_layout == "cpu_w4")
+    if not group_index:
+        names.append("qsa_select")
     if vision_prep == "tpu":
         names.extend(["vision_normalize", "vision_positions"])
     elif vision_prep != "cpu":
@@ -693,7 +703,9 @@ def build_auxiliary_parts(ckpt: Path, out_dir: Path, *, capacity=2304, grid=DEFA
             run_or_reuse(f"qsa_group_{lid}", lambda layer=lid: build_qsa_group_batched(ckpt, layer, out_dir, bf16_io=shift_stage, emit_q1=shift_stage, chip=chip, only_mlir=only_mlir))
         else:
             run_or_reuse(f"qsa_group_{lid}", lambda layer=lid: export_qsa_group(ckpt, layer, out_dir, chip=chip, only_mlir=only_mlir))
-    run_or_reuse("qsa_select", lambda: export_qsa_select(ckpt, out_dir, capacity=capacity, chip=chip, only_mlir=only_mlir))
+    if not _group_index(shift_stage, cpu_ple):
+        run_or_reuse("qsa_select", lambda: export_qsa_select(
+            ckpt, out_dir, capacity=capacity, chip=chip, only_mlir=only_mlir))
     if not cpu_ple:
         run_or_reuse("vision_normalize", lambda: export_vision_normalize(ckpt, out_dir, grid=grid, chip=chip, only_mlir=only_mlir))
         run_or_reuse("vision_positions", lambda: export_vision_positions(ckpt, out_dir, grid=grid, chip=chip, only_mlir=only_mlir))
@@ -767,6 +779,8 @@ def combine_all(out_dir: Path, ckpt: Path, *, capacity=2304, grid=DEFAULT_GRID,
             "qsa_kv_gather_counts": list(DEFAULT_QSA_KV_GATHER_COUNTS),
             "pf_row_gather_lens": list(DEFAULT_PF_ROW_GATHER_LENS),
         })
+    if _group_index(shift_stage, cpu_ple):
+        manifest["qsa_select_layout"] = "group_index_v1"
     if cpu_ple:
         manifest.update({
             "ple_file": "ple_w4.bin",
@@ -864,18 +878,26 @@ class Qwen4Fused4CoreConverter:
                          batched_prefill=bool(getattr(args, "batched_prefill", False)))
 
 
-def validate_decode_inventory(info: str, names):
+def validate_decode_inventory(info: str, names, *, manifest=None):
     """Reject changes in the static IO contract even with matching weight bytes."""
     import re
 
     nets = re.findall(r"^net \d+: \[([^\]]+)\] +([a-z]+)(.*?)(?=^net |\Z)", info, re.M | re.S)
+    manifest = manifest or {}
+    expected = shifted_network_count(manifest, batch=True)
+    actual = {name for name, _, _ in nets}
     if (
         "host mem size: 0 " not in info
-        or len(nets) != 169
-        or len({name for name, _, _ in nets}) != 169
+        or len(nets) != expected
+        or len(actual) != expected
         or any(mode != "static" for _, mode, _ in nets)
     ):
         raise ValueError("unexpected batch model inventory or host memory")
+    if manifest.get("qsa_select_layout") and (
+        "qsa_select" in actual or "qwen4_qsa_kv_gather" not in actual
+        or any("\naddr mode: 2\n" not in body for _, _, body in nets)
+    ):
+        raise ValueError("expected static IO_TAG group-index graphs")
     additions = {name: body for name, _, body in nets if name.startswith("qwen4_cb_")}
     if set(additions) != set(names) or len(additions) != 28:
         raise ValueError("incomplete Qwen4 batch graphs")
@@ -906,12 +928,12 @@ def build_decode_batches(
     manifest.update(num_core=cv.num_core(), lm_head_quantize=lm_quantize)
     if (
         manifest.get("model") != volume.name
-        or manifest.get("network_count") != 141
+        or manifest.get("network_count") != shifted_network_count(manifest)
         or manifest.get("windows") != list(DEFAULT_WINDOWS)
         or not manifest.get("shift_stage")
         or manifest.get("ple_layout") != "cpu_w4"
     ):
-        raise ValueError("expected the 141-network shifted CPU-PLE model")
+        raise ValueError("expected a shifted CPU-PLE model with a matching QSA layout")
     if out_dir.resolve() == volume.parent.resolve() or Path(model_name).name != model_name:
         raise ValueError("use a separate output directory and a model filename")
     coeffs = decode_coefficients(volume)
@@ -941,7 +963,7 @@ def build_decode_batches(
             raise ValueError(f"coefficient duplication in {path.stem}")
     info = subprocess.check_output(["model_tool", "--info", str(combined)], text=True)
     cv.verify_core_counts(info, legacy_vision=True)
-    validate_decode_inventory(info, [part.stem for part in parts])
+    validate_decode_inventory(info, [part.stem for part in parts], manifest=manifest)
     (out_dir / "model.info").write_text(info)
     shutil.copytree(volume.parent / "config", out_dir / "config", dirs_exist_ok=True)
     shutil.copyfile(volume.parent / "ple_w4.bin", out_dir / "ple_w4.bin")
@@ -954,7 +976,8 @@ def build_decode_batches(
         export_embed_w8_bin(ckpt, out_dir / emb_file)
     if (volume.parent / "ple_trans_v1.bin").is_file():
         shutil.copyfile(volume.parent / "ple_trans_v1.bin", out_dir / "ple_trans_v1.bin")
-    manifest.update(model=model_name, network_count=169, decode_batches=[1, 2, 4],
+    manifest.update(model=model_name, network_count=shifted_network_count(manifest, batch=True),
+                    decode_batches=[1, 2, 4],
                     embed_layout=embed_layout, embed_file=emb_file)
     (out_dir / "model-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return combined
@@ -1073,7 +1096,9 @@ def main():
                 build_qsa_score(args.model_path, args.out_dir, bf16_input=args.shift_stage, bf16_output=args.shift_stage, chip=args.chip, only_mlir=args.only_mlir)
             if args.shift_stage:
                 build_qsa_kv_gather(args.model_path, args.out_dir, chip=args.chip, only_mlir=args.only_mlir)
-            export_qsa_select(args.model_path, args.out_dir, capacity=args.capacity, chip=args.chip, only_mlir=args.only_mlir)
+            if not _group_index(args.shift_stage, args.cpu_ple):
+                export_qsa_select(args.model_path, args.out_dir, capacity=args.capacity,
+                                  chip=args.chip, only_mlir=args.only_mlir)
         elif args.vision:
             vc = SimpleNamespace(**json.loads((args.model_path / "config.json").read_text())["vision_config"])
             reader = SafetensorsReader(args.model_path)

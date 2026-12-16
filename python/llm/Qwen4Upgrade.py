@@ -1,6 +1,6 @@
 r"""Upgrade a shifted Qwen4-35B-A3B Tier-2 volume on CV84X6.
 
-Regenerate commands for the 169-network model. The projections, expert
+Regenerate commands for shifted CPU-PLE models. The projections, expert
 scales, HyperConnections and vision weights come from the original BModel.
 Pass the matching Hugging Face checkpoint and the complete original volume
 for either the main model or the huihui variant. Both inputs can be read-only.
@@ -93,10 +93,11 @@ def assemble(model, parts, out):
     # Shifted Qwen4 does not run the dynamic HAU selector. Retain its
     # entire bank verbatim, owned by the static group-index gather.
     gather = additions.get("qwen4_qsa_kv_gather")
-    retire = gather is not None and bm.coefficient_key(gather.Parameter(0)) == bm.coefficient_key(
-        old["qsa_select"].Parameter(0))
+    selector = old.get("qsa_select")
+    retire = (selector is not None and gather is not None and
+              bm.coefficient_key(gather.Parameter(0)) == bm.coefficient_key(selector.Parameter(0)))
     merged = up.rebuild(model, parts, out, old, additions,
-                        lambda path: inventory(path, legacy=not retire),
+                        lambda path: inventory(path, legacy=selector is not None and not retire),
                         drop=("qsa_select",) if retire else (),
                         owners={"qwen4_qsa_kv_gather": "qsa_select"} if retire else None)
     hashes, info = up.audit(model, out)
@@ -371,7 +372,7 @@ def _gather_stage(sub, name, text, table, env):
 def gather_graph(model, owner, work, manifest, env):
     name = "qwen4_qsa_kv_gather"
     work.mkdir(parents=True)
-    table = _selector_table(model, owner, work)
+    table = _selector_table(model, owner, work) if owner is not None else None
     profiles, stages = {}, []
     for groups in manifest["qsa_kv_gather_arch_groups"]:
         for count in manifest["qsa_kv_gather_counts"]:
@@ -380,9 +381,16 @@ def gather_graph(model, owner, work, manifest, env):
             outputs = [(kind, f"tensor<{count}x2048xbf16>") for kind in ("k_sel", "v_sel")]
             sub = work / name / f"g{groups}_n{count}"
             text = build_kernels.custom_mlir(name, "q4_gather", inputs, outputs)
-            stage = _gather_stage(sub, name, text, table, env)
+            if table is None:
+                # No historical selector bank to relocate. Preserve the weight-free gather.
+                stage = build_kernels.custom_stage(sub, name, text, "q4_gather", 3, 2, env)
+            else:
+                stage = _gather_stage(sub, name, text, table, env)
             net = inventory(stage)[name]
-            _check_owner(net, owner)
+            if owner is not None:
+                _check_owner(net, owner)
+            elif bm.coefficient_key(net.Parameter(0)) is not None:
+                raise ValueError("Unexpected QSA gather weights")
             if bm.tensor_layout(net.Parameter(0)) != [(8, [groups, 2048])] * 2 + [(6, [count])
                                                                        ] + [(8, [count, 2048])] * 2:
                 raise ValueError(f"Invalid KV gather layout {groups}/{count}")
@@ -391,7 +399,8 @@ def gather_graph(model, owner, work, manifest, env):
     path = bm.combine(stages, work / (name + ".bmodel"))
     if inventory(path)[name].ParameterLength() != len(stages):
         raise ValueError("Missing QSA gather stages")
-    u.q._cb_references(path, restore=False)
+    if owner is not None:
+        u.q._cb_references(path, restore=False)
     manifest["qsa_select_layout"] = "group_index_v1"
     return [path], profiles
 
@@ -882,7 +891,7 @@ def _check_base(manifest, cfg):
         manifest,
         {
             "capacity": 131072,
-            "network_count": 169,
+            "network_count": pf.shifted_network_count(manifest, batch=True),
             "shift_stage": True,
             "batched_prefill": True,
             "embed_layout": "cpu_bf16",
@@ -941,7 +950,7 @@ def _check_base(manifest, cfg):
     )
 
 
-def network_names(cfg, *, upgraded=False):
+def network_names(cfg, *, upgraded=False, group_index=None):
     from llm import Qwen4Fused4Core as fused
 
     names = set(
@@ -950,7 +959,7 @@ def network_names(cfg, *, upgraded=False):
                                      embed_layout="cpu_bf16",
                                      rope_layout="cpu",
                                      vision_prep="cpu",
-                                     shift_stage=True))
+                                     shift_stage=True, group_index=group_index))
     names.update(f"qwen4_pf_L{i}_{phase}" for i in range(40) for phase in ("pre", "mid"))
     names.update(f"qwen4_cb_fa_{w}" for w in (64, 128, 512, 2304))
     for batch in range(2, 9) if upgraded else (2, 4):
@@ -959,7 +968,7 @@ def network_names(cfg, *, upgraded=False):
         if batch > 4:
             names.add(f"qwen4_cb_scatter_b{batch}")
     if upgraded:
-        names.remove("qsa_select")
+        names.discard("qsa_select")
         names.update({"qwen4_qsa_fa", "qwen4_pair_fa", "qwen4_pair_qsa_fa"})
         names.update(_window_name(name) for name, _ in SHIFT[1:])
         names.update(f"qwen4_qsa_query_{i}" for i in range(3, 40, 4))
@@ -1201,7 +1210,7 @@ def _graph_job(kind, name, checkpoint, model, work, env, manifest):
             parts.extend(graphs)
             profiles.update(stats)
         qsa = dict(manifest)
-        owner = inventory(model, legacy=True)["qsa_select"]
+        owner = inventory(model, legacy=True).get("qsa_select")
         graphs, stats = gather_graph(model, owner, root / "gather", qsa, env)
         updates["qsa_select_layout"] = qsa["qsa_select_layout"]
         profiles.update(stats)
@@ -1279,7 +1288,7 @@ def audit_profiles(profiles):
 
 
 def upgrade(checkpoint, base, output, scratch, *, jobs=1):
-    """Export from a matched HF checkpoint and immutable 169-graph volume.
+    """Export from a matched HF checkpoint and immutable shifted volume.
 
     Use private scratch with space for the simultaneous MLIR workers, and
     sufficient memory for model_tool to combine the ~20 GB BModel. Publish
@@ -1291,8 +1300,9 @@ def upgrade(checkpoint, base, output, scratch, *, jobs=1):
         model = base / manifest["model"]
         files = external_files(base)
         owners = inventory(model, legacy=True)
-        if owners.keys() != network_names(cfg):
-            raise ValueError("Expected complete 169-graph Qwen4 base")
+        group_index = manifest.get("qsa_select_layout") == "group_index_v1"
+        if owners.keys() != network_names(cfg, group_index=group_index):
+            raise ValueError("Expected complete shifted Qwen4 base matching the QSA layout")
         check_experts(model)
 
         parts, profiles = compile_parts(checkpoint, model, work, manifest, jobs)
@@ -1339,7 +1349,7 @@ def main():
     parser.add_argument("--base",
                         type=Path,
                         required=True,
-                        help="Read-only 169-network Tier-2 BF16 volume")
+                        help="Read-only shifted Tier-2 BF16 volume")
     parser.add_argument("--output", type=Path, required=True, help="New volume directory")
     parser.add_argument("--scratch", type=Path, required=True, help="Temporary compiler storage")
     parser.add_argument("--jobs", type=int, default=1, help="Independent MLIR worker processes")
