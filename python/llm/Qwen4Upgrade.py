@@ -1,6 +1,6 @@
 r"""Upgrade a shifted Qwen4-35B-A3B Tier-2 volume on CV84X6.
 
-Regenerate commands for the 169-network model. The projections, expert
+Regenerate commands for shifted CPU-PLE models. The projections, expert
 scales, HyperConnections and vision weights come from the original BModel.
 Pass the matching Hugging Face checkpoint and the complete original volume
 for either the main model or the huihui variant. Both inputs can be read-only.
@@ -28,11 +28,15 @@ import re
 import shutil
 import struct
 import subprocess
-import tempfile
 from pathlib import Path
 
 from llm import Qwen3_6MoeUpgrade as u
 from llm import Qwen4BatchedPrefill as pf
+from llm import cv84x6 as cv
+from llm import cv84x6_bmodel as bm
+from llm import cv84x6_kernels as build_kernels
+from llm import cv84x6_ops as ops
+from llm import cv84x6_upgrade as up
 
 HEAD = "qwen4_shift_head"
 MIDDLE = "qwen4_shift_stage_"
@@ -43,18 +47,15 @@ VISION = {"qwen4_vision_" + suffix for suffix in ("stem", "merger", *(str(i) for
 
 def inventory(path, *, legacy=False):
     """No CPU or dynamic subnets. Preserve the original single-core ViT."""
-    _, _, nets = u.q._cb_header(path)
-    by_name = {net.Name().decode(): net for net in nets}
-    if len(by_name) != len(nets):
-        raise ValueError(f"Repeated network name in {path}")
+    by_name = bm.inventory(path)
     for name, net in by_name.items():
         if legacy and name == "qsa_select":
             continue
         if name in VISION:
-            if net.AddrMode() != 2 or net.ParameterLength() != 1 or net.Parameter(0).CoreNum() != 1:
+            if net.AddrMode() != 2 or net.ParameterLength() != 1 or net.Parameter(0).CoreNum() not in (1, cv.num_core()):
                 raise ValueError(f"Invalid vision stage: {name}")
         else:
-            u._static(net)
+            bm.check_static(net)
         for i in range(net.ParameterLength()):
             stage = net.Parameter(i)
             if stage.IsDynamic() or stage.CpuMemSize() or stage.SubNetLength() != 1 or stage.SubNet(
@@ -67,7 +68,7 @@ def check_experts(model):
     """Validate the strides and zero points of all 40 layers, including aliases."""
     for name, layers in SHIFT:
         raw, layout = u.q._cb_owner(model, name)
-        u._check_expert_layout(layout, len(raw), name, layers)
+        ops.check_expert_layout(layout, len(raw), name, layers)
         for index in (3, 7, 11):
             label = f"tpu.Mlp.{index}".encode()
             spans = [(off, size) for key, off, size in layout if key == label]
@@ -78,123 +79,36 @@ def check_experts(model):
                 raise ValueError(f"Unsupported zero point layout: {name}/{label}")
 
 
+EXPERTS = ops.DirectExperts("qwen4")
+
+
 def expert_graphs(work, manifest, env):
-    """The group-128 expert layout and full-K MM2 are shared with Qwen3.6."""
-    parts, profiles = [], {}
-    for count in u.EXPERT_WIDTHS:
-        name = "qwen4_pf_expert_mlp" + (f"_{count}x" if count != 1 else "")
-        sizes = u._expert_lengths(count)
-        stages = []
-        for rows in sizes:
-            sub = work / name / f"m{rows}"
-            mlir = u._expert_mlir(name, count, rows)
-            stages.append(u._custom_stage(sub, name, mlir, "moe_pf", 1 + 2 * count, 1, env))
-            profiles[f"{name}/{rows}"] = u.compile_profile(sub)
-        dest = u._combine(stages, work / (name + ".bmodel"))
-        net = inventory(dest)[name]
-        if net.ParameterLength() != len(sizes):
-            raise ValueError(f"Missing stages in {name}")
-        for i, rows in enumerate(sizes):
-            p = net.Parameter(i)
-            x = (8, [count, rows, 2048])
-            bank = [(3, [517, 512, 1024]), (8, [25281, 8192])]
-            if u._key(p) or u._io(p) != [x, *bank * count, x]:
-                raise ValueError(f"Invalid {name} stage at {rows} rows")
-        parts.append(dest)
-        manifest[name.removeprefix("qwen4_pf_") + "_lens"] = sizes
     manifest.update(expert_mlp_packed_scales=False, expert_mlp_direct_views=True)
-    return parts, profiles
+    return EXPERTS.compile(work, manifest, env, inventory)
 
 
 def assemble(model, parts, out):
     old = inventory(model, legacy=True)
-    additions = {}
-    for path in parts:
-        for name, net in inventory(path).items():
-            if name in additions:
-                raise ValueError(f"Duplicate replacement {name}")
-            additions[name] = net
-    if not additions:
-        raise ValueError("Missing upgraded graphs")
+    additions = up.replacements(parts, inventory)
     # Shifted Qwen4 does not run the dynamic HAU selector. Retain its
     # entire bank verbatim, owned by the static group-index gather.
     gather = additions.get("qwen4_qsa_kv_gather")
-    retire = gather is not None and u._key(gather.Parameter(0)) == u._key(
-        old["qsa_select"].Parameter(0))
-    with tempfile.TemporaryDirectory(dir=out.parent) as temp:
-        base = Path(temp) / "base.bmodel"
-        u._private_copy(model, base)
-        if retire:
-            u._strip_net_from_bmodel_inplace(base, "qsa_select")
-        temporary = u._prepare_base(base, additions)
-        u._combine([base, *parts], out)
-        u.q._cb_references(out, restore=True)
-        for name in temporary:
-            u._strip_net_from_bmodel_inplace(out, name)
-    merged = inventory(out, legacy=not retire)
-    if merged.keys() != (old.keys() | additions.keys()) - ({"qsa_select"} if retire else set()):
-        raise ValueError("Merged network inventory mismatch")
-    for name, net in merged.items():
-        src = additions.get(name, old.get(name))
-        if net.ParameterLength() != src.ParameterLength():
-            raise ValueError(f"Stage count changed in {name}")
-        for i in range(net.ParameterLength()):
-            after, before = net.Parameter(i), src.Parameter(i)
-            if u._key(after) != u._key(before) or u._io(after) != u._io(before):
-                raise ValueError(f"Bad stage mapping for {name}[{i}]")
-            owner = "qsa_select" if retire and name == "qwen4_qsa_kv_gather" else name
-            if owner in old and u._key(after) != u._key(old[owner].Parameter(0)):
-                raise ValueError(f"Changed coefficient bank for {name}")
-    hashes = u.coefficient_hashes(out)
-    if hashes != u.coefficient_hashes(model):
-        raise ValueError("Coefficient bytes changed")
-    info = subprocess.check_output(["model_tool", "--info", out], text=True)
+    selector = old.get("qsa_select")
+    retire = (selector is not None and gather is not None and
+              bm.coefficient_key(gather.Parameter(0)) == bm.coefficient_key(selector.Parameter(0)))
+    merged = up.rebuild(model, parts, out, old, additions,
+                        lambda path: inventory(path, legacy=selector is not None and not retire),
+                        drop=("qsa_select",) if retire else (),
+                        owners={"qwen4_qsa_kv_gather": "qsa_select"} if retire else None)
+    hashes, info = up.audit(model, out)
     u.q.verify_zero_host_mem(info)
     return merged, hashes, info
 
 
 def kernel_env(work, kernels, base=None, *, plugins=()):
-    """Build codegen plugins in private scratch, never in the installed wheel."""
-    root = Path(os.environ["TPUC_ROOT"])
-    project = Path(os.environ.get("PPL_PROJECT_ROOT", root / "cross_toolchains/ppl_compile"))
-    headers = project / "deps/chip/tpub_9_3/TPU1686/kernel/include"
-    repo = Path(__file__).resolve().parents[2]
-    sources = [
-        Path(__file__).with_name("ppl") /
-        ("qwen36_" + key + ".cpp" if key in ("experts", "route", "dconv") else f"qwen4_{key}.cpp")
-        for key in kernels
-    ]
-    work.mkdir(parents=True)
-    lib = work / "libbackend_custom.so"
-    subprocess.run(
-        [
-            "g++",
-            "-O2",
-            "-std=c++17",
-            "-D__bm1684x2__",
-            "-DSOPHON",
-            "-shared",
-            "-fPIC",
-            "-I",
-            repo / "include",
-            "-I",
-            headers,
-            *sources,
-            # A composite graph can require both a compiled PPL adapter
-            # and plain GDMA codegen in the same dlopen symbol scope.
-            *(["-Wl,--no-as-needed", *plugins] if plugins else []),
-            "-L",
-            root / "lib",
-            "-lbackend_bm1684x2",
-            "-o",
-            lib,
-        ],
-        check=True,
-    )
-    (work / "libplugin_custom.so").symlink_to(lib.name)
-    env = base.copy() if base else u._jit_environment(work)
-    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(work), env.get("LD_LIBRARY_PATH"))))
-    return env
+    sources = build_kernels.native_sources("qwen4", kernels)
+    return build_kernels.kernel_env(work, sources, base or build_kernels.jit_environment(work),
+                                    plugins=plugins)
 
 
 def scatter_graph(work, batch, env):
@@ -204,83 +118,37 @@ def scatter_graph(work, batch, env):
     inputs = [("packed", f"tensor<{batch}x3072xbf16>")]
     outputs = [(f"{kind}{i}", f"tensor<1x{n}xbf16>")
                for kind, n in (("k", 512), ("v", 512), ("mixed", 2048)) for i in range(batch)]
-    text = u._custom_mlir(name, "q4_scatter", inputs, outputs)
+    text = build_kernels.custom_mlir(name, "q4_scatter", inputs, outputs)
     sub = work / name
-    dest = u._custom_stage(sub, name, text, "q4_scatter", 1, len(outputs), env)
+    dest = build_kernels.custom_stage(sub, name, text, "q4_scatter", 1, len(outputs), env)
     net = inventory(dest)[name]
     expected = [(8, [batch, 3072])] + [(8, [1, n]) for n in (512, 512, 2048) for _ in range(batch)]
-    if u._io(net.Parameter(0)) != expected:
+    if bm.tensor_layout(net.Parameter(0)) != expected:
         raise ValueError(f"Unexpected output order in {name}")
-    return dest, u.compile_profile(sub)
+    return dest, build_kernels.compile_profile(sub)
 
 
-def gdn_mlir(length):
-    """Keep the native C<=64 solve, all masks and both BF16 outputs."""
-    if length not in (4, 16, 64, 256, 512, 1024, 2048):
-        raise ValueError(f"Unsupported GDN tile {length}")
-    c = min(64, length)
-    names = ["q", "k", "v", "g", "beta", "r0", "tril_t", "tril_inc", "block_masks", "eye"]
-    shapes = ([(1, length, 16, 128)] * 2 + [(1, length, 32, 128)] +
-              [(1, length, 32)] * 2 + [(1, 32, 128, 128), (c, c), (1, 1, c, c),
-                                       (c.bit_length() - 1, 1, c, c), (1, 1, c, c)])
-    types = ["tensor<" + "x".join(map(str, shape)) + "xbf16>" for shape in shapes]
-    return u._custom_mlir("qwen4_pf_gdn", "qwen4_gdn", list(zip(names, types)),
-                          [("gdn.or_out", types[2]), ("gdn.Sout", types[5])])
+GDN = ops.ChunkGdn("qwen4_pf_gdn", "qwen4_gdn", chunk=64)
+gdn_mlir = GDN.mlir
 
 
 def _ppl_env(work, source, adapter):
     root = Path(os.environ["TPUC_ROOT"])
-    lib = u._build_kernel(work, source, source.stem, adapter=adapter)
-    env = u._jit_environment(lib.parent)
+    lib = build_kernels.build_kernel(work, source, source.stem, adapter=adapter)
+    env = build_kernels.jit_environment(lib.parent)
     env["LD_PRELOAD"] = f"{lib}:{root}/lib/libppl_host.so"
     env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(work), env.get("LD_LIBRARY_PATH"))))
     return env
 
 
 def gdn_graphs(work, manifest):
-    """The short GDN graphs use C=L. Long graphs keep C=64."""
-    name = "qwen4_pf_gdn"
-    sizes = [4, 16, 64, 256, 512, 1024, 2048]
-    profiles, stages = {}, []
     folder = Path(__file__).with_name("ppl")
     env = _ppl_env(work / "kernel", folder / "qwen4_gdn.pl", folder / "qwen4_gdn.cpp")
-    for length in sizes:
-        sub = work / name / f"n{length}"
-        stages.append(u._custom_stage(sub, name, gdn_mlir(length), "qwen4_gdn", 10, 2, env))
-        profiles[f"{name}/{length}"] = u.compile_profile(sub)
-    path = u._combine(stages, work / (name + ".bmodel"))
-    net = inventory(path)[name]
-    if net.ParameterLength() != len(sizes):
-        raise ValueError("Missing GDN stages")
-    for i, n in enumerate(sizes):
-        stage = net.Parameter(i)
-        c = min(n, 64)
-        q = (8, [1, n, 16, 128])
-        v = (8, [1, n, 32, 128])
-        g = (8, [1, n, 32])
-        state = (8, [1, 32, 128, 128])
-        mask = (8, [1, 1, c, c])
-        if u._key(stage) or u._io(stage) != [
-                q,
-                q,
-                v,
-                g,
-                g,
-                state,
-            (8, [c, c]),
-                mask,
-            (8, [c.bit_length() - 1, 1, c, c]),
-                mask,
-                v,
-                state,
-        ]:
-            raise ValueError(f"Invalid Qwen4 GDN state/mask layout at {n}")
-    manifest["gdn_lens"] = sizes
-    return [path], profiles
+    return GDN.assemble(work, manifest, env, inventory)
 
 
 def pair_graphs(model, work):
-    """Run two independent dense decode lanes on four cores.
+    """Run two independent dense decode lanes, using up to two workers per lane.
 
     Keep the stock single-query kernel and its window-specific K tiling.
     Only change the core index used to select a head within the lane.
@@ -315,14 +183,14 @@ def pair_graphs(model, work):
         inputs = [(f"{arg}{i}", f"tensor<{shape}xbf16>") for i in range(2) for arg, shape in shapes]
         outputs = [(f"y{i}", "tensor<1x1x4096xbf16>") for i in range(2)]
         sub = work / f"n{n}"
-        mlir = u._custom_mlir(name, "qwen4_pair", inputs, outputs)
-        path = u._custom_stage(sub, name, mlir, "qwen4_pair", 8, 2, env)
-        expected = u._io(inventory(ref)[base].Parameter(0))
-        if u._io(inventory(path)[name].Parameter(0)) != expected[:4] * 2 + expected[4:] * 2:
+        mlir = build_kernels.custom_mlir(name, "qwen4_pair", inputs, outputs)
+        path = build_kernels.custom_stage(sub, name, mlir, "qwen4_pair", 8, 2, env)
+        expected = bm.tensor_layout(inventory(ref)[base].Parameter(0))
+        if bm.tensor_layout(inventory(path)[name].Parameter(0)) != expected[:4] * 2 + expected[4:] * 2:
             raise ValueError(f"Invalid paired FA tensor order at {n}")
         paths.append(path)
-        profiles[f"{name}/{n}"] = u.compile_profile(sub)
-    dense = u._combine(paths, work / (name + ".bmodel"))
+        profiles[f"{name}/{n}"] = build_kernels.compile_profile(sub)
+    dense = bm.combine(paths, work / (name + ".bmodel"))
     env = kernel_env(work / "plugin", ("gather", ),
                      env,
                      plugins=[work / "kernel/libbackend_custom.so"])
@@ -338,11 +206,11 @@ def pair_graphs(model, work):
             (8, [1, 1, 1, 2304]),
             (6, [513]),
         ] * 2 + [(8, [1, 1, 4096])] * 2
-        if u._io(inventory(path)[name].Parameter(0)) != expected:
+        if bm.tensor_layout(inventory(path)[name].Parameter(0)) != expected:
             raise ValueError(f"Unexpected paired archive layout for {groups}")
-        profiles[f"{name}/{groups}"] = u.compile_profile(sub)
+        profiles[f"{name}/{groups}"] = build_kernels.compile_profile(sub)
         paths.append(path)
-    return [dense, u._combine(paths, work / (name + ".bmodel"))], profiles
+    return [dense, bm.combine(paths, work / (name + ".bmodel"))], profiles
 
 
 def pair_window_mlir(name, groups):
@@ -361,7 +229,7 @@ def pair_window_mlir(name, groups):
     ]
     inputs = [(f"{arg}{j}", t) for j in range(2) for arg, t in lane]
     outputs = [(f"y{i}", "tensor<1x1x4096xbf16>") for i in range(2)]
-    prefix, call = u._custom_mlir(name, "qwen4_pair", inputs, outputs).split("    %ret:2 = ")
+    prefix, call = build_kernels.custom_mlir(name, "qwen4_pair", inputs, outputs).split("    %ret:2 = ")
     for j in range(2):
         prefix += (
             f'    %kv{j}:2 = "tpu.Custom"(%k{j}, %v{j}, %idx{j}, %none) {{name = "q4_gather", params = []}} '
@@ -399,10 +267,10 @@ def _pair_window_stage(sub, name, groups, env):
         raise ValueError("Missing QSA window or paired FA")
     _check_pair_storage(text, calls)
     for j, (line, (kernel, arity)) in enumerate(zip(calls, kernels)):
-        text = text.replace(line, u._custom_parallel(line, kernel, arity, 2, f"lane{j}_"))
+        text = text.replace(line, build_kernels.custom_parallel(line, kernel, arity, 2, f"lane{j}_"))
     path = _codegen_custom(sub, name, text, env, window=True)
-    u._check_calls(sub, "q4_gather", 8)
-    u._check_calls(sub, "qwen4_pair", 4)
+    build_kernels.check_calls(sub, "q4_gather", 2 * cv.num_core())
+    build_kernels.check_calls(sub, "qwen4_pair", cv.num_core())
     return path
 
 
@@ -487,7 +355,7 @@ def _codegen_custom(sub, name, text, env, *, window=False):
 
 def _gather_stage(sub, name, text, table, env):
     """Insert the fixed-address table after address assignment, before codegen."""
-    text = u._custom_parallel(_allocate_custom(sub, text, env), "q4_gather", 3, 2)
+    text = build_kernels.custom_parallel(_allocate_custom(sub, text, env), "q4_gather", 3, 2)
     weights, ops = table
     (sub / weights.name).symlink_to(weights)
     text, n = re.subn(r'module.weight_file = "[^"]*"', 'module.weight_file = "qsa.npz"', text)
@@ -497,14 +365,14 @@ def _gather_stage(sub, name, text, table, env):
     text = text[:start.end()] + ops + text[start.end():]
     text = text.replace("module.coeff_size = 0 ", "module.coeff_size = 139264 ")
     out = _codegen_custom(sub, name, text, env)
-    u._check_calls(sub, "q4_gather", 4)
+    build_kernels.check_calls(sub, "q4_gather", cv.num_core())
     return out
 
 
 def gather_graph(model, owner, work, manifest, env):
     name = "qwen4_qsa_kv_gather"
     work.mkdir(parents=True)
-    table = _selector_table(model, owner, work)
+    table = _selector_table(model, owner, work) if owner is not None else None
     profiles, stages = {}, []
     for groups in manifest["qsa_kv_gather_arch_groups"]:
         for count in manifest["qsa_kv_gather_counts"]:
@@ -512,19 +380,27 @@ def gather_graph(model, owner, work, manifest, env):
             inputs.append(("idx", f"tensor<{count}xsi32>"))
             outputs = [(kind, f"tensor<{count}x2048xbf16>") for kind in ("k_sel", "v_sel")]
             sub = work / name / f"g{groups}_n{count}"
-            text = u._custom_mlir(name, "q4_gather", inputs, outputs)
-            stage = _gather_stage(sub, name, text, table, env)
+            text = build_kernels.custom_mlir(name, "q4_gather", inputs, outputs)
+            if table is None:
+                # No historical selector bank to relocate. Preserve the weight-free gather.
+                stage = build_kernels.custom_stage(sub, name, text, "q4_gather", 3, 2, env)
+            else:
+                stage = _gather_stage(sub, name, text, table, env)
             net = inventory(stage)[name]
-            _check_owner(net, owner)
-            if u._io(net.Parameter(0)) != [(8, [groups, 2048])] * 2 + [(6, [count])
+            if owner is not None:
+                _check_owner(net, owner)
+            elif bm.coefficient_key(net.Parameter(0)) is not None:
+                raise ValueError("Unexpected QSA gather weights")
+            if bm.tensor_layout(net.Parameter(0)) != [(8, [groups, 2048])] * 2 + [(6, [count])
                                                                        ] + [(8, [count, 2048])] * 2:
                 raise ValueError(f"Invalid KV gather layout {groups}/{count}")
             stages.append(stage)
-            profiles[f"{name}/{groups}/{count}"] = u.compile_profile(sub)
-    path = u._combine(stages, work / (name + ".bmodel"))
+            profiles[f"{name}/{groups}/{count}"] = build_kernels.compile_profile(sub)
+    path = bm.combine(stages, work / (name + ".bmodel"))
     if inventory(path)[name].ParameterLength() != len(stages):
         raise ValueError("Missing QSA gather stages")
-    u.q._cb_references(path, restore=False)
+    if owner is not None:
+        u.q._cb_references(path, restore=False)
     manifest["qsa_select_layout"] = "group_index_v1"
     return [path], profiles
 
@@ -537,11 +413,11 @@ def stage_aliases(owners, name):
     first = owners[name]
     for alias in aliases[1:]:
         other = owners[alias]
-        if (u._layout(other) != u._layout(first) or u._commands(other) != u._commands(first)
+        if (bm.layout(other) != bm.layout(first) or bm.command_refs(other) != bm.command_refs(first)
                 or other.ParameterLength() != first.ParameterLength()):
             raise ValueError(f"Different shift layout at {alias}")
         for i in range(first.ParameterLength()):
-            if u._io(first.Parameter(i)) != u._io(other.Parameter(i)):
+            if bm.tensor_layout(first.Parameter(i)) != bm.tensor_layout(other.Parameter(i)):
                 raise ValueError(f"Different shift I/O at {alias}/{i}")
     return aliases
 
@@ -553,7 +429,7 @@ def _template(final, model, name, owner):
     compiler labels locations by consumer, so restore their original names
     after the byte match, before emitting the physical coefficient table.
     """
-    result = u.q._cb_template(final, model, 0, len(u._layout(owner)), network=name)
+    result = u.q._cb_template(final, model, 0, len(bm.layout(owner)), network=name)
     text, _, _, _, slots, _, refs = result
     lines = pf.parse_final_mlir_weights(text)[-1]
     for key, (index, _, _, _) in slots.items():
@@ -569,8 +445,8 @@ def _template(final, model, name, owner):
 
 def _check_owner(net, owner):
     """The weight declaration order can change but the offsets must not."""
-    original, current = u._layout(owner), u._layout(net)
-    if sorted(original) != sorted(current) or u._key(net.Parameter(0)) != u._key(
+    original, current = bm.layout(owner), bm.layout(net)
+    if sorted(original) != sorted(current) or bm.coefficient_key(net.Parameter(0)) != bm.coefficient_key(
             owner.Parameter(0)):
         raise ValueError(f"Weight table differs: {net.Name()}")
     # The runtime enumerates these six labels in layer order.
@@ -633,8 +509,8 @@ def _batch_stage(sub, name, width, text, weights, env):
         env=env,
     )
     for kernel in ("conv_decode", "route_decode"):
-        u._check_calls(sub, kernel, batched.count(f'name = "{kernel}"'))
-    u._check_calls(sub, "qwen36_router", batched.count('"tpu.TopK"'))
+        build_kernels.check_calls(sub, kernel, batched.count(f'name = "{kernel}"'))
+    build_kernels.check_calls(sub, "qwen36_router", batched.count('"tpu.TopK"'))
     return dest
 
 
@@ -702,7 +578,7 @@ def join_window(text, groups, name):
     custom = (f'      {unused}:2 = "tpu.Custom"({args[1]}, {args[2]}, %index, {args[-1]}) '
               f'{{name = "q4_gather", params = []}} : ({arch[0]}, {arch[1]}, {typ}, none) -> '
               f'({dest[0]}, {dest[1]}) loc("qsa_window")')
-    insert = u._custom_parallel(custom, "q4_gather", 3, 2, "kv")
+    insert = build_kernels.custom_parallel(custom, "q4_gather", 3, 2, "kv")
     fa = call
     for i in range(2):
         fa = fa.replace(orig[i], dest[i]).replace(args[1 + i] + ",", f"{unused}#{i},")
@@ -755,19 +631,19 @@ def window_graphs(model, owners, name, text, work, out, env):
             env=env,
         )
         for kernel in ("q4_gather", "conv_decode", "route_decode"):
-            u._check_calls(sub, kernel, mlir.count(f'name = "{kernel}"'))
-        u._check_calls(sub, "qwen36_router", mlir.count('"tpu.TopK"'))
+            build_kernels.check_calls(sub, kernel, mlir.count(f'name = "{kernel}"'))
+        build_kernels.check_calls(sub, "qwen36_router", mlir.count('"tpu.TopK"'))
         net = inventory(dest)[dest.stem]
         old = owners[name].Parameter(0 if cb else 3)
-        expected = u._io(old)
+        expected = bm.tensor_layout(old)
         kv = 1 if cb else 3
         expected[kv:kv + 2] = [(8, [groups, 2048])] * 2
         expected.insert(old.InputTensorLength(), (6, [513]))
-        if u._io(net.Parameter(0)) != expected:
+        if bm.tensor_layout(net.Parameter(0)) != expected:
             raise ValueError(f"Unexpected sparse window layout in {name}/{groups}")
         if not cb:
             _check_owner(net, owners[name])
-        stats = u.compile_profile(sub)
+        stats = build_kernels.compile_profile(sub)
         for alias in aliases:
             label = _window_name(alias)
             profiles[f"{label}/{groups}"] = stats
@@ -775,7 +651,7 @@ def window_graphs(model, owners, name, text, work, out, env):
             if cb:
                 dest.rename(result)
             else:
-                u.detach(dest, result, owners[alias], label)
+                bm.detach(dest, result, owners[alias], label)
             parts.append(result)
         shutil.rmtree(sub)
     shutil.rmtree(work)
@@ -811,13 +687,13 @@ def shift_graphs(checkpoint, model, owners, name, root, out, env):
             label = _batch_name(name, width)
             net = inventory(path)[label]
             _check_owner(net, owner)
-            if label in owners and u._io(net.Parameter(0)) != u._io(owners[label].Parameter(index)):
+            if label in owners and bm.tensor_layout(net.Parameter(0)) != bm.tensor_layout(owners[label].Parameter(index)):
                 raise ValueError(f"Different static I/O at {label}/{variant}")
-            stats = u.compile_profile(path.parent)
+            stats = build_kernels.compile_profile(path.parent)
             for alias in aliases:
                 target = _batch_name(alias, width)
                 sparse = out / (target + "_" + variant + ".thin")
-                parts.append(u.detach(path, sparse, owners[alias], target))
+                parts.append(bm.detach(path, sparse, owners[alias], target))
                 profiles[target + "/" + variant] = stats
             path.unlink()
             if width > 1:
@@ -828,21 +704,7 @@ def shift_graphs(checkpoint, model, owners, name, root, out, env):
 
 
 def row_graphs(checkpoint, work, manifest):
-    """Keep the 2048-row source. Limit each static destination to one bank."""
-    sizes = [128, 256, 384, 512, 768, *range(1024, 8193, 512)]
-    path = pf.build_pf_row_gather(checkpoint, work, lens=sizes, src_rows=2048, chip="bm1684x2")
-    name = "qwen4_pf_row_gather"
-    net = inventory(path)[name]
-    if net.ParameterLength() != len(sizes):
-        raise ValueError("Missing expert row-gather stages")
-    profiles = {}
-    for i, rows in enumerate(sizes):
-        stage = net.Parameter(i)
-        if u._key(stage) or u._io(stage) != [(8, [2048, 2048]), (6, [rows]), (8, [rows, 2048])]:
-            raise ValueError(f"Different row gather at {rows}")
-        profiles[f"{name}/{rows}"] = u.compile_profile(work / "pf_row_gather" / f"r{rows}")
-    manifest["pf_row_gather_lens"] = sizes
-    return [path], profiles
+    return EXPERTS.gather(checkpoint, work, manifest, inventory, pf.build_pf_row_gather, chip="bm1684x2")
 
 
 def prefill_conv(m, prefix, projection, history, length):
@@ -871,7 +733,7 @@ def dense_projections(text, length, kind):
             continue
         match = re.fullmatch(
             r'      (%\d+) = "tpu.A16MatMul"\((.+?)\) '
-            r'\{dq_type = "NONE", multicore = true, q_group_size = 128 : i64, '
+            rf'\{{dq_type = "NONE", {cv.multicore_attr()}q_group_size = 128 : i64, '
             r"sign = true, w_transpose = true, weight_bits = 4 : i64\} : "
             r"\((.+?), none, none\) -> (tensor<[^>]+>) (loc\(.+\))",
             line,
@@ -892,7 +754,7 @@ def dense_projections(text, length, kind):
                     raise ValueError("unexpected bias")
                 call = (f'      {name} = "tpu.Custom"({x}, {w}, {sc}, {a}) '
                         f'{{name = "q4_dense", params = []}} : ({sig}, none) -> {out} {loc}')
-                text = text.replace(line, u._custom_parallel(call, "q4_dense", 3, 1,
+                text = text.replace(line, build_kernels.custom_parallel(call, "q4_dense", 3, 1,
                                                              f"proj{count}_"))
                 count += 1
     if not count:
@@ -958,7 +820,7 @@ def prefill_graphs(checkpoint, model, owners, name, root, out, env):
                 final = u.q._run_tpuc_w4bf16(sub, label, qt, "bm1684x2", lower_env=env)
                 text = final.read_text().replace("@" + label + " ", "@" + padded + " ")
                 if mode == "linear" and phase == "pre":
-                    text = u._custom_parallel(text, "q4_conv", 6, 4)
+                    text = build_kernels.custom_parallel(text, "q4_conv", 6, 4)
                 text = dense_projections(text, length, phase)
                 final.write_text(text)
                 template = _template(final, model, name, owners[name])
@@ -970,20 +832,20 @@ def prefill_graphs(checkpoint, model, owners, name, root, out, env):
                                        network=name,
                                        codegen_env=env)
                 if phase == "mid":
-                    u._check_calls(path.parent, "qwen36_router", 1)
+                    build_kernels.check_calls(path.parent, "qwen36_router", 1)
                 for kernel in ("q4_conv", "q4_dense"):
-                    u._check_calls(path.parent, kernel, text.count(f'name = "{kernel}"'))
+                    build_kernels.check_calls(path.parent, kernel, text.count(f'name = "{kernel}"'))
                 net = inventory(path)[padded]
                 _check_owner(net, owners[name])
-                stats = u.compile_profile(path.parent)
+                stats = build_kernels.compile_profile(path.parent)
                 for i, alias in enumerate(aliases):
                     target = f"qwen4_pf_L{lid + 4 * i}_{phase}"
                     old = owners[target].Parameter(index)
-                    if u._key(old) != u._key(owners[alias].Parameter(0)) or u._io(
-                            net.Parameter(0)) != u._io(old):
+                    if bm.coefficient_key(old) != bm.coefficient_key(owners[alias].Parameter(0)) or bm.tensor_layout(
+                            net.Parameter(0)) != bm.tensor_layout(old):
                         raise ValueError(f"Bad PF interface or owner at {target}/{length}")
                     parts.append(
-                        u.detach(path, out / f"{target}_{length}.thin", owners[alias], target))
+                        bm.detach(path, out / f"{target}_{length}.thin", owners[alias], target))
                     profiles[f"{target}/{length}"] = stats
                 shutil.rmtree(sub)
         shutil.rmtree(folder)
@@ -1002,11 +864,11 @@ def lm_graphs(checkpoint, work, owner):
         name = _batch_name("qwen4_lm_head", b)
         net = inventory(path)[name]
         _check_owner(net, owner)
-        expected = [(8, [1, b, 8192])] + [(8, [b, 62080])] * 4 + [(0, [b, 4]), (6, [b, 4])]
-        if net.ParameterLength() != 1 or u._io(net.Parameter(0)) != expected:
+        expected = [(8, [1, b, 8192])] + cv.HeadLayout(248320, cv.num_core()).output_types(b)
+        if net.ParameterLength() != 1 or bm.tensor_layout(net.Parameter(0)) != expected:
             raise ValueError(f"Incorrect BF16 logits shape for {name}")
-        profiles[name] = u.compile_profile(work / name[6:])
-        paths.append(u.detach(path, work / (name + ".thin"), owner, name))
+        profiles[name] = build_kernels.compile_profile(work / name[6:])
+        paths.append(bm.detach(path, work / (name + ".thin"), owner, name))
         path.unlink()
         shutil.rmtree(work / name[6:])
     return paths, profiles
@@ -1029,7 +891,7 @@ def _check_base(manifest, cfg):
         manifest,
         {
             "capacity": 131072,
-            "network_count": 169,
+            "network_count": pf.shifted_network_count(manifest, batch=True),
             "shift_stage": True,
             "batched_prefill": True,
             "embed_layout": "cpu_bf16",
@@ -1038,7 +900,7 @@ def _check_base(manifest, cfg):
             "ple_file": "ple_w4.bin",
             "lm_head_quantize": "BF16",
             "lm_head_argmax": True,
-            "logits_slab": 62080,
+            "logits_slab": 248320 // cv.num_core(),
             "rope_layout": "cpu",
             "conv_layout": "1x4x8192",
             "decode_batches": [1, 2, 4],
@@ -1088,7 +950,7 @@ def _check_base(manifest, cfg):
     )
 
 
-def network_names(cfg, *, upgraded=False):
+def network_names(cfg, *, upgraded=False, group_index=None):
     from llm import Qwen4Fused4Core as fused
 
     names = set(
@@ -1097,7 +959,7 @@ def network_names(cfg, *, upgraded=False):
                                      embed_layout="cpu_bf16",
                                      rope_layout="cpu",
                                      vision_prep="cpu",
-                                     shift_stage=True))
+                                     shift_stage=True, group_index=group_index))
     names.update(f"qwen4_pf_L{i}_{phase}" for i in range(40) for phase in ("pre", "mid"))
     names.update(f"qwen4_cb_fa_{w}" for w in (64, 128, 512, 2304))
     for batch in range(2, 9) if upgraded else (2, 4):
@@ -1106,22 +968,18 @@ def network_names(cfg, *, upgraded=False):
         if batch > 4:
             names.add(f"qwen4_cb_scatter_b{batch}")
     if upgraded:
-        names.remove("qsa_select")
+        names.discard("qsa_select")
         names.update({"qwen4_qsa_fa", "qwen4_pair_fa", "qwen4_pair_qsa_fa"})
         names.update(_window_name(name) for name, _ in SHIFT[1:])
         names.update(f"qwen4_qsa_query_{i}" for i in range(3, 40, 4))
-        names.update(f"qwen4_pf_expert_mlp_{w}x" for w in u.EXPERT_WIDTHS if w > 4)
+        names.update(f"qwen4_pf_expert_mlp_{w}x" for w in ops.EXPERT_WIDTHS if w > 4)
     return names
 
 
 def external_files(base):
     """Read-only validation. A transition table is optional on either variant."""
     embed, ple, trans = (base / n for n in ("embed_bf16.bin", "ple_w4.bin", "ple_trans_v1.bin"))
-    with embed.open("rb") as f:
-        header = f.read(64)
-    if (len(header) != 64 or embed.stat().st_size != 64 + 248320 * 2048 * 2
-            or struct.unpack_from("<4s6I", header) != (b"EMBF", 1, 248320, 2048, 0, 4096, 64)):
-        raise ValueError("Invalid external BF16 embedding")
+    up.embedding(embed, 248320, 2048)
     with ple.open("rb") as f:
         header = f.read(256)
     if len(header) != 256 or struct.unpack_from(
@@ -1160,16 +1018,11 @@ def command_hashes(model, names):
                 continue
             for i in range(net.ParameterLength()):
                 stage = net.Parameter(i)
-                subnet = stage.SubNet(0)
-                if subnet.CoreCommandsLength() != stage.CoreNum():
-                    raise ValueError(f"Missing command streams: {name}[{i}]")
                 h = hashlib.sha256()
-                for c in range(stage.CoreNum()):
-                    core = subnet.CoreCommands(c)
-                    if not core.GdmaTiuCommandsLength():
+                for c, groups in enumerate(cv.command_groups(stage)):
+                    if not groups:
                         raise ValueError(f"Missing core {c}: {name}[{i}]")
-                    for j in range(core.GdmaTiuCommandsLength()):
-                        cmd = core.GdmaTiuCommands(j)
+                    for j, cmd in enumerate(groups):
                         for blob in (cmd.BinaryBdc(), cmd.BinaryGdma()):
                             start, length = blob.Start(), blob.Size()
                             if start + length > size:
@@ -1201,7 +1054,7 @@ def _query_template(checkpoint, root):
         [
             "tpuc-opt",
             source.name,
-            "--processor-assign=chip=bm1684x2 mode=BF16 num_device=1 num_core=4 addr_mode=io_tag",
+            f"--processor-assign=chip=bm1684x2 mode=BF16 num_device=1 num_core={cv.num_core()} addr_mode=io_tag",
             "--processor-top-optimize",
             "--convert-top-to-tpu=weightFileName=qsa.npz asymmetric=False q_group_size=0 q_symmetric=False",
             "--canonicalize",
@@ -1268,11 +1121,8 @@ def join_query(text, groups):
 
 
 def _command_locations(stage):
-    sub = stage.SubNet(0)
-    for i in range(stage.CoreNum()):
-        core = sub.CoreCommands(i)
-        for j in range(core.GdmaTiuCommandsLength()):
-            cmd = core.GdmaTiuCommands(j)
+    for i, groups in enumerate(cv.command_groups(stage)):
+        for j, cmd in enumerate(groups):
             for chunk in (cmd.BinaryBdc(), cmd.BinaryGdma()):
                 yield i, j, chunk.Start(), chunk.Size()
 
@@ -1287,8 +1137,8 @@ def query_graphs(checkpoint, model, owners, work, manifest):
     parts = {i: [] for i in range(3, 40, 4)}
     for layer in parts:
         other = owners[f"qsa_group_{layer}"]
-        if (other.ParameterLength() != 3 or u._layout(other) != u._layout(net)
-                or u._io(q1) != u._io(other.Parameter(2))
+        if (other.ParameterLength() != 3 or bm.layout(other) != bm.layout(net)
+                or bm.tensor_layout(q1) != bm.tensor_layout(other.Parameter(2))
                 or tuple(_command_locations(other.Parameter(2))) != shared):
             raise ValueError(f"Nonuniform QSA group at layer {layer}")
     query = _query_template(checkpoint, work)
@@ -1327,17 +1177,17 @@ def query_graphs(checkpoint, model, owners, work, manifest):
                                network="qsa_group_3")
         stage = inventory(path)[path.stem]
         _check_owner(stage, net)
-        expected = u._io(q1)[:3] + [(8, [groups, 128]), (8, [groups])]
-        if u._io(stage.Parameter(0)) != expected:
+        expected = bm.tensor_layout(q1)[:3] + [(8, [groups, 128]), (8, [groups])]
+        if bm.tensor_layout(stage.Parameter(0)) != expected:
             raise ValueError(f"Q1 I/O mismatch for {groups} groups")
-        stats = u.compile_profile(path.parent)
+        stats = build_kernels.compile_profile(path.parent)
         for layer, stages in parts.items():
             target = f"qwen4_qsa_query_{layer}"
             owner = owners[f"qsa_group_{layer}"]
-            stages.append(u.detach(path, sub / (target + ".thin"), owner, target))
+            stages.append(bm.detach(path, sub / (target + ".thin"), owner, target))
             profiles[f"{target}/{groups}"] = stats
         path.unlink()
-    paths = [u._combine(stages, work / f"query_{i}.bmodel") for i, stages in parts.items()]
+    paths = [bm.combine(stages, work / f"query_{i}.bmodel") for i, stages in parts.items()]
     return paths, profiles
 
 
@@ -1360,7 +1210,7 @@ def _graph_job(kind, name, checkpoint, model, work, env, manifest):
             parts.extend(graphs)
             profiles.update(stats)
         qsa = dict(manifest)
-        owner = inventory(model, legacy=True)["qsa_select"]
+        owner = inventory(model, legacy=True).get("qsa_select")
         graphs, stats = gather_graph(model, owner, root / "gather", qsa, env)
         updates["qsa_select_layout"] = qsa["qsa_select_layout"]
         profiles.update(stats)
@@ -1384,7 +1234,7 @@ def _graph_job(kind, name, checkpoint, model, work, env, manifest):
             raise ValueError("Different single-query BF16 attention commands")
         text = (root / "fa_final.mlir").read_text()
         parts, profiles = window_graphs(model, owners, name, text, root / "sparse", root, env)
-        return [u._combine(parts, root / "cb.bmodel")], profiles, {"qsa_window_fused": True}
+        return [bm.combine(parts, root / "cb.bmodel")], profiles, {"qsa_window_fused": True}
     if kind == "query":
         parts, profiles = query_graphs(checkpoint, model, owners, root, manifest)
         return parts, profiles, {"qsa_query_fused": True}
@@ -1393,7 +1243,7 @@ def _graph_job(kind, name, checkpoint, model, work, env, manifest):
         return parts, profiles, {}
     build = {"pf": prefill_graphs, "shift": shift_graphs}[kind]
     parts, profiles = build(checkpoint, model, owners, name, root, root, env)
-    path = u._combine(parts, root / (name + ".bmodel"))
+    path = bm.combine(parts, root / (name + ".bmodel"))
     if sum(net.ParameterLength() for net in inventory(path).values()) != len(profiles):
         raise ValueError(f"Incomplete {tag} build")
     for part in parts:
@@ -1402,7 +1252,6 @@ def _graph_job(kind, name, checkpoint, model, work, env, manifest):
 
 
 def compile_parts(checkpoint, model, work, manifest, jobs):
-    from concurrent.futures import ProcessPoolExecutor
     from multiprocessing import get_context
 
     env = kernel_env(
@@ -1414,7 +1263,7 @@ def compile_parts(checkpoint, model, work, manifest, jobs):
     queue = [("pf", name) for name in templates] + [("shift", name) for name in templates]
     queue += [("aux", None), ("lm", None), ("query", None), ("window", None), ("pair", None)]
     parts, profiles = [], {}
-    with ProcessPoolExecutor(max_workers=jobs, mp_context=get_context("spawn")) as pool:
+    with cv.workers(jobs, processes=True, mp_context=get_context("spawn")) as pool:
         futures = [
             pool.submit(_graph_job, kind, name, checkpoint, model, work, env, dict(manifest))
             for kind, name in queue
@@ -1433,45 +1282,29 @@ def audit_profiles(profiles):
     if not profiles:
         raise ValueError("Missing compiler profiles")
     for label, cores in profiles.items():
-        if len(cores) != 4 or any(
+        if len(cores) != cv.num_core() or any(
                 min(c["total"], c["end"]) <= 1 or max(c["bdc"], c["gdma"]) <= 1 for c in cores):
             raise ValueError(f"Missing core work for {label}")
 
 
 def upgrade(checkpoint, base, output, scratch, *, jobs=1):
-    """Export from a matched HF checkpoint and immutable 169-graph volume.
+    """Export from a matched HF checkpoint and immutable shifted volume.
 
     Use private scratch with space for the simultaneous MLIR workers, and
     sufficient memory for model_tool to combine the ~20 GB BModel. Publish
     only after verifying all coefficient and external payload bytes.
     """
-    checkpoint, base, output, scratch = (p.resolve() for p in (checkpoint, base, output, scratch))
-    if output.exists():
-        raise FileExistsError(output)
-    if jobs < 1 or any(
-            dst.is_relative_to(src) for src in (base, checkpoint) for dst in (output, scratch)):
-        raise ValueError("Use at least one job and keep build directories outside both inputs")
-    if scratch.is_relative_to(output):
-        raise ValueError("Scratch must be outside the new volume")
-    manifest = json.loads((base / "model-manifest.json").read_text())
-    cfg = json.loads((checkpoint / "config.json").read_text())
-    _check_base(manifest, cfg)
-    if cfg != json.loads((base / "config/config.json").read_text()):
-        raise ValueError("Checkpoint and volume configurations differ")
-    model = base / manifest["model"]
-    files = external_files(base)
-    owners = inventory(model, legacy=True)
-    if owners.keys() != network_names(cfg):
-        raise ValueError("Expected complete 169-graph Qwen4 base")
-    check_experts(model)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    scratch.mkdir(parents=True, exist_ok=True)
-    with (
-            tempfile.TemporaryDirectory(dir=scratch) as temp,
-            tempfile.TemporaryDirectory(dir=output.parent) as staging,
-    ):
-        work, dest = Path(temp), Path(staging) / "volume"
-        dest.mkdir()
+    with up.workspace(checkpoint, base, output, scratch, _check_base, jobs=jobs) as volume:
+        checkpoint, base, work, dest = volume.checkpoint, volume.base, volume.work, volume.dest
+        cfg, manifest = volume.config, volume.manifest
+        model = base / manifest["model"]
+        files = external_files(base)
+        owners = inventory(model, legacy=True)
+        group_index = manifest.get("qsa_select_layout") == "group_index_v1"
+        if owners.keys() != network_names(cfg, group_index=group_index):
+            raise ValueError("Expected complete shifted Qwen4 base matching the QSA layout")
+        check_experts(model)
+
         parts, profiles = compile_parts(checkpoint, model, work, manifest, jobs)
         audit_profiles(profiles)
         out = dest / model.name
@@ -1487,53 +1320,22 @@ def upgrade(checkpoint, base, output, scratch, *, jobs=1):
         if commands != command_hashes(out, inherited):
             raise ValueError("Inherited command streams changed")
         manifest.update(network_count=len(merged), decode_batches=list(range(1, 9)))
-        shutil.copytree(base / "config", dest / "config")
-        for source in files:
-            target = dest / source.name
-            shutil.copyfile(source, target)
-            if u._sha256(source) != u._sha256(target):
-                raise ValueError(f"Mismatch in {source.name}")
-        u._write(dest / "model-manifest.json", manifest)
-        audit = dest / "audit"
-        audit.mkdir()
-        u._write(audit / "compiler_profile.json", profiles)
-        u._write(audit / "coefficient_sha256.json", hashes)
-        u._write(audit / "inherited_commands_sha256.json", commands)
-        (audit / "model_info.txt").write_text(info)
-        u._write(
-            audit / "inventory.json",
-            {
-                name: {
-                    "addr_mode":
-                    net.AddrMode(),
-                    "cores":
-                    net.Parameter(0).CoreNum(),
-                    "stages":
-                    net.ParameterLength(),
-                    "dynamic":
-                    sum(
-                        bool(
-                            net.Parameter(i).IsDynamic() or net.Parameter(i).SubNet(0).IsDynamic())
-                        for i in range(net.ParameterLength())),
-                    "host_bytes":
-                    sum(net.Parameter(i).CpuMemSize() for i in range(net.ParameterLength())),
-                    "inherited":
-                    name in inherited,
-                }
-                for name, net in sorted(merged.items())
-            },
+        inventory_audit = {
+            name: {
+                "addr_mode": net.AddrMode(),
+                "cores": net.Parameter(0).CoreNum(),
+                "stages": net.ParameterLength(),
+                "dynamic": sum(bool(net.Parameter(i).IsDynamic() or net.Parameter(i).SubNet(0).IsDynamic())
+                               for i in range(net.ParameterLength())),
+                "host_bytes": sum(net.Parameter(i).CpuMemSize() for i in range(net.ParameterLength())),
+                "inherited": name in inherited,
+            }
+            for name, net in sorted(merged.items())
+        }
+        return volume.publish(
+            files, profiles, hashes, info, full_checksums=True,
+            extra_audit={"inherited_commands_sha256": commands, "inventory": inventory_audit},
         )
-        u._write(
-            audit / "sha256.json",
-            {
-                str(p.relative_to(dest)): u._sha256(p)
-                for p in sorted(dest.rglob("*")) if p.is_file()
-            },
-        )
-        if output.exists():
-            raise FileExistsError(output)
-        dest.rename(output)
-    return output / model.name
 
 
 def main():
@@ -1547,12 +1349,14 @@ def main():
     parser.add_argument("--base",
                         type=Path,
                         required=True,
-                        help="Read-only 169-network Tier-2 BF16 volume")
+                        help="Read-only shifted Tier-2 BF16 volume")
     parser.add_argument("--output", type=Path, required=True, help="New volume directory")
     parser.add_argument("--scratch", type=Path, required=True, help="Temporary compiler storage")
     parser.add_argument("--jobs", type=int, default=1, help="Independent MLIR worker processes")
+    cv.add_core_argument(parser)
     args = parser.parse_args()
-    print(upgrade(args.checkpoint, args.base, args.output, args.scratch, jobs=args.jobs))
+    with cv.target(args.num_core):
+        print(upgrade(args.checkpoint, args.base, args.output, args.scratch, jobs=args.jobs))
 
 
 if __name__ == "__main__":

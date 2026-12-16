@@ -1,23 +1,24 @@
 """Static PaddleOCR-VL-1.8 for BM1684X2 (tpu-mlir 1.30.2-38).
 
-Run python PaddleOCRVL18.py CHECKPOINT NEW_BUILD_DIR
+Run python -m llm.PaddleOCRVL18 CHECKPOINT NEW_BUILD_DIR
 in a scratch directory. Defaults to native BF16 across vision, prefill, decode,
-and LM head. The four-core GQA kernel partitions KV heads, so
+and LM head. The GQA kernel partitions KV heads, so
 store each pair twice, adjacent per head. Two layers share a launch and
 four history inputs. Each decode window includes its current token.
 """
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import numpy as np
 import torch
 
 if __package__:
     from . import Qwen3_5Fused4Core as dense
+    from . import cv84x6 as cv
 else:
+    import cv84x6 as cv
     import Qwen3_5Fused4Core as dense
 
 
@@ -145,11 +146,43 @@ def lm_head(m, r, weights, *, right_transpose=True):
     m.create_return_op([am.indices])
 
 
+def embedding(m, table, size, weights):
+    """Preserve the row-major BF16 table and the single-token lookup ABI.
+
+    A scalar Gather otherwise lowers to one core even with --num_core 4.
+    Split the vector into adjacent subrows, gather one subrow per worker,
+    and present the joined output with its original shape. The prefill
+    stage already splits on ids. Both stages share identical table bytes.
+    """
+    loc, _, top, _, _ = dense._mlir_env()
+    n = cv.num_core() if size == 1 else 1
+    shape = [103424 * n, 1024 // n]
+    weights["tokens"] = table.reshape(shape)
+    ids = m.create_input_op(loc("ids"), 0)
+    if n > 1:
+        scalar = m.get_tensor_type([1, 1], m.mlir_type["INT32"])
+        base = top.MulConstOp(scalar, ids, const_val=float(n), loc=loc("base"), ip=m.insert_point).output
+        cols = [base] + [
+            top.AddConstOp(scalar, base, const_val=float(i), loc=loc(f"col{i}"), ip=m.insert_point).output
+            for i in range(1, n)
+        ]
+        ids = top.ConcatOp(m.get_tensor_type([1, n], m.mlir_type["INT32"]), cols,
+                           axis=1, loc=loc("rows"), ip=m.insert_point).output
+    x = top.GatherOp(m.get_tensor_type([1, size * n, shape[1]]),
+                     m.create_weight_op("tokens", shape), ids, axis=0,
+                     loc=loc("vectors" if n > 1 else "lookup"), ip=m.insert_point).output
+    if n > 1:
+        output = [1, 1, 1024]
+        x = top.ReshapeOp(m.get_tensor_type(output), x, shape=output, loc=loc("lookup"),
+                          ip=m.insert_point).output
+    m.create_return_op([x])
+
+
 def emit(root, folder, name, size, *, quant="BF16"):
     cfg = json.loads((root / "config.json").read_text())
     validate(cfg)
     r = dense.SafetensorsReader(root)
-    loc, _, top, importer, platform = dense._mlir_env()
+    _, _, _, importer, platform = dense._mlir_env()
     if name == "vit":
         inputs, outputs = [[size**2, 588], [size**2]], [[size**2//4, 1024]]
     elif name == "embedding":
@@ -167,12 +200,7 @@ def emit(root, folder, name, size, *, quant="BF16"):
         if name == "vit":
             vision(m, r, size, weights)
         elif name == "embedding":
-            weights["tokens"] = r.f32("model.embed_tokens.weight")
-            x = top.GatherOp(m.get_tensor_type(outputs[0]),
-                             m.create_weight_op("tokens", [103424, 1024]),
-                             m.create_input_op(loc("ids"), 0), axis=0,
-                             loc=loc("lookup"), ip=m.insert_point).output
-            m.create_return_op([x])
+            embedding(m, r.f32("model.embed_tokens.weight"), size, weights)
         elif name == "lm_head":
             lm_head(m, r, weights, right_transpose=(quant == "BF16"))
         else:
@@ -186,8 +214,14 @@ def build(root, out, job, quant):
     folder = out / f"{name}_{size}"
     folder.mkdir(parents=True)
     emit(root, folder, name, size, quant=quant)
-    args = ["model_deploy.py", "--mlir", "model.mlir", "--chip", "bm1684x2", "--num_core",
-            "4", "--addr_mode", "io_tag", "--quantize", quant, "--model", "part.bmodel"]
+    args = ["model_deploy.py", "--mlir", "model.mlir", "--chip", cv.resolve_chip(), "--num_core",
+            str(cv.num_core()), "--addr_mode", "io_tag", "--quantize", quant, "--model", "part.bmodel"]
+    if name == "embedding" and size == 1 and cv.num_core() > 1:
+        # 1.30.2 lowers arithmetic through the selected floating-point mode.
+        # F32 represents every subrow index (0..413695) exactly. BF16 cannot.
+        ops = ["base", "rows", *(f"col{i}" for i in range(1, cv.num_core()))]
+        (folder / "index.qtable").write_text("".join(f"{op} F32\n" for op in ops))
+        args.extend(["--quantize_table", "index.qtable"])
     if name not in ("embedding", "vit"):
         args.append("--quant_input")
     args.append("--quant_output_bf16" if name == "vit" else "--quant_output")
@@ -295,28 +329,32 @@ def parse_args(argv=None):
                         help="Decode blocks and ArgMax head")
     parser.add_argument("--vision", choices=("BF16", "W8BF16"), default="BF16")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
+    cv.add_core_argument(parser)
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
-    root, out = args.checkpoint.resolve(), args.output.resolve()
+    with cv.target(args.num_core):
+        root, out = args.checkpoint.resolve(), args.output.resolve()
 
-    def compile_part(job):
-        quant = {"vit": args.vision, "embedding": "BF16"}.get(job[0], args.decoder)
-        if job[0].startswith("pf"):
-            quant = args.prefill
-        return build(root, out, job, quant)
+        def compile_part(job):
+            quant = {"vit": args.vision, "embedding": "BF16"}.get(job[0], args.decoder)
+            if job[0].startswith("pf"):
+                quant = args.prefill
+            return build(root, out, job, quant)
 
-    with ThreadPoolExecutor(args.workers) as pool:
-        parts = list(pool.map(compile_part, jobs()))
-    model = out / "paddleocr-vl-1.8.bmodel"
-    subprocess.run(["model_tool", "--combine", *parts, "-o", model], check=True)
-    info = subprocess.check_output(["model_tool", "--info", model], text=True)
-    (out / "model.info").write_text(info)
-    if ("host mem size: 0 " not in info or "dynamic" in info or
-            info.count("addr mode: 2") != 21 or info.count("core num:") != len(parts)):
-        raise ValueError("Unexpected OCR-VL graph ABI or CPU subgraph")
+        with cv.workers(args.workers) as pool:
+            parts = list(pool.map(compile_part, jobs()))
+        model = out / "paddleocr-vl-1.8.bmodel"
+        subprocess.run(["model_tool", "--combine", *parts, "-o", model], check=True)
+        info = subprocess.check_output(["model_tool", "--info", model], text=True)
+        (out / "model.info").write_text(info)
+        if ("host mem size: 0 " not in info or "dynamic" in info or
+                info.count("addr mode: 2") != 21 or info.count("core num:") != len(parts)):
+            raise ValueError("Unexpected OCR-VL graph ABI or CPU subgraph")
+        cv.verify_core_counts(info)
+        cv.write_aux_manifest(model)
 
 
 if __name__ == "__main__":

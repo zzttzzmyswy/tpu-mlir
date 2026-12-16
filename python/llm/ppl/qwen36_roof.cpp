@@ -1,11 +1,11 @@
 // Isolated four-core measurements. Never linked into the inference model.
-#include "qwen36_kernel.h"
+#include "cv84x6_kernel.h"
 
 extern "C" bool local_gen_support_roof(void *, int) { return false; }
 
 namespace {
 void bandwidth(int core, const tensor_spec_t &x, const tensor_spec_t &y) {
-  using namespace qwen36;
+  using namespace cv84x6;
   constexpr int MiB = 1 << 20;
   const dim4 contiguous = {1, 512, 1, 1024};
   const bool read = x.dims == 4, write = y.dims == 4;
@@ -32,7 +32,7 @@ void bandwidth(int core, const tensor_spec_t &x, const tensor_spec_t &y) {
 }
 
 void kv_read(int core, const tensor_spec_t &x, const tensor_spec_t &y) {
-  using namespace qwen36;
+  using namespace cv84x6;
   const bool strided = x.shape[1] == 512;
   if (strided)
     check(x, kBf16, {512, 512, 4, 256});
@@ -48,7 +48,7 @@ void kv_read(int core, const tensor_spec_t &x, const tensor_spec_t &y) {
 }
 
 void matmul(int core, const tensor_spec_t *in, const tensor_spec_t &out) {
-  using namespace qwen36;
+  using namespace cv84x6;
   constexpr int m = 256, k = 2048, n = 512;
   constexpr int X = 0, W = 64 * 1024, Y = 192 * 1024;
   check(in[0], kBf16, {4, m, k});
@@ -66,15 +66,17 @@ void matmul(int core, const tensor_spec_t *in, const tensor_spec_t &out) {
 extern "C" int backend_api_roof_global(void *, int, tensor_spec_t *in,
                                        tensor_spec_t *out, void *node) {
   tpu_set_id_node(node);
-  const int core = tpu_workitem_index();
-  if (core < 0 || core >= 4) std::abort();
-  if (in[0].shape[0] == 512)
-    kv_read(core, *in, *out);
-  else if (in[0].dims == 3 && in[0].shape[1] == 256)
-    matmul(core, in, *out);
-  else
-    bandwidth(core, *in, *out);
+  const int worker = tpu_workitem_index();
+  cv84x6::for_tiles(worker, [&](int core) {
+    if (core < 0 || core >= 4) std::abort();
+    if (in[0].shape[0] == 512)
+      kv_read(core, *in, *out);
+    else if (in[0].dims == 3 && in[0].shape[1] == 256)
+      matmul(core, in, *out);
+    else
+      bandwidth(core, *in, *out);
+  });
   tpu_get_id_node(node);
-  qwen36::record("roof.used", core);
+  cv84x6::record("roof.used", worker);
   return 0;
 }

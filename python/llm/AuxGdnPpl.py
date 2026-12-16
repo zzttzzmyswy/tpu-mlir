@@ -1,4 +1,4 @@
-"""Shared 4-core PPL GDN + fused causal Conv1d + chunked MatMul support for
+"""Shared PPL GDN + fused causal Conv1d + chunked MatMul support for
 CV84X6 auxiliary linear-attention models (WeMM-Embedding-Omni-0.9B/3B, Valen-0.8B).
 
 All three models share the exact GDN geometry: kh=16, vh=16, d=128, conv_k=4,
@@ -6,7 +6,6 @@ qkv=6144, z=2048, stateless zero initial state, L in {64, 128, 256, 512, 1024, 2
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
@@ -16,7 +15,11 @@ import numpy as np
 
 if __package__:
     from . import Qwen3_5Fused4Core as dense
+    from . import cv84x6 as cv
+    from . import cv84x6_kernels as build_kernels
 else:
+    import cv84x6 as cv
+    import cv84x6_kernels as build_kernels
     import Qwen3_5Fused4Core as dense
 
 
@@ -27,72 +30,11 @@ def _tpuc_root() -> Path:
     return Path(tpu_mlir.__file__).resolve().parent
 
 
-def _jit_environment(directory: Path) -> dict[str, str]:
-    home = directory.resolve() / "home"
-    home.mkdir(parents=True, exist_ok=True)
-    return dict(os.environ, HOME=str(home))
-
-
-def _check_calls(folder: Path, kernel: str, calls: int) -> None:
-    marker = folder / (kernel + ".used")
-    if calls and (not marker.is_file() or marker.stat().st_size < calls):
-        raise ValueError(f"Expected at least {calls} {kernel} calls in {folder}")
-
-
-def _build_kernel(work: Path, src: Path, symbol: str) -> Path:
-    """Compile a PPL kernel into a private shared library with call tracking."""
-    root = _tpuc_root()
-    project = Path(os.environ.get("PPL_PROJECT_ROOT", root / "cross_toolchains/ppl_compile"))
-    runtime = project / "deps"
-    repo = Path(__file__).resolve().parents[2]
-    backend = repo / "lib/PplBackend"
-    folder = work / src.stem
-    folder.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, PPL_RUNTIME_PATH=str(runtime), PPL_PROJECT_ROOT=str(project))
-    subprocess.run(
-        [project / "bin/ppl-compile", src, "--I", project / "inc", "--desc", "--O2", "--o", "."],
-        cwd=folder, check=True, env=env,
-    )
-    mapping = runtime / "chip/chip_map_dev.json"
-    if not mapping.is_file():
-        mapping = runtime / "chip/chip_map.json"
-    chips = json.loads(mapping.read_text())
-    if "bm1684x2" not in chips:
-        raise ValueError(f"CV84X6 missing in {mapping}")
-    pairs = ",\n".join("{" + json.dumps(k) + "," + json.dumps(v) + "}" for k, v in chips.items())
-    (folder / "include/chip_map.h").write_text(
-        "#pragma once\n#include <unordered_map>\n#include <string>\n"
-        "static std::unordered_map<std::string,std::string> CHIP_MAP = {\n" + pairs + "};\n"
-    )
-    sources = sorted((folder / "host").glob("*.cpp"))
-    source, = sources
-    text = source.read_text()
-    calls = [m.end() for m in re.finditer(r'^  ret = ppl_jit_call\(.*"' + symbol + '".*$',
-                                          text, flags=re.MULTILINE)]
-    if len(calls) != 1:
-        raise ValueError(f"Unsupported PPL host generator for {symbol}")
-    end, = calls
-    source.write_text(
-        text[:end]
-        + f'\n  if (!ret) {{\n    FILE *f = fopen("{src.stem}.used", "ab");\n'
-          f"    if (!f) abort();\n    fputc('1', f);\n    fclose(f);\n  }}"
-        + text[end:]
-    )
-    includes = [folder / "include", runtime / "common/dev/kernel", runtime / "common/host/include",
-                root / "include", backend / "include"]
-    lib = folder / "kernel.so"
-    subprocess.run(
-        ["g++", "-DSOPHON", "-std=c++17", "-O2", "-fPIC", "-shared",
-         *["-I" + str(p) for p in includes], *sources, "-o", lib],
-        check=True, env=env,
-    )
-    return lib
-
-
 def build_aux_ppl_env(work: Path) -> dict[str, str]:
     """Compile private aux_gdn_recur (BF16 + FP16) PPL kernels and aux_conv_pf
     custom-op plugin into an isolated directory and return subprocess env."""
     root = _tpuc_root()
+    os.environ.setdefault("TPUC_ROOT", str(root))
     project = Path(os.environ.get("PPL_PROJECT_ROOT", root / "cross_toolchains/ppl_compile"))
     runtime = project / "deps"
     headers = runtime / "chip/tpub_9_3/TPU1686/kernel/include"
@@ -102,15 +44,15 @@ def build_aux_ppl_env(work: Path) -> dict[str, str]:
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
 
-    lib_bf16 = _build_kernel(work / "gdn_bf16", ppl / "aux_gdn_recur.pl", "aux_gdn_recur_bf16")
-    lib_f16 = _build_kernel(work / "gdn_f16", ppl / "aux_gdn_recur_f16.pl", "aux_gdn_recur_f16")
+    lib_bf16 = build_kernels.build_kernel(work / "gdn_bf16", ppl / "aux_gdn_recur.pl", "aux_gdn_recur_bf16")
+    lib_f16 = build_kernels.build_kernel(work / "gdn_f16", ppl / "aux_gdn_recur_f16.pl", "aux_gdn_recur_f16")
 
     inc_bf16 = lib_bf16.parent / "include"
     inc_f16 = lib_f16.parent / "include"
     plugin = work / "libbackend_custom.so"
     subprocess.run(
         [
-            "g++", "-O2", "-std=c++17", "-D__bm1684x2__", "-DSOPHON", "-shared", "-fPIC",
+            "g++", build_kernels.core_flag(), "-O2", "-std=c++17", "-D__bm1684x2__", "-DSOPHON", "-shared", "-fPIC",
             "-I", str(repo / "include"),
             "-I", str(headers),
             "-I", str(inc_bf16),
@@ -130,7 +72,7 @@ def build_aux_ppl_env(work: Path) -> dict[str, str]:
     if not link.exists():
         link.symlink_to(plugin.name)
 
-    env = _jit_environment(work)
+    env = build_kernels.jit_environment(work)
     env["TPUC_ROOT"] = str(root)
     env["LD_PRELOAD"] = f"{lib_bf16}:{lib_f16}:{root}/lib/libppl_host.so"
     env["LD_LIBRARY_PATH"] = os.pathsep.join(
@@ -300,7 +242,7 @@ def emit_aux_mlp_ppl(m, p: str, x_op, meta: dict, cfg: dict, L: int, *, chunk_l:
 
 def emit_aux_lin_pre_ppl(m, lid: int, in0, in_conv, meta: dict, cfg: dict, L: int,
                          *, chunk_l: int = 512):
-    """Emit linear-attention pre-projection + fused 4-core aux_conv_pf CustomOp."""
+    """Emit linear-attention pre-projection + fused aux_conv_pf CustomOp."""
     from mlir.ir import ArrayAttr, Location
 
     loc, _, top, _, _ = dense._mlir_env()
@@ -334,7 +276,7 @@ def emit_aux_lin_pre_ppl(m, lid: int, in0, in_conv, meta: dict, cfg: dict, L: in
 
 
 def emit_aux_gdn_ppl(m, q, k, v, g, beta, rec, constants, L: int, prefix: str):
-    """Emit stateless 4-core on-chip aux_gdn_recur CustomOp."""
+    """Emit stateless on-chip aux_gdn_recur CustomOp."""
     from mlir.ir import ArrayAttr
 
     loc, _, top, _, _ = dense._mlir_env()
@@ -429,7 +371,7 @@ def emit_aux_attn_layer_ppl(m, lid: int, x_op, cos, sin, mask, meta: dict, cfg: 
 
 
 def wrap_all_custom_parallel(text: str, kernels: dict[str, tuple[int, int]]) -> str:
-    """Wrap every matching tpu.Custom call in final.mlir inside a 4-core tpu.CoreParallel."""
+    """Wrap every matching tpu.Custom call in final.mlir inside a tpu.CoreParallel region for multi-core targets."""
     out_lines = []
     idx = 0
     for line in text.splitlines():
@@ -445,30 +387,8 @@ def wrap_all_custom_parallel(text: str, kernels: dict[str, tuple[int, int]]) -> 
             out_lines.append(line)
             continue
         inputs, outputs = kernels[matched_kernel]
-        arity = f":{outputs}" if outputs > 1 else ""
-        m = re.fullmatch(
-            r'\s*(%\d+)' + arity + r' = "tpu\.Custom"\((.*?), (%\d+)\) (\{.*?\}) : '
-            r"\((.*?), none\) -> (.*?) (loc\(.*\))",
-            line,
-        )
-        if not m:
-            raise ValueError(f"Unsupported tpu.Custom form for {matched_kernel}: {line}")
-        result, operands, none, attrs, types, out, loc_s = m.groups()
-        if (len(operands.split(",")) != inputs or types.count("tensor<") != inputs
-                or out.count("tensor<") != outputs or out.startswith("(") != (outputs > 1)):
-            raise ValueError(f"Unexpected {matched_kernel} signature: {line}")
-        prefix = f"auxp{idx}_"
+        out_lines.append(build_kernels.parallel_line(line, matched_kernel, inputs, outputs, f"auxp{idx}_"))
         idx += 1
-        out_lines.append(f'      {result}{arity} = "tpu.CoreParallel"({operands}) ({{')
-        for core in range(4):
-            out_lines.append(
-                f'        %{prefix}{core}{arity} = "tpu.Custom"({operands}, {none}) {attrs} '
-                f": ({types}, none) -> {out} {loc_s}"
-            )
-        values = ", ".join(f"%{prefix}0#{i}" for i in range(outputs)) if outputs > 1 else f"%{prefix}0"
-        sig = out if outputs > 1 else f"({out})"
-        out_lines.append(f'        "tpu.Yield"({values}) : {sig} -> () {loc_s}')
-        out_lines.append(f"      }}) {{offset = 0 : i64, size = 4 : i64}} : ({types}) -> {out} {loc_s}")
     return "\n".join(out_lines) + "\n"
 
 
@@ -476,7 +396,7 @@ def deploy_with_aux_ppl(folder: Path, quant: str, env: dict[str, str], *,
                         expected_gdn: int = 3, expected_conv: int = 3,
                         bf16_output: bool = False) -> Path:
     """Lower, optimize, deduplicate chunked MatMul weights, wrap aux_conv_pf/aux_gdn_recur
-    in 4-core CoreParallel, and codegen."""
+    in CoreParallel for multi-core targets, and codegen."""
     q_low = quant.lower()
     tpu_mlir = folder / f"model_bm1684x2_{q_low}_tpu.mlir"
     pre_addr_mlir = folder / f"model_bm1684x2_{q_low}_pre_addr.mlir"
@@ -491,7 +411,7 @@ def deploy_with_aux_ppl(folder: Path, quant: str, env: dict[str, str], *,
     cmds = [
         [
             "tpuc-opt", "model.mlir",
-            f'--processor-assign=chip=bm1684x2 mode={quant} num_device=1 num_core=4 addr_mode=io_tag high_precision=False',
+            f'--processor-assign=chip=bm1684x2 mode={quant} num_device=1 num_core={cv.num_core()} addr_mode=io_tag high_precision=False',
             "--processor-top-optimize",
             f'--convert-top-to-tpu=weightFileName={tpu_weights} asymmetric=False doWinograd=False q_group_size={q_group} q_symmetric={q_sym} matmul_perchannel=False gelu_mode=normal',
             "--canonicalize", "--weight-fold",
@@ -543,12 +463,12 @@ def deploy_with_aux_ppl(folder: Path, quant: str, env: dict[str, str], *,
         )
 
     if expected_conv:
-        _check_calls(folder, "aux_conv_pf", expected_conv * 4)
+        build_kernels.check_calls(folder, "aux_conv_pf", expected_conv * cv.num_core())
     if expected_gdn:
         marker = "aux_gdn_recur_f16" if quant == "F16" else "aux_gdn_recur"
-        _check_calls(folder, marker, expected_gdn)
+        build_kernels.check_calls(folder, marker, expected_gdn)
 
-    for core in range(4):
+    for core in range(cv.num_core()):
         prof = folder / f"compiler_profile_{core}.txt"
         if not prof.is_file() or prof.stat().st_size < 100:
             raise ValueError(f"Missing or empty {prof}")

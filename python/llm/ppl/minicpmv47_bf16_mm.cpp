@@ -1,11 +1,11 @@
-#include "minicpmv47_kernel.h"
+#include "cv84x6_kernel.h"
 
-// MiniCPM-V-4.7 full-K 4-core BF16 right_transpose=True Prefill MatMul.
+// MiniCPM-V-4.7 full-K BF16 right_transpose=True Prefill MatMul.
 // Replaces chunked _emit_bf16_rt_matmul_L (which had to split M at M*K<=1M and
 // re-read BF16 weights 4x-8x). Keeps exact full-K BF16 MM2 reduction with zero
 // intermediate K-tiling or quantization changes.
 namespace {
-using namespace minicpmv47;
+using namespace cv84x6;
 constexpr int KiB = 1024;
 
 void bf16_mm(int core, const tensor_spec_t *in, tensor_spec_t *out) {
@@ -85,9 +85,11 @@ extern "C" bool local_gen_support_mc47_bf16_mm_pf(void *, int) { return false; }
 extern "C" int backend_api_mc47_bf16_mm_pf_global(void *, int, tensor_spec_t *in,
                                                   tensor_spec_t *out, void *node) {
   tpu_set_id_node(node);
-  int core = tpu_workitem_index();
-  bf16_mm(core, in, out);
+  const int worker = tpu_workitem_index();
+  cv84x6::for_tiles(worker, [&](int core) {
+    bf16_mm(core, in, out);
+  });
   tpu_get_id_node(node);
-  minicpmv47::record("mc47_bf16_mm_pf.used", core);
+  cv84x6::record("mc47_bf16_mm_pf.used", worker);
   return 0;
 }

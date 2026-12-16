@@ -9,16 +9,17 @@ use a batch dimension internally. All projections see contiguous B*S tokens.
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import numpy as np
 
 if __package__:
     from . import Qwen3_5Fused4Core as dense
+    from . import cv84x6 as cv
 else:
+    import cv84x6 as cv
     import Qwen3_5Fused4Core as dense
 
 BUCKETS = tuple((b, s) for b in (1, 4, 8) for s in (32, 64, 128, 256, 512, 1024, 2048)
@@ -138,8 +139,8 @@ def group(reader, cfg, directory, start, count, b, s):
 
 
 def deploy(folder, quant, *, quant_input=True, bf16_output=False):
-    args = ["model_deploy.py", "--mlir", "model.mlir", "--chip", "bm1684x2",
-            "--num_core", "4", "--addr_mode", "io_tag", "--quantize", quant,
+    args = ["model_deploy.py", "--mlir", "model.mlir", "--chip", cv.resolve_chip(),
+            "--num_core", str(cv.num_core()), "--addr_mode", "io_tag", "--quantize", quant,
             "--quant_output_bf16" if bf16_output else "--quant_output", "--model", "part.bmodel"]
     if quant_input:
         args.append("--quant_input")
@@ -173,9 +174,15 @@ def run(jobs, worker, args, stem):
         worker(args.checkpoint.resolve(), folder, job, args.quantize)
         return folder / "part.bmodel"
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+    with cv.workers(args.workers) as pool:
         parts = list(pool.map(build, jobs))
-    subprocess.run(["model_tool", "--combine", *parts, "-o", out / (stem + ".bmodel")], check=True)
+    model = out / (stem + ".bmodel")
+    subprocess.run(["model_tool", "--combine", *parts, "-o", model], check=True)
+    info = subprocess.check_output(["model_tool", "--info", model], text=True)
+    cv.verify_core_counts(info)
+    if "host mem size: 0 " not in info or "dynamic" in info:
+        raise ValueError("Expected static accelerator-only auxiliary graphs")
+    cv.write_aux_manifest(model)
 
 
 def options(quantizations=("W8BF16", "BF16")):
@@ -184,6 +191,7 @@ def options(quantizations=("W8BF16", "BF16")):
     parser.add_argument("output", type=Path)
     parser.add_argument("--quantize", choices=quantizations, default="BF16")
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
+    cv.add_core_argument(parser)
     return parser.parse_args()
 
 
@@ -191,4 +199,6 @@ if __name__ == "__main__":
     jobs = [("lookup", None)]
     jobs.extend((f"g{i}_b{b}_s{s}", (i, GROUP, b, s))
                 for i in range(0, 28, GROUP) for b, s in BUCKETS)
-    run(jobs, build_part, options(), "qwen3-embedding-0.6b-fused4")
+    args = options()
+    with cv.target(args.num_core):
+        run(jobs, build_part, args, "qwen3-embedding-0.6b-fused4")

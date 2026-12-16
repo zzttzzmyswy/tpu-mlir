@@ -1,4 +1,5 @@
 """Static single-image Qwen4 vision graphs in spatial-merge order."""
+from llm import cv84x6 as cv
 from pathlib import Path
 import math
 import subprocess
@@ -60,7 +61,10 @@ class PatchStem(nn.Module):
 
     def __init__(self, c, height, width, loader, row, col):
         super().__init__()
-        read = lambda key: torch.from_numpy(loader.read('model.visual.' + key))
+
+        def read(key):
+            return torch.from_numpy(loader.read('model.visual.' + key))
+
         weight = read('patch_embed.proj.weight').flatten(1)
         self.register_buffer('weight', weight)
         self.register_buffer('bias', read('patch_embed.proj.bias'))
@@ -87,7 +91,7 @@ class PatchMerger(nn.Module):
         return self.linear_fc2(F.gelu(self.linear_fc1(x)))
 
 
-def export_vision_stage(config, loader, stage, grid, directory, cores=1, only_mlir=False,
+def export_vision_stage(config, loader, stage, grid, directory, cores=None, only_mlir=False,
                         chip='cv84x6'):
     """Export one stage. Stem, all blocks and merger share the configured grid."""
     c = config
@@ -129,6 +133,6 @@ def export_vision_stage(config, loader, stage, grid, directory, cores=1, only_ml
     from llm.Qwen4AuxGraphs import resolve_chip
     target = (Path(directory) / (name + '.bmodel')).resolve()
     subprocess.run(['model_deploy.py', '--mlir', name + '.mlir', '--chip', resolve_chip(chip),
-                    '--quantize', 'BF16', '--num_core', str(cores), '--model', str(target)],
+                    '--quantize', 'BF16', '--num_core', str(cv.num_core() if cores is None else cv.check_count(cores)), '--model', str(target)],
                    cwd=folder, check=True)
     return target

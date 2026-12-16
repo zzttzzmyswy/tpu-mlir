@@ -42,7 +42,7 @@ extern "C" int backend_api_qwen38_verify_rec_global(void *, int,
   ppl_set_node(node);
   int rc = qwen38_verify_rec(out[0].addr, in[5].addr, ckpt1, ckpt2, ckpt3,
                              in[0].addr, in[1].addr, in[2].addr, in[3].addr,
-                             in[4].addr, live, 4);
+                             in[4].addr, live, CV84X6_NUM_CORES);
   if (rc) {
     std::fprintf(stderr, "Qwen3.8 verify_rec codegen failed: %d\n", rc);
     std::abort();

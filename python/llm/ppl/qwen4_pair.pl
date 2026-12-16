@@ -8,12 +8,17 @@
 __KERNEL__ void qwen4_pair(bf16 *q0, bf16 *k0, bf16 *v0, bf16 *m0,
                            bf16 *q1, bf16 *k1, bf16 *v1, bf16 *m1,
                            bf16 *y0, bf16 *y1,
-                           int win, int qh, int kvh, const int tile) {
+                           int win, int qh, int kvh, const int tile, const int cores) {
+  assert(cores == 1 || cores == 2 || cores == 4);
+  // With one or two workers compute both lanes, retaining the stock
+  // decoder's interleaved KV layout and exactly the same per-head math.
+  const int workers = cores == 1 ? 1 : 2;
   if (get_core_index() < 2) {
     flash_attention_decode<bf16>(y0, q0, k0, v0, m0, 1, 1, win, qh, kvh,
-                                0.0625f, 1, 2, 256, 0, 1, tile, 8, 1, nullptr, 0);
-  } else {
+                                0.0625f, 1, workers, 256, 0, 1, tile, 8, 1, nullptr, 0);
+  }
+  if (cores < 4 || get_core_index() >= 2) {
     flash_attention_decode<bf16>(y1, q1, k1, v1, m1, 1, 1, win, qh, kvh,
-                                0.0625f, 1, 2, 256, 0, 1, tile, 8, 1, nullptr, 0);
+                                0.0625f, 1, workers, 256, 0, 1, tile, 8, 1, nullptr, 0);
   }
 }

@@ -44,10 +44,10 @@ extern "C" int backend_api_aux_gdn_recur_global(void *, int, tensor_spec_t *in,
   int rc = (dt == kBf16)
       ? aux_gdn_recur_bf16(in[0].addr, in[1].addr, in[2].addr, in[3].addr,
                            in[4].addr, in[5].addr, in[6].addr, in[7].addr,
-                           in[8].addr, in[9].addr, out[0].addr, n, 4)
+                           in[8].addr, in[9].addr, out[0].addr, n, CV84X6_NUM_CORES)
       : aux_gdn_recur_f16(in[0].addr, in[1].addr, in[2].addr, in[3].addr,
                           in[4].addr, in[5].addr, in[6].addr, in[7].addr,
-                          in[8].addr, in[9].addr, out[0].addr, n, 4);
+                          in[8].addr, in[9].addr, out[0].addr, n, CV84X6_NUM_CORES);
   if (rc) {
     std::fprintf(stderr, "aux_gdn_recur codegen failed with status %d\n", rc);
     std::abort();

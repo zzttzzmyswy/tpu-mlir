@@ -1,38 +1,18 @@
-// CV84X6 4-core static causal MiniCPM-V-4.7 prefill attention.
-// Uses FP32 online softmax + FP32 accumulator with K/V prefetch overlap and
-// strictly-causal K-tile pruning (128x128 static FP32 causal mask template).
-#include "ppl.h"
-#include "ppl_wrapper_func.h"
-using namespace ppl;
+//===----------------------------------------------------------------------===//
+//
+// Copyright (C) 2026 Sophgo Technologies Inc.  All rights reserved.
+//
+// TPU-MLIR is licensed under the 2-Clause BSD License except for the
+// third-party components.
+//
+//===----------------------------------------------------------------------===//
 
-void exp_nonpositive(tensor<fp32> &y, tensor<fp32> &x, dim4 *s) {
-  auto z = make_tensor<fp32>(s, s);
-  auto v = make_tensor<fp32>(s, s);
-  auto u = make_tensor<fp32>(s, s);
-  auto t = make_tensor<fp32>(s, s);
-  auto b = make_tensor<uint32>(s, s);
-  auto w = make_tensor<fp32>(s, s);
-  auto p = make_tensor<fp32>(s, s);
-  auto bias = make_tensor<fp32>(s, s);
-  auto bits = make_tensor<fp32>(s, s);
-  tiu::fmax(z, x, -3.40282e35f);
-  tiu::fmul(v, z, 1.4426950f);
-  tiu::floor(u, v);
-  tiu::fadd(bias, u, 127.0f);
-  tiu::fmul(bits, bias, 8388608.0f);
-  tiu::cast(b, bits);
-  tiu::fmul(t, u, 0.69314718f);
-  tiu::fsub(w, z, t);
-  tiu::fexp_base(p, w);
-  auto scale = b.view<fp32>();
-  tiu::fmul(y, p, scale);
-}
-
-__KERNEL__ void minicpmv47_causal(
+// The 128x128 FP32 mask bank and online softmax are shared across GQA layouts.
+static void causal_tile(
     bf16 *out, bf16 *q, bf16 *k, bf16 *v, fp32 *mask,
     int qm, int kvm, int q_head, int kv_head, float sqrt_d,
-    const int d, const int m, const int h) {
-  int core = get_core_index();
+    const int d, const int m, int tile, const int h, const int rows,
+    const int max_h, const int paired) {
   dim4 q_all = {qm, q_head, 1, d}, kv_all = {kvm, kv_head, 1, d};
   dim4 mask_all = {1, 128, 1, 128};
   auto Q = gtensor<bf16>(q_all, GLOBAL, q);
@@ -40,21 +20,27 @@ __KERNEL__ void minicpmv47_causal(
   auto V = gtensor<bf16>(kv_all, GLOBAL, v);
   auto M = gtensor<fp32>(mask_all, GLOBAL, mask);
   auto Y = gtensor<bf16>(q_all, GLOBAL, out);
-  dim4 max_cells = {8, 64, 1, 1}, max_q = {8, 64, 1, d};
-  dim4 max_mask = {1, 64, 1, 64}, max_scores = {8, 64, 1, 64};
+
+  dim4 max_cells = {max_h, rows, 1, 1}, max_q = {max_h, rows, 1, d};
+  dim4 max_mask = {1, rows, 1, rows}, max_scores = {max_h, rows, 1, rows};
   dim4 q_tile = {m, h, 1, d};
   dim4 kv_tile = {m, 1, 1, d}, kv_local = {1, m, 1, d};
   dim4 qs = {h, m, 1, d}, ms = {1, m, 1, m};
   dim4 cells = {h, m, 1, 1}, scores = {h, m, 1, m};
   dim4 qgroup = {1, m, 1, d}, pgroup = {1, m, 1, m};
   dim4 qflat = {1, h * m, 1, d}, pflat = {1, h * m, 1, m};
+
   dim4 zero = {0, 0, 0, 0};
   auto causal = make_tensor<fp32>(max_mask, ms);
   dma::load(causal, M.sub_view(ms, zero));
-  for (int group = 0; group < (h == 4 ? 1 : 2); ++group) {
-    int head = h == 4 ? core * 4 : group * 8;
-    int first = h == 4 ? 0 : (group == 0 ? core : 3 - core) * m;
-    for (int row = first; row < qm; row += 4 * m) {
+
+  // Dense models assign one KV group to each tile. With two KV heads,
+  // split short rows by head, and pair early and late rows on longer inputs.
+  for (int group = 0; group < (paired && h == 8 ? 2 : 1); ++group) {
+    int head = paired && h == 8 ? group * 8 : tile * h;
+    int kv = paired ? head / 8 : tile;
+    int first = paired && h == 8 ? (group == 0 ? tile : 3 - tile) * m : 0;
+    for (int row = first; row < qm; row += paired ? 4 * m : m) {
       dim4 q_off = {row, head, 0, 0};
       auto query = make_tensor<bf16>(max_q, qs);
       dma::load_transpose_nc(query, Q.sub_view(q_tile, q_off));
@@ -65,12 +51,14 @@ __KERNEL__ void minicpmv47_causal(
       tiu::zero(norm);
       tiu::fill(maximum, -1.0e9f);
       int end = kvm - qm + row + m;
-      dim4 first_offset = {0, head / 8, 0, 0};
+
+      dim4 first_offset = {0, kv, 0, 0};
       auto key = tensor<bf16>(kv_local);
       dma::load_transpose_nc(key, K.sub_view(kv_tile, first_offset));
+
       for (int pos = 0; pos < end; pos += m) {
         ppl::parallel_start();
-        dim4 kv_off = {pos, head / 8, 0, 0};
+        dim4 kv_off = {pos, kv, 0, 0};
         auto value = tensor<bf16>(kv_local);
         dma::load_transpose_nc(value, V.sub_view(kv_tile, kv_off));
         auto qk = make_tensor<fp32>(max_scores, scores);
@@ -89,9 +77,10 @@ __KERNEL__ void minicpmv47_causal(
         auto score = make_tensor<fp32>(max_scores, scores);
         tiu::fmul(score, qk, sqrt_d);
         ppl::parallel_end();
+
         ppl::parallel_start();
         if (pos + m < end) {
-          dim4 next_offset = {pos + m, head / 8, 0, 0};
+          dim4 next_offset = {pos + m, kv, 0, 0};
           dma::load_transpose_nc(key, K.sub_view(kv_tile, next_offset));
         } else {
           tiu::fadd(score, score, causal);

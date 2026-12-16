@@ -1,12 +1,11 @@
 # Copyright (C) 2026 Sophgo Technologies Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-2-Clause
-"""Qwen3-ASR 0.6B/1.7B, static four-core BM1684X2 export.
+"""Qwen3-ASR 0.6B/1.7B, static BM1684X2 export.
 
 Run this file directly in the TPU-MLIR environment. Use a local scratch
 filesystem for --work. Only the finished single BModel is needed at runtime.
 """
 import argparse
-import concurrent.futures
 import json
 import re
 from collections import Counter
@@ -16,6 +15,11 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+
+if __package__:
+    from . import cv84x6 as cv
+else:
+    import cv84x6 as cv
 
 AUDIO = (5, 10, 20, 30, 38)
 PREFILL = (96, 160, 288, 512)
@@ -214,18 +218,18 @@ class Graph:
         # scores. Read back only four (score, index) pairs.
         raw = self.r.f32('thinker.lm_head.weight')
         if right_transpose:
-            if raw.shape[0] % 4:
-                raise ValueError("vocabulary size must be divisible by four")
-            weights = [np.ascontiguousarray(w) for w in np.split(raw, 4)]
+            if raw.shape[0] % cv.num_core():
+                raise ValueError("vocabulary size must be divisible by num_core")
+            weights = [np.ascontiguousarray(w) for w in np.split(raw, cv.num_core())]
         else:
             weights = vocab_weights(raw)
-        parts = [self.op('MatMul', f'p{i}', [1, v//4], x, self.weight(f'w{i}', w),
+        parts = [self.op('MatMul', f'p{i}', [1, v//cv.num_core()], x, self.weight(f'w{i}', w),
                          self.m.none_op, right_transpose=right_transpose)
                  for i, w in enumerate(weights)]
-        views = [self.op('Reshape', f'r{i}', [1, 1, v//4], part)
+        views = [self.op('Reshape', f'r{i}', [1, 1, v//cv.num_core()], part)
                  for i, part in enumerate(parts)]
-        logits = self.op('Concat', 'logits', [1, 4, v//4], views, axis=1)
-        arg = self.top.ArgOp(self.T([1, 4]), self.T([1, 4]), logits, axis=2, keepdims=False,
+        logits = views[0] if len(views) == 1 else self.op('Concat', 'logits', [1, cv.num_core(), v//cv.num_core()], views, axis=1)
+        arg = self.top.ArgOp(self.T([1, cv.num_core()]), self.T([1, cv.num_core()]), logits, axis=2, keepdims=False,
                              mode=self.string.get('ArgMax'), select_last_index=False,
                              loc=self.loc('argmax'), ip=self.ip)
         return [*parts, arg.values, arg.indices]
@@ -237,9 +241,9 @@ class Graph:
 
 
 def vocab_weights(rows):
-    if rows.shape[0] % 4:
-        raise ValueError("vocabulary size must be divisible by four")
-    return [np.ascontiguousarray(w.T) for w in np.split(rows, 4)]
+    if rows.shape[0] % cv.num_core():
+        raise ValueError("vocabulary size must be divisible by num_core")
+    return [np.ascontiguousarray(w.T) for w in np.split(rows, cv.num_core())]
 
 
 def right_transpose_enabled(hidden_size: int, quant: str) -> bool:
@@ -256,7 +260,7 @@ def build_component(reader, config, part, size, path, *, quant='BF16'):
     elif part == 'audio':
         emit(reader, name, audio_shapes(size, d, h), lambda g, *a: g.audio(audio, *a), path)
     elif part == 'lm':
-        outputs = [[1, text['vocab_size']//4]] * 4 + [[1, 4], [1, 4]]
+        outputs = cv.HeadLayout(text['vocab_size'], cv.num_core()).shapes(1)
         use_rt = (quant == 'BF16')
         emit(reader, name, ([[1, 1, h]], outputs),
              lambda g, x: g.head(text, x, right_transpose=use_rt), path)
@@ -302,7 +306,7 @@ def deploy(path, name, quant, quant_input=True, group_size=128):
         tpu_w = f'{name}_bm1684x2_{q_low}_tpu_weights.npz'
         cmds = [
             ['tpuc-opt', name + '.mlir',
-             f'--processor-assign=chip=bm1684x2 mode={quant} num_device=1 num_core=4 addr_mode=io_tag high_precision=False',
+             f'--processor-assign=chip=bm1684x2 mode={quant} num_device=1 num_core={cv.num_core()} addr_mode=io_tag high_precision=False',
              '--processor-top-optimize',
              f'--convert-top-to-tpu=weightFileName={tpu_w} asymmetric=False doWinograd=False q_group_size=0 q_symmetric=False matmul_perchannel=False gelu_mode=normal',
              '--canonicalize', '--weight-fold', '-o', tpu_mlir.name],
@@ -327,7 +331,7 @@ def deploy(path, name, quant, quant_input=True, group_size=128):
                            cwd=path, stdout=log, stderr=subprocess.STDOUT, check=True)
         return path / (name + '.bmodel')
     cmd = ['model_deploy.py', '--mlir', name + '.mlir', '--chip', 'bm1684x2',
-           '--num_core', '4', '--addr_mode', 'io_tag', '--quantize', quant,
+           '--num_core', str(cv.num_core()), '--addr_mode', 'io_tag', '--quantize', quant,
            '--quant_output', '--model', name + '.bmodel']
     if quant_input:
         cmd.append('--quant_input')
@@ -368,14 +372,14 @@ def verify(info, counts, expected_weights):
         if not match or 'addr mode: 2' not in section:
             raise ValueError('non-static or non-IO_TAG network')
         cores = re.findall(r'^stage \d+, core num: (\d+)', section, flags=re.M)
-        if set(cores) != {'4'}:
-            raise ValueError('expected four cores at every stage')
+        if set(cores) != {str(cv.num_core())}:
+            raise ValueError('expected target core count at every stage')
         if match[1] == 'asr_lm':
             fmt = r'^{}: [^,]+, (\[[^\]]+\]), (\w+),'
             inputs = re.findall(fmt.format('input'), section, re.M)
             outputs = re.findall(fmt.format('output'), section, re.M)
-            valid = [('[1, 37984]', 'bfloat16')] * 4 + [
-                ('[1, 4]', 'float32'), ('[1, 4]', 'int32')]
+            valid = [(f'[1, {151936 // cv.num_core()}]', 'bfloat16')] * cv.num_core() + [
+                (f'[1, {cv.num_core()}]', 'float32'), (f'[1, {cv.num_core()}]', 'int32')]
             if (inputs not in ([('[1, 1, 1024]', 'bfloat16')], [('[1, 1, 2048]', 'bfloat16')])
                     or outputs != valid):
                 raise ValueError('invalid ASR ArgMax projection or candidate layout')
@@ -433,6 +437,7 @@ def parse_args(argv=None):
     parser.add_argument('--group-size', type=int, choices=(32, 64, 128), default=128,
                         help='weights per scale for the quantized projections')
     parser.add_argument('--workers', type=int, default=2, choices=range(1, 5))
+    cv.add_core_argument(parser)
     return parser.parse_args(argv)
 
 
@@ -459,14 +464,14 @@ def export(args):
             if args.profiles:
                 target = args.profiles / tag
                 target.mkdir(parents=True, exist_ok=True)
-                for core in range(4):
+                for core in range(cv.num_core()):
                     shutil.copyfile(path / f'compiler_profile_{core}.txt',
                                     target / f'compiler_profile_{core}.txt')
             return item, model.rename(root / (tag + '.bmodel'))
 
     with tempfile.TemporaryDirectory(dir=args.work, prefix='q3_asr_') as work:
         root = Path(work)
-        with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
+        with cv.workers(args.workers) as pool:
             parts = list(pool.map(compile_one, plan(args.encoder, args.decoder)))
         result = root / 'model.bmodel'
         info = combine(parts, result)
@@ -476,8 +481,11 @@ def export(args):
             staged = Path(dest) / result.name
             shutil.copyfile(result, staged)
             staged.replace(args.output)
+        cv.write_aux_manifest(args.output)
         print(info)
 
 
 if __name__ == '__main__':
-    export(parse_args())
+    args = parse_args()
+    with cv.target(args.num_core):
+        export(args)

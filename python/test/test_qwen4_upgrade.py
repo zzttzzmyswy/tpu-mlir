@@ -1,22 +1,16 @@
 """Lossless Qwen4 upgrade contracts. No model, board or compiler process required."""
 
+import json
 import struct
-import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-_PY_ROOT = Path(__file__).resolve().parents[1]
-if str(_PY_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PY_ROOT))
-try:
-    import llm  # noqa: F401
-except ModuleNotFoundError:
-    _pkg = types.ModuleType("llm")
-    _pkg.__path__ = [str(_PY_ROOT / "llm")]
-    sys.modules["llm"] = _pkg
+if __package__:
+    from .cv84x6_test_env import PY_ROOT
+else:
+    from cv84x6_test_env import PY_ROOT  # noqa: F401 - prepare package imports
 
 from llm import Qwen4Upgrade as upgrade
 
@@ -53,6 +47,59 @@ class UpgradeTest(unittest.TestCase):
                 self.assertEqual(batch in base, width in (2, 4))
         self.assertNotIn("qwen4_cb_lm_head_b9", new)
 
+    def test_narrow_shifted_cpu_ple_never_packages_hau(self):
+        from llm import Qwen4Fused4Core as fused
+        cfg = {
+            "text_config": {"layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 10,
+                            "vocab_size": 248320},
+            "vision_config": {"depth": 27},
+        }
+        approved = upgrade.network_names(cfg, upgraded=True)
+        for count in (1, 2, 4):
+            with self.subTest(count=count), upgrade.cv.target(count), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root / "config.json").write_text(json.dumps(cfg))
+                legacy = count == 4
+                parts = fused.expected_network_names(cfg, "cpu_w4", embed_layout="cpu_bf16",
+                                                     rope_layout="cpu", vision_prep="cpu", shift_stage=True)
+                self.assertEqual("qsa_select" in parts, legacy)
+                self.assertIn("qwen4_qsa_kv_gather", parts)
+                self.assertIn("qsa_select", fused.expected_network_names(cfg, "cpu_w4"))
+                for name in [*parts, "qsa_select"]:  # Also exercise a stale prebuilt selector.
+                    (root / (name + ".bmodel")).touch()
+                out = root / "volume"
+                out.mkdir()
+                info = f"net 0: [test] static\nstage 0, core num: {count}\nhost mem size: 0"
+                with mock.patch.object(fused.subprocess, "run") as run, mock.patch.object(
+                        fused.subprocess, "check_output", return_value=info):
+                    fused.combine_all(out, root, prebuilt_dir=root, cpu_ple=True, shift_stage=True)
+                self.assertEqual(str(root / "qsa_select.bmodel") in run.call_args.args[0], legacy)
+                meta = json.loads((out / "model-manifest.json").read_text())
+                self.assertEqual(meta.get("qsa_select_layout"), None if legacy else "group_index_v1")
+                self.assertEqual(meta["network_count"], 140 + legacy)
+                base = upgrade.network_names(cfg)
+                self.assertEqual(len(base), 168 + legacy)
+                self.assertEqual("qsa_select" in base, legacy)
+                self.assertEqual(upgrade.network_names(cfg, upgraded=True), approved)
+
+    def test_shifted_batch_inventory_checks_selector_layout(self):
+        from llm import Qwen4Fused4Core as fused
+        names = [f"qwen4_cb_{n}" for n in range(28)]
+        base = [f"base{i}" for i in range(139)] + ["qwen4_qsa_kv_gather"]
+        meta = {"qsa_select_layout": "group_index_v1"}
+        with upgrade.cv.target(2):
+            info = "".join(f"net {i}: [{net}] static\naddr mode: 2\nstage 0, core num: 2\n"
+                           for i, net in enumerate(base + names)) + "host mem size: 0 (weight: 0)"
+            fused.validate_decode_inventory(info, names, manifest=meta)
+            for invalid in (info.replace("qwen4_qsa_kv_gather", "qsa_select"),
+                            info.replace("addr mode: 2", "addr mode: 0", 1)):
+                with self.assertRaises(ValueError):
+                    fused.validate_decode_inventory(invalid, names, manifest=meta)
+            with self.assertRaises(ValueError):
+                fused.validate_decode_inventory(info, names)
+            with self.assertRaisesRegex(ValueError, "qsa_select_layout"):
+                fused.validate_decode_inventory(info, names, manifest={"qsa_select_layout": "unknown"})
+
     def test_shift_ownership_splits_only_full_attention(self):
         ownership = {n: upgrade.pf_layers(n) for n, _ in upgrade.SHIFT}
         self.assertEqual(ownership[upgrade.HEAD][-1], (3, "pre"))
@@ -67,9 +114,9 @@ class UpgradeTest(unittest.TestCase):
         for net in owners.values():
             net.ParameterLength.return_value = 1
         with (
-                mock.patch.object(upgrade.u, "_layout", return_value=()),
-                mock.patch.object(upgrade.u, "_commands", return_value=b"cmd") as commands,
-                mock.patch.object(upgrade.u, "_io", return_value=[]),
+                mock.patch.object(upgrade.bm, "layout", return_value=()),
+                mock.patch.object(upgrade.bm, "command_refs", return_value=b"cmd") as commands,
+                mock.patch.object(upgrade.bm, "tensor_layout", return_value=[]),
         ):
             self.assertEqual(upgrade.stage_aliases(owners, names[0]), names)
             self.assertEqual(upgrade.stage_aliases(owners, upgrade.TAIL), [upgrade.TAIL])
@@ -133,7 +180,7 @@ class UpgradeTest(unittest.TestCase):
         stage.IsDynamic.return_value = stage.CpuMemSize.return_value = 0
         stage.SubNetLength.return_value = 1
         stage.SubNet.return_value.IsDynamic.return_value = 0
-        with mock.patch.object(upgrade.u.q, "_cb_header", return_value=(0, 0, [net])) as header:
+        with mock.patch.object(upgrade.bm, "read_header", return_value=(0, 0, [net])) as header:
             self.assertEqual(upgrade.inventory(None), {"qwen4_vision_merger": net})
             for field in (stage.IsDynamic, stage.CpuMemSize, stage.SubNet.return_value.IsDynamic):
                 field.return_value = 1
@@ -141,10 +188,12 @@ class UpgradeTest(unittest.TestCase):
                     upgrade.inventory(None)
                 field.return_value = 0
             stage.CoreNum.return_value = 4
+            self.assertEqual(upgrade.inventory(None), {"qwen4_vision_merger": net})
+            stage.CoreNum.return_value = 2
             with self.assertRaisesRegex(ValueError, "vision"):
                 upgrade.inventory(None)
             header.return_value = (0, 0, [net, net])
-            with self.assertRaisesRegex(ValueError, "Repeated"):
+            with self.assertRaisesRegex(ValueError, "Duplicate network"):
                 upgrade.inventory(None)
 
     def test_gdn_fixed_chunk_and_both_bf16_results(self):
@@ -198,8 +247,8 @@ class UpgradeTest(unittest.TestCase):
         key = next(iter(upgrade.u.ROUTED))
         ordered = [(key, 0, 8), (key, 8, 8)]
         with (
-                mock.patch.object(upgrade.u, "_layout", side_effect=[ordered, ordered[::-1]]),
-                mock.patch.object(upgrade.u, "_key", return_value="same-bank"),
+                mock.patch.object(upgrade.bm, "layout", side_effect=[ordered, ordered[::-1]]),
+                mock.patch.object(upgrade.bm, "coefficient_key", return_value="same-bank"),
         ):
             with self.assertRaisesRegex(ValueError, "Expert order"):
                 upgrade._check_owner(first, second)

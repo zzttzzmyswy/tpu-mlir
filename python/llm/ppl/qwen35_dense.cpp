@@ -1,9 +1,9 @@
 // Full-K W4A16 prefill Dense projections and fused SwiGLU gate*up for Qwen3.5 Dense (4B & 9B).
 // Never splits K, never changes quantization groups, never rounds intermediate reductions.
-#include "qwen35_kernel.h"
+#include "cv84x6_kernel.h"
 
 namespace {
-using namespace qwen35;
+using namespace cv84x6;
 constexpr int KiB = 1024;
 
 void loadWeights(const tensor_spec_t *weights, int w, int s, int column, int n,
@@ -180,19 +180,23 @@ extern "C" bool local_gen_support_q35_swiglu_pf(void *, int) { return false; }
 extern "C" int backend_api_q35_dense_pf_global(void *, int, tensor_spec_t *in,
                                                tensor_spec_t *out, void *node) {
   tpu_set_id_node(node);
-  int core = tpu_workitem_index();
-  dense(core, in, out);
+  const int worker = tpu_workitem_index();
+  cv84x6::for_tiles(worker, [&](int core) {
+    dense(core, in, out);
+  });
   tpu_get_id_node(node);
-  qwen35::record("q35_dense_pf.used", core);
+  cv84x6::record("q35_dense_pf.used", worker);
   return 0;
 }
 
 extern "C" int backend_api_q35_swiglu_pf_global(void *, int, tensor_spec_t *in,
                                                 tensor_spec_t *out, void *node) {
   tpu_set_id_node(node);
-  int core = tpu_workitem_index();
-  swiglu(core, in, out);
+  const int worker = tpu_workitem_index();
+  cv84x6::for_tiles(worker, [&](int core) {
+    swiglu(core, in, out);
+  });
   tpu_get_id_node(node);
-  qwen35::record("q35_swiglu_pf.used", core);
+  cv84x6::record("q35_swiglu_pf.used", worker);
   return 0;
 }

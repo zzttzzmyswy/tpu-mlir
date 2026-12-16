@@ -10,6 +10,11 @@ import subprocess
 import onnx
 from onnx import helper as h
 
+if __package__:
+    from . import cv84x6 as cv
+else:
+    import cv84x6 as cv
+
 
 def add_ctc(model):
     """Return indices directly. Intermediate F16 concatenation rounds rare IDs."""
@@ -85,12 +90,14 @@ def deploy(path, name, output, cores, precision, shape=None, net=None):
         cmd += ["--input_shapes", str([shape])]
     target = output / (name + ".bmodel")
     with (folder / "build.log").open("w") as log:
-        for args in (cmd, ["model_deploy.py", "--mlir", "m.mlir", "--chip", "bm1684x2",
+        for args in (cmd, ["model_deploy.py", "--mlir", "m.mlir", "--chip", cv.resolve_chip(),
                            "--num_core", str(cores), "--addr_mode", "io_tag",
                            "--quantize", precision, "--model", target]):
             subprocess.run(args, cwd=folder, stdout=log, stderr=subprocess.STDOUT, check=True)
     info = subprocess.check_output(["model_tool", "--info", target], text=True)
     (folder / "info.txt").write_text(info)
+    with cv.target(cores):
+        cv.verify_core_counts(info)
     if "addr mode: 2" not in info or "host mem size: 0 " not in info or "dynamic" in info:
         raise ValueError(info)
     return target
@@ -100,18 +107,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("det", "rec", "layout", "output"):
         parser.add_argument(key, type=Path)
-    parser.add_argument("--cores", type=int, choices=(1, 4), default=4)
+    parser.add_argument("--cores", "--num_core", type=int, choices=cv.CORE_COUNTS, default=4)
     parser.add_argument("--precision", choices=("F16", "BF16"), default="F16")
     parser.add_argument("--layout-precision", choices=("F16", "BF16"), default="BF16")
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    layouts = []
     for key, part in zip(("encoder", "decoder"), split_layout(onnx.load(args.layout))):
         name = f"ppdoclayout-v4-{key}"
         onnx.save(part, out / (name + ".onnx"))
-        deploy(out / (name + ".onnx"), name, out, args.cores, args.layout_precision, net=key[:3])
+        layouts.append(deploy(out / (name + ".onnx"), name, out, args.cores,
+                              args.layout_precision, net=key[:3]))
     det = f"ppocrv6-medium-det_{args.precision.lower()}_736_{args.cores}core"
-    deploy(args.det, det, out, args.cores, args.precision, [1, 3, 736, 736], "det")
+    detector = deploy(args.det, det, out, args.cores, args.precision, [1, 3, 736, 736], "det")
     rec = onnx.load(args.rec)
     add_ctc(rec)
     path = out / "rec.onnx"
@@ -125,8 +134,9 @@ def main():
     subprocess.run(["model_tool", "--combine", *parts, "-o", target], check=True)
     info = subprocess.check_output(["model_tool", "--info", target], text=True)
     (out / "rec.info").write_text(info)
-    if "host mem size: 0 " not in info or info.count("core num:") != 12:
+    if "host mem size: 0 " not in info or info.count(f"core num: {args.cores}") != 12:
         raise ValueError("Unexpected recognition stage count or CPU subgraph")
+    cv.write_aux_manifest(detector, additional=[target, *layouts], count=args.cores)
 
 
 if __name__ == "__main__":

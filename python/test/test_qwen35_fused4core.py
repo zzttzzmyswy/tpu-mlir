@@ -4,9 +4,7 @@ from __future__ import annotations
 import json
 import math
 import struct
-import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,22 +14,12 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
-_PY_ROOT = Path(__file__).resolve().parents[1]
-if str(_PY_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PY_ROOT))
-if "llm" not in sys.modules:
-    try:
-        import llm  # noqa: F401
-    except ModuleNotFoundError:
-        _pkg = types.ModuleType("llm")
-        _pkg.__path__ = [str(_PY_ROOT / "llm")]
-        sys.modules["llm"] = _pkg
+if __package__:
+    from .cv84x6_test_env import PY_ROOT
+else:
+    from cv84x6_test_env import PY_ROOT  # noqa: F401 - prepare package imports
 
 from llm.Qwen3_5Fused4Core import (
-    DEFAULT_FA_CAUSAL_CONFIGS,
-    DEFAULT_GDN_CHUNK_SIZE,
-    DEFAULT_GDN_LENS,
-    DEFAULT_PREFILL_LENS,
     DEFAULT_WINDOWS,
     EMBED_BF16_HEADER_BYTES,
     EMBED_BF16_MAGIC,
@@ -45,7 +33,6 @@ from llm.Qwen3_5Fused4Core import (
     bf16_qtable_lines,
     build_batch_stage,
     build_lm_head,
-    build_manifest,
     build_pf_fa,
     build_pf_fa_causal,
     build_pf_gdn,
@@ -60,7 +47,6 @@ from llm.Qwen3_5Fused4Core import (
     export_embed_w8_bin,
     fuse_linear_specs,
     load_linear_spec,
-    pack_embed_w8_rows,
     parse_final_mlir_weights,
     remap_final_mlir_to_stage,
     stage_bmodel_names,
@@ -195,7 +181,6 @@ def _make_synthetic_ckpt(root: Path, *, hidden: int = 256, inter: int = 512, num
 
     if with_vit:
         vp = "model.visual."
-        pdim = 3 * 16 * 16 * 2
         ed = 64
         sd[vp + "patch_embed.proj.weight"] = torch.randn(ed, 3, 2, 16, 16, generator=rng).bfloat16()
         sd[vp + "patch_embed.proj.bias"] = torch.zeros(ed, dtype=torch.bfloat16)
@@ -307,7 +292,7 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
     def test_bf16_qtable_for_float_projections_and_zero_regression_for_all_int4(self):
         """Mixed INT4+BF16 checkpoints (Qwen3.8 in_proj_ab) emit BF16 qtable; all-INT4 Qwen3.5 emits none."""
         try:
-            import tpu_mlir  # noqa: F401
+            import tpu_mlir  # noqa: F401 - initialize PPL before the MLIR bindings
         except ImportError:
             self.skipTest("tpu_mlir not installed")
 
@@ -317,7 +302,7 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
             ckpt, out = root / "ckpt_int4", root / "out_int4"
             ckpt.mkdir()
             out.mkdir()
-            cfg = _make_synthetic_ckpt(ckpt, num_layers=8, quantized=True, with_vit=False)
+            _make_synthetic_ckpt(ckpt, num_layers=8, quantized=True, with_vit=False)
             # Upgrade vh=4 in_proj_a/b to quantized INT4 so every linear projection is w4 (like Qwen3.5-9B/4B)
             r = SafetensorsReader(ckpt)
             sd = {k: r.pt(k) for k in r.weight_map}
@@ -518,7 +503,8 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
             for stem in stage_bmodel_names(cfg, include_vit=True):
                 (out_dir / f"{stem}.bmodel").write_bytes(b"stub")
             with mock.patch("llm.Qwen3_5Fused4Core.subprocess.run") as run_mock, \
-                 mock.patch("llm.Qwen3_5Fused4Core.subprocess.check_output", return_value="host mem size: 0"):
+                 mock.patch("llm.Qwen3_5Fused4Core.subprocess.check_output",
+                            return_value="net 0: [test] static\nstage 0, core num: 4\nhost mem size: 0"):
                 final = combine_all(out_dir, ckpt, capacity=131072, model_name="qwen35-4b.bmodel")
                 self.assertEqual(final, out_dir / "qwen35-4b.bmodel")
                 cmd = run_mock.call_args.args[0]
@@ -592,7 +578,7 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
 
     def test_mlir_generation_untied_and_tied_checkpoints(self):
         try:
-            import tpu_mlir  # noqa: F401
+            import tpu_mlir  # noqa: F401 - initialize PPL before the MLIR bindings
         except ImportError:
             self.skipTest("tpu_mlir not installed")
 
@@ -664,7 +650,8 @@ class Qwen35Fused4CoreTest(unittest.TestCase):
     def test_gdn_c32_schur_apply_bf16_numerical_accuracy(self):
         try:
             import subprocess
-            import tpu_mlir  # noqa: F401
+
+            import tpu_mlir  # noqa: F401 - initialize PPL before the MLIR bindings
             from tools.model_runner import mlir_inference
         except ImportError:
             self.skipTest("tpu_mlir not installed")

@@ -1,10 +1,10 @@
-#include "qwen38_kernel.h"
+#include "cv84x6_kernel.h"
 
 // Qwen3.8-27B Prefill W4A16 Dense Projections + Fused Dense SwiGLU MLP.
 // Strictly preserves original packed weights, group_size=128, full K reduction
 // (never splits K!), and exact BF16 SiLU/Mul order. All offsets are bytes/lane.
 namespace {
-using namespace qwen38;
+using namespace cv84x6;
 constexpr int KiB = 1024;
 
 inline int align64(int x) { return (x + 63) & ~63; }
@@ -25,7 +25,7 @@ void project(int y, int x, int w, int s, int dq, int m, int k, int n) {
   tpu_bdc_fp_mm_R_trans(y, x, dq, m, k, n, DT_BFP16, DT_BFP16);
 }
 
-// Generic 4-core W4A16 Dense projection for Qwen3.8-27B:
+// Generic W4A16 Dense projection for Qwen3.8-27B:
 //   - in_proj_qkvz: K=5120, N=16384
 //   - qkv_proj:     K=5120, N=14336
 //   - out_proj/o:   K=6144, N=5120
@@ -219,10 +219,12 @@ extern "C" bool local_gen_support_q38_swiglu_pf(void *, int) { return false; }
 extern "C" int backend_api_q38_dense_pf_global(void *, int, tensor_spec_t *in,
                                                tensor_spec_t *out, void *node) {
   tpu_set_id_node(node);
-  int core = tpu_workitem_index();
-  dense(core, in, out);
+  const int worker = tpu_workitem_index();
+  cv84x6::for_tiles(worker, [&](int core) {
+    dense(core, in, out);
+  });
   tpu_get_id_node(node);
-  qwen38::record("q38_dense_pf.used", core);
+  cv84x6::record("q38_dense_pf.used", worker);
   return 0;
 }
 
@@ -230,9 +232,11 @@ extern "C" int backend_api_q38_swiglu_pf_global(void *, int, tensor_spec_t *in,
                                                 tensor_spec_t *out,
                                                 void *node) {
   tpu_set_id_node(node);
-  int core = tpu_workitem_index();
-  swiglu(core, in, out);
+  const int worker = tpu_workitem_index();
+  cv84x6::for_tiles(worker, [&](int core) {
+    swiglu(core, in, out);
+  });
   tpu_get_id_node(node);
-  qwen38::record("q38_swiglu_pf.used", core);
+  cv84x6::record("q38_swiglu_pf.used", worker);
   return 0;
 }

@@ -10,7 +10,6 @@ for all six text groups (MIXED/W8BF16 remain optional overrides).
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
 
 import numpy as np
@@ -18,8 +17,10 @@ import numpy as np
 if __package__:
     from . import AuxGdnPpl as aux_ppl
     from . import Qwen3EmbedFused4Core as aux
+    from . import cv84x6 as cv
 else:
     import AuxGdnPpl as aux_ppl
+    import cv84x6 as cv
     import Qwen3EmbedFused4Core as aux
 
 dense = aux.dense
@@ -225,10 +226,11 @@ def build_part(root, folder, job, quant):
 
 if __name__ == "__main__":
     args = options()
-    args.output.mkdir(parents=True, exist_ok=True)
-    if args.quantize in ("BF16", "MIXED"):
-        _PPL_ENV = aux_ppl.build_aux_ppl_env(args.output / "_ppl_env")
-    jobs = [("lookup", None)]
-    jobs.extend((f"vit{n}", n) for n in VISION)
-    jobs.extend((f"g{i}_s{s}", (i, s)) for i in range(0, 24, 4) for s in LENGTHS)
-    aux.run(jobs, build_part, args, "valen-decision-1.5-0.8b-fused4")
+    with cv.target(args.num_core):
+        args.output.mkdir(parents=True, exist_ok=True)
+        if args.quantize in ("BF16", "MIXED"):
+            _PPL_ENV = aux_ppl.build_aux_ppl_env(args.output / "_ppl_env")
+        jobs = [("lookup", None)]
+        jobs.extend((f"vit{n}", n) for n in VISION)
+        jobs.extend((f"g{i}_s{s}", (i, s)) for i in range(0, 24, 4) for s in LENGTHS)
+        aux.run(jobs, build_part, args, "valen-decision-1.5-0.8b-fused4")

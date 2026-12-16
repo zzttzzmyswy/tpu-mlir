@@ -23,9 +23,11 @@ import numpy as np
 if __package__:
     from . import AuxGdnPpl as aux_ppl
     from . import Qwen3RerankerFused4Core as rank
+    from . import cv84x6 as cv
     from .ValenFused4Core import masks
 else:
     import AuxGdnPpl as aux_ppl
+    import cv84x6 as cv
     import Qwen3RerankerFused4Core as rank
     from ValenFused4Core import masks
 
@@ -246,8 +248,8 @@ def vision_table(depth):
 
 def deploy(folder, table, *, quant_input=True, bf16_output=False):
     (folder / "qtable").write_text(table)
-    args = ["model_deploy.py", "--mlir", "model.mlir", "--chip", "bm1684x2",
-            "--num_core", "4", "--addr_mode", "io_tag", "--quantize", "F16",
+    args = ["model_deploy.py", "--mlir", "model.mlir", "--chip", cv.resolve_chip(),
+            "--num_core", str(cv.num_core()), "--addr_mode", "io_tag", "--quantize", "F16",
             "--quant_output_bf16" if bf16_output else "--quant_output",
             "--model", "part.bmodel", "--quantize_table", "qtable"]
     if quant_input:
@@ -297,6 +299,7 @@ def options(argv=None):
     parser.add_argument("--workers", type=int, choices=range(1, 5), default=2)
     parser.add_argument("--quantize", choices=("F16", "BF16", "W8BF16", "W4BF16"),
                         help="override the defaults of F16 for 0.9B and BF16 for 3B")
+    cv.add_core_argument(parser)
     return parser.parse_args(argv)
 
 
@@ -324,4 +327,6 @@ def build(args):
 
 
 if __name__ == "__main__":
-    build(options())
+    args = options()
+    with cv.target(args.num_core):
+        build(args)

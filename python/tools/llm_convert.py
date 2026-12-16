@@ -148,7 +148,7 @@ def check_mtp_args(args, config, loader, model_type, class_name):
                 mtp_layers))
     if not loader.is_exist("mtp.fc.weight") and not loader.is_exist("mtp.fc"):
         raise ValueError("--mtp requires the MTP head weights (mtp.fc / blk.{L}.nextn.eh_proj) "
-                         "but they are missing from '{}'".format(args.model_path))
+                         f"but they are missing from '{args.model_path}'")
     if args.mtp_draft_len < 1:
         raise ValueError("--mtp_draft_len must be >= 1, got {}".format(args.mtp_draft_len))
     if args.mtp_vocab_size < 0:
@@ -203,7 +203,8 @@ if __name__ == '__main__':
     parser.add_argument('--distribute_strategy', type=str, default=None,
                         choices=["tp", "pp"],
                         help="distribute strategy (tp/pp); only valid when --num_device > 1")
-    parser.add_argument('--num_core', type=int, default=0, help="num cores for bmodel")
+    parser.add_argument('--num_core', type=int, default=None,
+                        help="Cores per BModel (CV84X6 fused: 1, 2 or 4, default 4)")
     parser.add_argument('-b', '--batch', type=int, default=1,
                         help='batch size for bmodel')
     parser.add_argument('--lora_max_rank', type=int, default=0, help="lora rank, default is 0 means no lora")
@@ -252,7 +253,7 @@ if __name__ == '__main__':
     parser.add_argument('--batched_prefill', action='store_true',
                         help='bundle zero-duplication batched prefill graphs with fused Decode (Qwen4 / Qwen3.5)')
     parser.add_argument('--fused4', action='store_true',
-                        help='enable 4-core static fused compilation for Qwen3.5 dense models on cv84x6')
+                        help='enable static fused compilation (1, 2 or 4 cores) for Qwen3.5 dense models on cv84x6')
     parser.add_argument('--rvti', action='store_true',
                         help='enable rvti, only for cv84x6 and bm1690e')
     parser.add_argument("--again", action='store_true',
@@ -426,21 +427,21 @@ if __name__ == '__main__':
             and (module_name, class_name) == ("llm.Qwen3_5Converter", "Qwen3_5Converter")):
         module_name, class_name = "llm.Qwen3_5TPConverter", "Qwen3_5TPConverter"
 
-    # Qwen3.5 Dense 4-core static fusion (opt-in via --fused4 or --batched_prefill)
+    # Qwen3.5 Dense static fusion (opt-in via --fused4 or --batched_prefill)
     if (model_type == "qwen3_5"
             and (getattr(args, "fused4", False) or getattr(args, "batched_prefill", False))
             and args.num_device == 1 and args.chip == "cv84x6" and not args.dynamic
             and (module_name, class_name) == ("llm.Qwen3_5Converter", "Qwen3_5Converter")):
         module_name, class_name = "llm.Qwen3_5Fused4Core", "Qwen3_5Fused4CoreConverter"
 
-    # Qwen3.6 / Qwen3.5 MoE 4-core static fusion with Split-K FA (opt-in via --fused4 or --batched_prefill)
+    # Qwen3.6 / Qwen3.5 MoE static fusion with Split-K FA (opt-in via --fused4 or --batched_prefill)
     if (model_type == "qwen3_5_moe"
             and (getattr(args, "fused4", False) or getattr(args, "batched_prefill", False))
             and args.num_device == 1 and args.chip in ("cv84x6", "bm1684x2") and not args.dynamic
             and (module_name, class_name) == ("llm.Qwen3_5Converter", "Qwen3_5Converter")):
         module_name, class_name = "llm.Qwen3_6MoeFused4Core", "Qwen3_6MoeFused4CoreConverter"
 
-    # MiniCPM-V-4.7 MoE 4-core static fused (CV84X6 / BM1684X2)
+    # MiniCPM-V-4.7 MoE static fused (CV84X6 / BM1684X2)
     text_cfg = getattr(config, "text_config", None)
     if (model_type == "minicpmv4_7" and args.chip in ("cv84x6", "bm1684x2")
             and args.num_device == 1 and args.batch == 1 and not args.dynamic
@@ -448,6 +449,12 @@ if __name__ == '__main__':
             and (module_name, class_name) == ("llm.MiniCPMV4_6Converter", "MiniCPMV4_6Converter")):
         module_name, class_name = "llm.MiniCPMV4_7Fused4Core", "MiniCPMV4_7Fused4CoreConverter"
         opts = {"default_max_shape": (448, 448), "pixel_multiple": 56}
+
+    if class_name.endswith("Fused4CoreConverter"):
+        from llm import cv84x6
+        args.num_core = cv84x6.converter_cores(args)
+    elif args.num_core is None:
+        args.num_core = 0
 
     if args.max_pixels is None:
         default_shape = opts.get("default_max_shape", (768, 768))
