@@ -22,6 +22,11 @@
 | 16 | FireRedASR2-AED | 4 | 16 | 编码、交叉 KV、解码均为 BF16 |
 | 17 | PP-OCRv6 Medium + PP-DocLayoutV4 | 4 | 15 | 检测与识别 F16，布局 BF16，4 个 BModel |
 | 18 | PaddleOCR-VL-1.8 | 21 | 105 | 预填充、解码与视觉均为 BF16 |
+| 19 | SigLIP2-Base-Patch16-224 | 2 | 6 | 视觉/文本均原生 BF16（视觉 LN F32），外置 EMBF v1，`b=1/4/8` |
+| 20 | SigLIP2-SO400M-Patch14-384 | 2 | 6 | 视觉/文本均原生 BF16（视觉 LN F32），外置 EMBF v1，`b=1/4/8` |
+| 21 | Chinese-CLIP-ViT-B/16 | 2 | 6 | 视觉/文本均原生 BF16，外置 EMBF v1，`b=1/4/8` |
+| 22 | CLIP-ViT-L/14 | 2 | 6 | 视觉/文本均原生 BF16，外置 EMBF v1，`b=1/4/8` |
+| 23 | CLIP-ViT-B/32 | 2 | 6 | 视觉/文本均原生 BF16，外置 EMBF v1，`b=1/4/8` |
 
 ## 输入与环境
 
@@ -242,6 +247,32 @@ python3 -u -m llm.PPOCRv6 /data/ocr/ppocrv6_medium_det.onnx /data/ocr/ppocrv6_me
 mkdir -p /heavy/aux-vl-c4-f
 python3 -u -m llm.PaddleOCRVL18 /data/vl/PaddleOCR-VL-1.8 /heavy/aux-vl-c4-f \
   --prefill BF16 --decoder BF16 --vision BF16 --workers 2 --num_core 4
+```
+
+### 19–23. CLIP / Chinese-CLIP / SigLIP 2 双塔家族（5 款统一入口）
+
+五款模型共用 `python3 -u -m llm.ClipFused4Core`，均导出 `vision_encoder` + `text_encoder` 共 2 个网络、6 个权重共享静态档位（`b=1,4,8`），外置无损 `EMBF v1` 词嵌入表 `embed_bf16.bin`，并内置 `audit_bmodel()` 校验 `dynamic=0`、`addr_mode=2`、`host_mem=0` 与多批 Coeff `CheckCode` 100% 一致。切换 `--num_core 1` 或 `--num_core 2` 即可编译 1 核 / 2 核静态卷；工作临时目录 `--scratch` 请指向 NVMe SSD 或 `/tmp`（tmpfs）。
+
+```sh
+# 19. google/siglip2-base-patch16-224
+python3 -u -m llm.ClipFused4Core /data/clip/siglip2-base-patch16-224 /job/deliverables/siglip2-base-patch16-224 \
+  --num_core 4 --batches 1,4,8 --workers 3 --scratch /tmp
+
+# 20. google/siglip2-so400m-patch14-384
+python3 -u -m llm.ClipFused4Core /data/clip/siglip2-so400m-patch14-384 /job/deliverables/siglip2-so400m-patch14-384 \
+  --num_core 4 --batches 1,4,8 --workers 3 --scratch /tmp
+
+# 21. OFA-Sys/chinese-clip-vit-base-patch16
+python3 -u -m llm.ClipFused4Core /data/clip/chinese-clip-vit-base-patch16 /job/deliverables/chinese-clip-vit-base-patch16 \
+  --num_core 4 --batches 1,4,8 --workers 3 --scratch /tmp
+
+# 22. openai/clip-vit-large-patch14
+python3 -u -m llm.ClipFused4Core /data/clip/clip-vit-large-patch14 /job/deliverables/clip-vit-large-patch14 \
+  --num_core 4 --batches 1,4,8 --workers 3 --scratch /tmp
+
+# 23. openai/clip-vit-base-patch32
+python3 -u -m llm.ClipFused4Core /data/clip/clip-vit-base-patch32 /job/deliverables/clip-vit-base-patch32 \
+  --num_core 4 --batches 1,4,8 --workers 3 --scratch /tmp
 ```
 
 ## 检查产物
